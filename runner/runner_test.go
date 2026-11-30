@@ -1365,3 +1365,48 @@ func TestExtractPotentialFavIconsURLs_IgnoresAlternateLinks(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"/favicon.ico", "/favicon.png"}, candidates)
 }
+
+// Unsafe mode must report the probed URL with its request path, just like the
+// default mode does.
+func TestUnsafeResultKeepsRequestPath(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	var (
+		mu      sync.Mutex
+		results []Result
+	)
+
+	options := &Options{
+		Threads:   1,
+		RateLimit: 10,
+		Retries:   0,
+		Timeout:   5,
+		Methods:   http.MethodGet,
+		Delay:     -1,
+		Unsafe:    true,
+		RequestURI: "/some/path",
+		OnResult: func(r Result) {
+			if r.Err != nil || r.URL == "" {
+				return
+			}
+			mu.Lock()
+			results = append(results, r)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	require.Len(t, results, 1)
+	require.Equal(t, ts.URL+"/some/path", results[0].URL)
+}

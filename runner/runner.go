@@ -1997,11 +1997,11 @@ retry:
 		URL.TrimPort()
 	}
 
-	var reqURI string
 	// retry with unsafe
 	if err := URL.MergePath(scanopts.RequestURI, scanopts.Unsafe); err != nil {
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
 	}
+	reqURI := URL.Path
 	var req *retryablehttp.Request
 	ctx := httpx.WithHost(context.Background(), URL.Hostname(), target.CustomIP)
 	req, err = hp.NewRequestWithContext(ctx, method, URL.String())
