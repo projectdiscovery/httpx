@@ -1365,3 +1365,247 @@ func TestExtractPotentialFavIconsURLs_IgnoresAlternateLinks(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"/favicon.ico", "/favicon.png"}, candidates)
 }
+
+// Unsafe mode must report the probed URL with its request path, just like the
+// default mode does.
+func TestUnsafeResultKeepsRequestPath(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	var (
+		mu      sync.Mutex
+		results []Result
+	)
+
+	options := &Options{
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
+		RequestURI: "/some/path",
+		OnResult: func(r Result) {
+			if r.Err != nil || r.URL == "" {
+				return
+			}
+			mu.Lock()
+			results = append(results, r)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	require.Len(t, results, 1)
+	require.Equal(t, ts.URL+"/some/path", results[0].URL)
+}
+
+// Unsafe mode must send the query string on the wire. Passing URL.Path as the
+// rawhttp URIPath dropped it.
+func TestUnsafeRequestKeepsQueryString(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		got     string
+		results []Result
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.RequestURI
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	options := &Options{
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
+		RequestURI: "/some/path?x=1&y=2",
+		OnResult: func(res Result) {
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, "/some/path?x=1&y=2", got)
+	require.Len(t, results, 1)
+	require.Contains(t, string(results[0].RequestRaw), "GET /some/path?x=1&y=2")
+}
+
+// Unsafe mode must follow a redirect to the redirect target's own path.
+// Passing the original path as the rawhttp URIPath made every hop re-request
+// it, looping to the redirect limit.
+func TestUnsafeRequestFollowsRedirectPath(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		finalHits int
+		results   []Result
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			mu.Lock()
+			finalHits++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	options := &Options{
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
+		RequestURI: "/start",
+		OnResult: func(res Result) {
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, finalHits)
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+}
+
+// Unsafe mode must report the request target it sent on the wire, both in the
+// dumped request and in the result URL, including non RFC compliant paths.
+func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
+	tests := []struct {
+		name       string
+		inputPath  string
+		requestURI string
+		want       string
+	}{
+		{name: "encoded slash via path flag", requestURI: "/some%2Fpath"},
+		{name: "non standard path via path flag", requestURI: "/%invalid", want: "/%invalid"},
+		{name: "non standard path via input", inputPath: "/%invalid", want: "/%invalid"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = listener.Close() }()
+
+			targets := make(chan string, 16)
+			go func() {
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer func() { _ = conn.Close() }()
+						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+						reader := bufio.NewReader(conn)
+						line, err := reader.ReadString('\n')
+						if err != nil {
+							return
+						}
+						// httpx may probe https on the same port first, so skip
+						// connections that do not start with an HTTP/1 request line.
+						parts := strings.Fields(line)
+						if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/1.") {
+							return
+						}
+						targets <- parts[1]
+						for {
+							header, err := reader.ReadString('\n')
+							if err != nil || header == "\r\n" {
+								break
+							}
+						}
+						_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+					}(conn)
+				}
+			}()
+
+			var (
+				mu      sync.Mutex
+				results []Result
+			)
+			base := "http://" + listener.Addr().String()
+			options := &Options{
+				Threads:    1,
+				RateLimit:  10,
+				Retries:    0,
+				Timeout:    5,
+				Methods:    http.MethodGet,
+				Delay:      -1,
+				Unsafe:     true,
+				RequestURI: tt.requestURI,
+				OnResult: func(res Result) {
+					mu.Lock()
+					results = append(results, res)
+					mu.Unlock()
+				},
+				InputTargetHost: []string{base + tt.inputPath},
+			}
+
+			r, err := New(options)
+			require.NoError(t, err)
+			defer r.Close()
+			r.RunEnumeration()
+
+			var got string
+			select {
+			case got = <-targets:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no request reached the server")
+			}
+			if tt.want != "" {
+				require.Equal(t, tt.want, got)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Err)
+			require.Contains(t, string(results[0].RequestRaw), "GET "+got+" HTTP/1.1")
+			require.Equal(t, base+got, results[0].URL)
+		})
+	}
+}
+

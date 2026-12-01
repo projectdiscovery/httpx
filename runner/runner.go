@@ -382,7 +382,7 @@ func New(options *Options) (*Runner, error) {
 	scanopts.extractRegexps = make(map[string]*regexp.Regexp)
 	if options.Screenshot {
 		// The browser download goes through -proxy / -http-proxy too.
-		browser, err := newBrowser(options.HTTPProxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
+		browser, err := newBrowser(options.Proxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
 		if err != nil {
 			return nil, err
 		}
@@ -1390,7 +1390,8 @@ func (r *Runner) RunEnumeration() {
 
 			// store responses or chain in directory
 			if resp.Err == nil {
-				URL, _ := urlutil.Parse(resp.URL)
+				// unsafe results keep the path sent on the wire, which may not be RFC compliant
+				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
 				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
@@ -1998,7 +1999,6 @@ retry:
 		URL.TrimPort()
 	}
 
-	var reqURI string
 	// retry with unsafe
 	if err := URL.MergePath(scanopts.RequestURI, scanopts.Unsafe); err != nil {
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
@@ -2055,7 +2055,7 @@ retry:
 	if scanopts.Unsafe {
 		req.Header.Add("Connection", "close")
 	}
-	resp, err := hp.Do(req, httpx.UnsafeOptions{URIPath: reqURI})
+	resp, err := hp.Do(req, httpx.UnsafeOptions{})
 	if r.options.ShowStatistics {
 		r.stats.IncrementCounter("requests", 1)
 	}
@@ -2080,7 +2080,7 @@ retry:
 	var requestDump []byte
 	if scanopts.Unsafe {
 		var errDump error
-		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), reqURI, req.Header, req.Body, rawhttp.DefaultOptions)
+		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), "", req.Header, req.Body, rawhttp.DefaultOptions)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
 		}
@@ -2108,10 +2108,9 @@ retry:
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
 	} else {
-		if r.options.Unsafe {
-			parsedURL.Path = reqURI
-			// if the full url doesn't end with the custom path we pick the original input value
-		} else if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
+		// unsafe mode keeps the path as sent on the wire, otherwise if the full
+		// url doesn't end with the custom path we pick the original input value
+		if !r.options.Unsafe && !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
 			parsedURL.Path = scanopts.RequestURI
 		}
 		fullURL = parsedURL.String()
@@ -3213,9 +3212,6 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		return false
 	}
 
-	if isCdnIP && slices.Contains(r.options.CustomPorts, port) {
-		return true
-	}
 	// If the target is part of the CDN ips range - only ports 80 and 443 are allowed
 	if isCdnIP && port != "80" && port != "443" {
 		return true

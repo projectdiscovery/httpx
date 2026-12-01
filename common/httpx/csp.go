@@ -74,7 +74,13 @@ func isCSPHeader(name string) bool {
 
 func parsePotentialDomains(fqdns, domains map[string]struct{}, data string) {
 	// rule is like aa bb domain1 domain2 domain3
-	tokens := stringsutil.SplitAny(data, " ", ";", ",")
+	tokens := strings.FieldsFunc(data, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', '\f', ';', ',':
+			return true
+		}
+		return false
+	})
 	// we extracts only potential domains
 	for _, t := range tokens {
 		if isPotentialDomain(t) {
