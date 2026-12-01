@@ -36,14 +36,16 @@ func TestCSPGrabPolicyWhitespace(t *testing.T) {
 	for name, separator := range map[string]string{"space": " ", "tab": "\t", "line feed": "\n", "carriage return": "\r", "form feed": "\f"} {
 		t.Run(name, func(t *testing.T) {
 			policy := "default-src" + separator + "https://cdn.example.com" + separator + "https://api.example.org"
-			for _, response := range []*Response{
-				{Headers: map[string][]string{"Content-Security-Policy": {policy}}},
-				{Data: []byte(`<meta http-equiv="Content-Security-Policy" content="` + policy + `">`)},
+			for source, response := range map[string]*Response{
+				"header": {Headers: map[string][]string{"Content-Security-Policy": {policy}}},
+				"meta":   {Data: []byte(`<meta http-equiv="Content-Security-Policy" content="` + policy + `">`)},
 			} {
-				result := (&HTTPX{}).CSPGrab(response)
-				require.NotNil(t, result)
-				require.ElementsMatch(t, []string{"example.com", "example.org"}, result.Domains)
-				require.ElementsMatch(t, []string{"cdn.example.com", "api.example.org"}, result.Fqdns)
+				t.Run(source, func(t *testing.T) {
+					result := (&HTTPX{}).CSPGrab(response)
+					require.NotNil(t, result)
+					require.ElementsMatch(t, []string{"example.com", "example.org"}, result.Domains)
+					require.ElementsMatch(t, []string{"cdn.example.com", "api.example.org"}, result.Fqdns)
+				})
 			}
 		})
 	}
