@@ -2536,6 +2536,7 @@ retry:
 	if scanopts.Favicon {
 		var err error
 		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, finalURL, true)
+		faviconURL = stripQueryAuth(faviconURL, queryAuthParams)
 		if err == nil {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {

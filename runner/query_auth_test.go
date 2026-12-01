@@ -67,3 +67,51 @@ static:
 		})
 	}
 }
+
+func TestQueryAuthIsNotReportedInFaviconURL(t *testing.T) {
+	for _, unsafe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unsafe=%v", unsafe), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("icon"))
+			}))
+			defer srv.Close()
+
+			host := strings.TrimPrefix(srv.URL, "http://")
+			secrets := filepath.Join(t.TempDir(), "secrets.yaml")
+			require.NoError(t, os.WriteFile(secrets, []byte(fmt.Sprintf(`id: test
+info:
+  name: test
+static:
+  - type: Query
+    domains:
+      - %s
+    params:
+      - key: api_key
+        value: SECRET-QUERY-KEY
+`, host)), 0o600))
+
+			var results []Result
+			options := &Options{
+				Methods:         "GET",
+				InputTargetHost: goflags.StringSlice{srv.URL + "/favicon.ico?keep=1"},
+				SecretFile:      secrets,
+				Unsafe:          unsafe,
+				Favicon:         true,
+				Threads:         1,
+				Timeout:         5,
+				OnResult:        func(r Result) { results = append(results, r) },
+			}
+			require.NoError(t, options.ValidateOptions())
+			r, err := New(options)
+			require.NoError(t, err)
+			r.RunEnumeration()
+			r.Close()
+
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Err)
+			require.NotEmpty(t, results[0].FaviconURL)
+			require.Contains(t, results[0].FaviconURL, "keep=1")
+			require.NotContains(t, results[0].FaviconURL, "SECRET-QUERY-KEY", "query auth leaked into the favicon URL")
+		})
+	}
+}
