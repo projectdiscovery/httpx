@@ -2084,6 +2084,14 @@ retry:
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
 		}
+		// DumpRequestRaw rewrites every LF in the dump to CRLF, body included,
+		// so put the original body bytes back
+		if scanopts.RequestBody != "" {
+			converted := []byte(strings.ReplaceAll(scanopts.RequestBody, "\n", "\r\n"))
+			if bytes.HasSuffix(requestDump, converted) {
+				requestDump = append(requestDump[:len(requestDump)-len(converted)], scanopts.RequestBody...)
+			}
+		}
 	} else {
 		// Create a copy on the fly of the request body
 		if scanopts.RequestBody != "" {

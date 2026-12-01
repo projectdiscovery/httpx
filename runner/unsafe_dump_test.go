@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -12,6 +13,23 @@ import (
 // -unsafe with -body must keep the body in the dumped request: the raw client
 // consumes req.Body while sending, so dumping from req.Body afterwards loses it.
 func TestAnalyze_unsafeDumpKeepsRequestBody(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "single line", body: "test-body-marker"},
+		{name: "CRLF line breaks", body: "a\r\nb"},
+		{name: "bare LF line breaks", body: "a\nb"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testUnsafeDumpBody(t, tt.body)
+		})
+	}
+}
+
+func testUnsafeDumpBody(t *testing.T, body string) {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -25,7 +43,7 @@ func TestAnalyze_unsafeDumpKeepsRequestBody(t *testing.T) {
 		Delay:       -1,
 		Methods:     http.MethodPost,
 		Unsafe:      true,
-		RequestBody: "test-body-marker",
+		RequestBody: body,
 	}
 	require.NoError(t, options.ValidateOptions())
 
@@ -36,5 +54,5 @@ func TestAnalyze_unsafeDumpKeepsRequestBody(t *testing.T) {
 	scanopts := r.GetScanOpts()
 	result := r.analyze(r.HTTPX(), httpx.HTTP, httpx.Target{Host: srv.URL}, http.MethodPost, targetLine{Target: srv.URL}, &scanopts)
 	require.NoError(t, result.Err)
-	require.Contains(t, string(result.RequestRaw), "test-body-marker")
+	require.True(t, bytes.HasSuffix(result.RequestRaw, []byte(body)), "dumped body changed: %q", result.RequestRaw)
 }
