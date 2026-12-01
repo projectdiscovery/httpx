@@ -98,6 +98,29 @@ func TestRunner_resumeAfterInterrupt(t *testing.T) {
 	require.Equal(t, fullOutput, combined, "interrupted + resumed should equal full scan")
 }
 
+func TestRunner_parseURL_schemeCase(t *testing.T) {
+	r, err := New(&Options{})
+	require.Nil(t, err, "could not create httpx runner")
+
+	// schemes are case-insensitive (RFC 3986): uppercase and mixed-case
+	// schemes must parse like their lowercase form instead of being dropped
+	for _, target := range []string{
+		"HTTP://example.com",
+		"Https://example.com:8443/path?q=1",
+		"http://example.com",
+		"https://example.com",
+		"WS://example.com/socket",
+	} {
+		parsed, err := r.parseURL(target)
+		require.NoError(t, err, target)
+		require.Equal(t, "example.com", parsed.Hostname(), target)
+	}
+
+	parsed, err := r.parseURL("HTTP://example.com")
+	require.NoError(t, err)
+	require.Equal(t, "http", parsed.Scheme)
+}
+
 func TestRunner_domain_targets(t *testing.T) {
 	options := &Options{}
 	r, err := New(options)
