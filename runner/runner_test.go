@@ -1509,3 +1509,99 @@ func TestUnsafeRequestFollowsRedirectPath(t *testing.T) {
 	require.NoError(t, results[0].Err)
 }
 
+// Unsafe mode must report the request target it sent on the wire, both in the
+// dumped request and in the result URL, including non RFC compliant paths.
+func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
+	tests := []struct {
+		name       string
+		inputPath  string
+		requestURI string
+		want       string
+	}{
+		{name: "encoded slash via path flag", requestURI: "/some%2Fpath"},
+		{name: "non standard path via path flag", requestURI: "/%invalid", want: "/%invalid"},
+		{name: "non standard path via input", inputPath: "/%invalid", want: "/%invalid"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = listener.Close() }()
+
+			targets := make(chan string, 16)
+			go func() {
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer func() { _ = conn.Close() }()
+						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+						reader := bufio.NewReader(conn)
+						line, err := reader.ReadString('\n')
+						if err != nil {
+							return
+						}
+						if parts := strings.Fields(line); len(parts) == 3 {
+							targets <- parts[1]
+						}
+						for {
+							header, err := reader.ReadString('\n')
+							if err != nil || header == "\r\n" {
+								break
+							}
+						}
+						_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+					}(conn)
+				}
+			}()
+
+			var (
+				mu      sync.Mutex
+				results []Result
+			)
+			base := "http://" + listener.Addr().String()
+			options := &Options{
+				Threads:    1,
+				RateLimit:  10,
+				Retries:    0,
+				Timeout:    5,
+				Methods:    http.MethodGet,
+				Delay:      -1,
+				Unsafe:     true,
+				RequestURI: tt.requestURI,
+				OnResult: func(res Result) {
+					mu.Lock()
+					results = append(results, res)
+					mu.Unlock()
+				},
+				InputTargetHost: []string{base + tt.inputPath},
+			}
+
+			r, err := New(options)
+			require.NoError(t, err)
+			defer r.Close()
+			r.RunEnumeration()
+
+			var got string
+			select {
+			case got = <-targets:
+			default:
+				t.Fatal("no request reached the server")
+			}
+			if tt.want != "" {
+				require.Equal(t, tt.want, got)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Err)
+			require.Contains(t, string(results[0].RequestRaw), "GET "+got+" HTTP/1.1")
+			require.Equal(t, base+got, results[0].URL)
+		})
+	}
+}
+

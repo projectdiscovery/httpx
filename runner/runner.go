@@ -2001,12 +2001,6 @@ retry:
 	if err := URL.MergePath(scanopts.RequestURI, scanopts.Unsafe); err != nil {
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
 	}
-	reqURI := URL.Path
-	// the dumped request keeps the query string as sent on the wire
-	dumpURI := reqURI
-	if dumpURI != "" && !URL.Params.IsEmpty() {
-		dumpURI += "?" + URL.Params.Encode()
-	}
 	var req *retryablehttp.Request
 	ctx := httpx.WithHost(context.Background(), URL.Hostname(), target.CustomIP)
 	req, err = hp.NewRequestWithContext(ctx, method, URL.String())
@@ -2080,7 +2074,7 @@ retry:
 	var requestDump []byte
 	if scanopts.Unsafe {
 		var errDump error
-		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), dumpURI, req.Header, req.Body, rawhttp.DefaultOptions)
+		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), "", req.Header, req.Body, rawhttp.DefaultOptions)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
 		}
@@ -2107,10 +2101,9 @@ retry:
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
 	} else {
-		if r.options.Unsafe {
-			parsedURL.Path = reqURI
-			// if the full url doesn't end with the custom path we pick the original input value
-		} else if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
+		// unsafe mode keeps the path as sent on the wire, otherwise if the full
+		// url doesn't end with the custom path we pick the original input value
+		if !r.options.Unsafe && !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
 			parsedURL.Path = scanopts.RequestURI
 		}
 		fullURL = parsedURL.String()
