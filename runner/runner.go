@@ -37,6 +37,7 @@ import (
 	"github.com/mfonda/simhash"
 	asnmap "github.com/projectdiscovery/asnmap/libs"
 	"github.com/projectdiscovery/httpx/common/authprovider"
+	"github.com/projectdiscovery/httpx/common/authprovider/authx"
 	"github.com/projectdiscovery/httpx/common/customextract"
 	"github.com/projectdiscovery/httpx/common/hashes/jarm"
 	"github.com/projectdiscovery/httpx/common/inputformats"
@@ -2025,10 +2026,14 @@ retry:
 	hp.SetCustomHeaders(req, hp.CustomHeaders)
 
 	// Apply auth strategies if auth provider is configured
+	var queryAuthParams []authx.KV
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
+				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
+					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
+				}
 			}
 		}
 	}
@@ -2098,7 +2103,8 @@ retry:
 		}
 	}
 	// fix the final output url
-	fullURL := req.String()
+	// query auth values are needed on the wire but stay out of the reported URL
+	fullURL := stripQueryAuth(req.String(), queryAuthParams)
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
 	} else {
@@ -3263,4 +3269,37 @@ func isWebSocket(resp *httpx.Response) bool {
 // stripANSI removes ANSI color codes from a string using pre-compiled regex
 func stripANSI(str string) string {
 	return ansiRegex.ReplaceAllString(str, "")
+}
+
+// stripQueryAuth removes the query parameters added by query auth, keeping the
+// other parameters as they were written
+func stripQueryAuth(rawURL string, params []authx.KV) string {
+	if len(params) == 0 {
+		return rawURL
+	}
+	base, query, hasQuery := strings.Cut(rawURL, "?")
+	if !hasQuery {
+		return rawURL
+	}
+	query, fragment, hasFragment := strings.Cut(query, "#")
+	pairs := strings.Split(query, "&")
+	for _, p := range params {
+		for i := len(pairs) - 1; i >= 0; i-- {
+			key, value, _ := strings.Cut(pairs[i], "=")
+			k, errKey := url.QueryUnescape(key)
+			v, errValue := url.QueryUnescape(value)
+			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {
+				pairs = append(pairs[:i], pairs[i+1:]...)
+				break
+			}
+		}
+	}
+	out := base
+	if len(pairs) > 0 {
+		out += "?" + strings.Join(pairs, "&")
+	}
+	if hasFragment {
+		out += "#" + fragment
+	}
+	return out
 }
