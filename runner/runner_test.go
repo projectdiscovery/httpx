@@ -1380,13 +1380,13 @@ func TestUnsafeResultKeepsRequestPath(t *testing.T) {
 	)
 
 	options := &Options{
-		Threads:   1,
-		RateLimit: 10,
-		Retries:   0,
-		Timeout:   5,
-		Methods:   http.MethodGet,
-		Delay:     -1,
-		Unsafe:    true,
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
 		RequestURI: "/some/path",
 		OnResult: func(r Result) {
 			if r.Err != nil || r.URL == "" {
@@ -1428,13 +1428,13 @@ func TestUnsafeRequestKeepsQueryString(t *testing.T) {
 	defer ts.Close()
 
 	options := &Options{
-		Threads:         1,
-		RateLimit:       10,
-		Retries:         0,
-		Timeout:         5,
-		Methods:         http.MethodGet,
-		Delay:           -1,
-		Unsafe:          true,
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
 		RequestURI: "/some/path?x=1&y=2",
 		OnResult: func(res Result) {
 			mu.Lock()
@@ -1481,13 +1481,13 @@ func TestUnsafeRequestFollowsRedirectPath(t *testing.T) {
 	defer ts.Close()
 
 	options := &Options{
-		Threads:   1,
-		RateLimit: 10,
-		Retries:   0,
-		Timeout:   5,
-		Methods:   http.MethodGet,
-		Delay:     -1,
-		Unsafe:    true,
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
 		RequestURI: "/start",
 		OnResult: func(res Result) {
 			mu.Lock()

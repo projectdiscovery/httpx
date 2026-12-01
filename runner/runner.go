@@ -1389,7 +1389,8 @@ func (r *Runner) RunEnumeration() {
 
 			// store responses or chain in directory
 			if resp.Err == nil {
-				URL, _ := urlutil.Parse(resp.URL)
+				// unsafe results keep the path sent on the wire, which may not be RFC compliant
+				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
 				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
