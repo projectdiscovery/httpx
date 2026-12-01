@@ -2002,6 +2002,11 @@ retry:
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
 	}
 	reqURI := URL.Path
+	// the dumped request keeps the query string as sent on the wire
+	dumpURI := reqURI
+	if dumpURI != "" && !URL.Params.IsEmpty() {
+		dumpURI += "?" + URL.Params.Encode()
+	}
 	var req *retryablehttp.Request
 	ctx := httpx.WithHost(context.Background(), URL.Hostname(), target.CustomIP)
 	req, err = hp.NewRequestWithContext(ctx, method, URL.String())
@@ -2075,7 +2080,7 @@ retry:
 	var requestDump []byte
 	if scanopts.Unsafe {
 		var errDump error
-		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), reqURI, req.Header, req.Body, rawhttp.DefaultOptions)
+		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), dumpURI, req.Header, req.Body, rawhttp.DefaultOptions)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
 		}

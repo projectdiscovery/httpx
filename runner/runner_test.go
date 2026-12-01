@@ -1415,8 +1415,9 @@ func TestUnsafeResultKeepsRequestPath(t *testing.T) {
 // rawhttp URIPath dropped it.
 func TestUnsafeRequestKeepsQueryString(t *testing.T) {
 	var (
-		mu  sync.Mutex
-		got string
+		mu      sync.Mutex
+		got     string
+		results []Result
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -1434,8 +1435,12 @@ func TestUnsafeRequestKeepsQueryString(t *testing.T) {
 		Methods:         http.MethodGet,
 		Delay:           -1,
 		Unsafe:          true,
-		RequestURI:      "/some/path?x=1&y=2",
-		OnResult:        func(r Result) {},
+		RequestURI: "/some/path?x=1&y=2",
+		OnResult: func(res Result) {
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
+		},
 		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
 	}
 
@@ -1447,6 +1452,8 @@ func TestUnsafeRequestKeepsQueryString(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, "/some/path?x=1&y=2", got)
+	require.Len(t, results, 1)
+	require.Contains(t, string(results[0].RequestRaw), "GET /some/path?x=1&y=2")
 }
 
 // Unsafe mode must follow a redirect to the redirect target's own path.
