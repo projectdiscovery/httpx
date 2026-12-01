@@ -3206,9 +3206,6 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		return false
 	}
 
-	if isCdnIP && slices.Contains(r.options.CustomPorts, port) {
-		return true
-	}
 	// If the target is part of the CDN ips range - only ports 80 and 443 are allowed
 	if isCdnIP && port != "80" && port != "443" {
 		return true
