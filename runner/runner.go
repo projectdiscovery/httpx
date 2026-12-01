@@ -2074,10 +2074,23 @@ retry:
 	}
 	var requestDump []byte
 	if scanopts.Unsafe {
+		// hp.Do consumed req.Body, so restore it before dumping
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
+		}
 		var errDump error
 		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), "", req.Header, req.Body, rawhttp.DefaultOptions)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
+		}
+		// DumpRequestRaw rewrites every LF in the dump to CRLF, body included,
+		// so put the original body bytes back
+		if scanopts.RequestBody != "" {
+			converted := []byte(strings.ReplaceAll(scanopts.RequestBody, "\n", "\r\n"))
+			if bytes.HasSuffix(requestDump, converted) {
+				requestDump = append(requestDump[:len(requestDump)-len(converted)], scanopts.RequestBody...)
+			}
 		}
 	} else {
 		// Create a copy on the fly of the request body
