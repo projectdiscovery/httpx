@@ -72,7 +72,10 @@ func TestRunStopsOnCancel(t *testing.T) {
 
 	_ = pool.Close()
 	select {
-	case <-done:
+	case runErr := <-done:
+		if runErr != nil {
+			t.Logf("Run returned: %v", runErr)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run is stuck on a full pool after cancel: goroutine leaked")
 	}
