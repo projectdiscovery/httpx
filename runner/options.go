@@ -906,6 +906,9 @@ func (options *Options) ValidateOptions() error {
 		return fmt.Errorf("invalid protocol: %s", options.Protocol)
 	}
 
+	if options.Threads < 0 {
+		return fmt.Errorf("invalid threads %d, must be 0 or greater", options.Threads)
+	}
 	if options.Threads == 0 {
 		gologger.Info().Msgf("Threads automatically set to %d", defaultThreads)
 		options.Threads = defaultThreads
