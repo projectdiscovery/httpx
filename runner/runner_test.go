@@ -1544,9 +1544,13 @@ func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
 						if err != nil {
 							return
 						}
-						if parts := strings.Fields(line); len(parts) == 3 {
-							targets <- parts[1]
+						// httpx may probe https on the same port first, so skip
+						// connections that do not start with an HTTP/1 request line.
+						parts := strings.Fields(line)
+						if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/1.") {
+							return
 						}
+						targets <- parts[1]
 						for {
 							header, err := reader.ReadString('\n')
 							if err != nil || header == "\r\n" {
@@ -1588,7 +1592,7 @@ func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
 			var got string
 			select {
 			case got = <-targets:
-			default:
+			case <-time.After(5 * time.Second):
 				t.Fatal("no request reached the server")
 			}
 			if tt.want != "" {
