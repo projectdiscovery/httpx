@@ -421,3 +421,30 @@ func TestDefaultBrowserLauncherKeepsFlagsWithoutBin(t *testing.T) {
 	require.False(t, fallback.Has("disable-ipc-flooding-protection"))
 	require.Equal(t, "/cache/chrome-headless-shell", configured.Get(flags.Bin))
 }
+
+func TestScreenshotUsesProxy(t *testing.T) {
+	if _, ok := launcher.LookPath(); !ok {
+		t.Skip("chrome is not installed")
+	}
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, "<h1>VIA-PROXY</h1>")
+	}))
+	defer proxy.Close()
+
+	r, err := New(&Options{
+		Screenshot:         true,
+		UseInstalledChrome: true,
+		Proxy:              proxy.URL,
+		Timeout:            5,
+		OnResult:           func(Result) {},
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	// .invalid never resolves, so only the proxy can answer it
+	_, body, _, err := r.browser.ScreenshotWithBody("http://httpx-proxy.invalid/", 10*time.Second, time.Second, nil, false, nil)
+	require.NoError(t, err)
+	require.Contains(t, body, "VIA-PROXY")
+}

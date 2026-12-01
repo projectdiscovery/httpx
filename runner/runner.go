@@ -381,7 +381,7 @@ func New(options *Options) (*Runner, error) {
 	scanopts.extractRegexps = make(map[string]*regexp.Regexp)
 	if options.Screenshot {
 		// The browser download goes through -proxy / -http-proxy too.
-		browser, err := newBrowser(options.HTTPProxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
+		browser, err := newBrowser(options.Proxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
 		if err != nil {
 			return nil, err
 		}
