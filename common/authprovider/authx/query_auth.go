@@ -41,9 +41,9 @@ func (s *QueryAuthStrategy) ApplyOnRR(req *retryablehttp.Request) {
 	req.Request.URL.RawQuery = q.Encode()
 	// req.String(), which the raw client sends in unsafe mode, is built from
 	// the urlutil URL, so the params have to land there too
-	if req.URL != nil && req.URL.Params != nil {
+	if req.URL != nil && req.Params != nil {
 		for _, p := range s.Data.Params {
-			req.URL.Params.Add(p.Key, p.Value)
+			req.Params.Add(p.Key, p.Value)
 		}
 	}
 }
