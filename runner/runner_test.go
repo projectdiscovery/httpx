@@ -1410,3 +1410,95 @@ func TestUnsafeResultKeepsRequestPath(t *testing.T) {
 	require.Len(t, results, 1)
 	require.Equal(t, ts.URL+"/some/path", results[0].URL)
 }
+
+// Unsafe mode must send the query string on the wire. Passing URL.Path as the
+// rawhttp URIPath dropped it.
+func TestUnsafeRequestKeepsQueryString(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		got string
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.RequestURI
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	options := &Options{
+		Threads:         1,
+		RateLimit:       10,
+		Retries:         0,
+		Timeout:         5,
+		Methods:         http.MethodGet,
+		Delay:           -1,
+		Unsafe:          true,
+		RequestURI:      "/some/path?x=1&y=2",
+		OnResult:        func(r Result) {},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, "/some/path?x=1&y=2", got)
+}
+
+// Unsafe mode must follow a redirect to the redirect target's own path.
+// Passing the original path as the rawhttp URIPath made every hop re-request
+// it, looping to the redirect limit.
+func TestUnsafeRequestFollowsRedirectPath(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		finalHits int
+		results   []Result
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			mu.Lock()
+			finalHits++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	options := &Options{
+		Threads:   1,
+		RateLimit: 10,
+		Retries:   0,
+		Timeout:   5,
+		Methods:   http.MethodGet,
+		Delay:     -1,
+		Unsafe:    true,
+		RequestURI: "/start",
+		OnResult: func(res Result) {
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, finalHits)
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+}
+

@@ -2050,7 +2050,7 @@ retry:
 	if scanopts.Unsafe {
 		req.Header.Add("Connection", "close")
 	}
-	resp, err := hp.Do(req, httpx.UnsafeOptions{URIPath: reqURI})
+	resp, err := hp.Do(req, httpx.UnsafeOptions{})
 	if r.options.ShowStatistics {
 		r.stats.IncrementCounter("requests", 1)
 	}
