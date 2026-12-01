@@ -2074,6 +2074,11 @@ retry:
 	}
 	var requestDump []byte
 	if scanopts.Unsafe {
+		// hp.Do consumed req.Body, so restore it before dumping
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
+		}
 		var errDump error
 		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), reqURI, req.Header, req.Body, rawhttp.DefaultOptions)
 		if errDump != nil {
