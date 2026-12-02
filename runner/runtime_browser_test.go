@@ -16,6 +16,7 @@ import (
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/gologger/levels"
 	"github.com/projectdiscovery/gologger/writer"
+	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/projectdiscovery/rod/lib/launcher"
 	"github.com/projectdiscovery/rod/lib/proto"
 	wappalyzer "github.com/projectdiscovery/wappalyzergo"
@@ -113,13 +114,17 @@ func TestRunnerRuntimeResponseEligibility(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		path        string
+		method      string
+		customIP    string
 		follow      bool
 		status      int
 		wantRuntime bool
 	}{
-		{name: "unfollowed redirect", path: "/redirect", status: http.StatusMovedPermanently},
-		{name: "JSON", path: "/json", status: http.StatusOK},
-		{name: "followed redirect", path: "/redirect", follow: true, status: http.StatusOK, wantRuntime: true},
+		{name: "unfollowed redirect", path: "/redirect", method: http.MethodGet, status: http.StatusMovedPermanently},
+		{name: "JSON", path: "/json", method: http.MethodGet, status: http.StatusOK},
+		{name: "followed redirect", path: "/redirect", method: http.MethodGet, follow: true, status: http.StatusOK, wantRuntime: true},
+		{name: "POST", path: "/final", method: http.MethodPost, status: http.StatusOK},
+		{name: "pinned target", path: "/final", method: http.MethodGet, customIP: "127.0.0.1", status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var navigations atomic.Int32
@@ -142,24 +147,36 @@ func TestRunnerRuntimeResponseEligibility(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			results := probe(t, &Options{
+			options := &Options{
+				Threads:            1,
+				Timeout:            5,
 				TechDetect:         true,
 				TechDetectRuntime:  true,
 				UseInstalledChrome: true,
 				ScreenshotTimeout:  10 * time.Second,
 				FollowRedirects:    tc.follow,
 				MaxRedirects:       5,
-			}, srv.URL+tc.path)
+			}
+			require.NoError(t, options.ValidateOptions())
+			r, err := New(options)
+			require.NoError(t, err)
+			defer r.Close()
 
-			require.Len(t, results, 1)
-			require.Equal(t, tc.status, results[0].StatusCode)
-			require.Contains(t, results[0].Technologies, "Nginx")
+			target := httpx.Target{Host: srv.URL + tc.path, CustomIP: tc.customIP}
+			if tc.customIP != "" {
+				target.Host = strings.Replace(target.Host, "127.0.0.1", "localhost", 1)
+			}
+			result := r.analyze(r.hp, httpx.HTTP, target, tc.method, targetLine{Target: target.Host, IP: target.CustomIP}, &r.scanopts)
+
+			require.NoError(t, result.Err)
+			require.Equal(t, tc.status, result.StatusCode)
+			require.Contains(t, result.Technologies, "Nginx")
 			if tc.wantRuntime {
 				require.Positive(t, navigations.Load())
-				require.Contains(t, results[0].Technologies, "jQuery:3.7.1")
+				require.Contains(t, result.Technologies, "jQuery:3.7.1")
 			} else {
 				require.Zero(t, navigations.Load())
-				require.NotContains(t, results[0].Technologies, "jQuery:3.7.1")
+				require.NotContains(t, result.Technologies, "jQuery:3.7.1")
 			}
 		})
 	}
@@ -170,10 +187,10 @@ func TestRunnerRuntimeHeaderIsolation(t *testing.T) {
 		t.Skip("chrome is not installed")
 	}
 
-	var sameOriginHeader, crossOriginHeader atomic.Pointer[string]
+	const token = "test-runtime-token"
+	var sameOriginHeaders, crossOriginHeaders atomic.Pointer[http.Header]
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		header := req.Header.Get("X-Test")
-		crossOriginHeader.Store(&header)
+		crossOriginHeaders.Store(&req.Header)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer other.Close()
@@ -181,8 +198,7 @@ func TestRunnerRuntimeHeaderIsolation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/same-origin":
-			header := req.Header.Get("X-Test")
-			sameOriginHeader.Store(&header)
+			sameOriginHeaders.Store(&req.Header)
 			w.WriteHeader(http.StatusNoContent)
 		case "/":
 			w.Header().Set("Content-Type", "text/html")
@@ -193,22 +209,36 @@ func TestRunnerRuntimeHeaderIsolation(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	secrets := filepath.Join(t.TempDir(), "secrets.yaml")
+	require.NoError(t, os.WriteFile(secrets, []byte(fmt.Sprintf(`id: test
+info:
+  name: test
+static:
+  - type: BearerToken
+    domains:
+      - %s
+    token: %s
+`, srv.Listener.Addr(), token)), 0o600))
+
 	results := probe(t, &Options{
 		TechDetect:         true,
 		TechDetectRuntime:  true,
 		UseInstalledChrome: true,
 		ScreenshotTimeout:  10 * time.Second,
 		CustomHeaders:      []string{"X-Test: same-origin"},
+		SecretFile:         secrets,
 	}, srv.URL)
 
 	require.Len(t, results, 1)
 	require.Contains(t, results[0].Technologies, "jQuery:3.7.1")
-	sameOrigin := sameOriginHeader.Load()
+	sameOrigin := sameOriginHeaders.Load()
 	require.NotNil(t, sameOrigin)
-	require.Equal(t, "same-origin", *sameOrigin)
-	crossOrigin := crossOriginHeader.Load()
+	require.Equal(t, "same-origin", sameOrigin.Get("X-Test"))
+	require.Equal(t, "Bearer "+token, sameOrigin.Get("Authorization"))
+	crossOrigin := crossOriginHeaders.Load()
 	require.NotNil(t, crossOrigin)
-	require.Empty(t, *crossOrigin)
+	require.Empty(t, crossOrigin.Get("X-Test"))
+	require.Empty(t, crossOrigin.Get("Authorization"))
 }
 
 func TestRunnerRuntimeQueryAuthAndCollectionTimeout(t *testing.T) {

@@ -742,8 +742,8 @@ func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[strin
 // fingerprintTechnologiesWithRuntime renders the probe URL in the headless browser and runs
 // wappalyzer's runtime fingerprinting against it, combining the passive header/body
 // evidence with JavaScript/DOM/script evidence collected from the rendered page.
-func (r *Runner) fingerprintTechnologiesWithRuntime(navigationURL string, headers map[string][]string, body []byte, timeout, idle time.Duration) (map[string]struct{}, error) {
-	page, cleanup, err := r.browser.NavigateForRuntime(navigationURL, timeout, idle, r.options.CustomHeaders)
+func (r *Runner) fingerprintTechnologiesWithRuntime(navigationURL string, navHeaders []string, headers map[string][]string, body []byte, timeout, idle time.Duration) (map[string]struct{}, error) {
+	page, cleanup, err := r.browser.NavigateForRuntime(navigationURL, timeout, idle, navHeaders)
 	if err != nil {
 		return nil, err
 	}
@@ -2060,13 +2060,25 @@ retry:
 
 	// Apply auth strategies if auth provider is configured
 	var queryAuthParams []authx.KV
+	var authHeaders []string
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
+			before := req.Header.Clone()
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
 				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
 					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
 				}
+			}
+			for name, values := range req.Header {
+				if slices.Equal(before[name], values) {
+					continue
+				}
+				separator := ", "
+				if strings.EqualFold(name, "Cookie") {
+					separator = "; "
+				}
+				authHeaders = append(authHeaders, name+": "+strings.Join(values, separator))
 			}
 		}
 	}
@@ -2541,10 +2553,10 @@ retry:
 	if scanopts.TechDetect {
 		usedRuntimeDetection := false
 		contentType, _, contentTypeErr := mime.ParseMediaType(http.Header(resp.Headers).Get("Content-Type"))
-		if scanopts.TechDetectRuntime && r.browser != nil &&
+		if scanopts.TechDetectRuntime && r.browser != nil && method == http.MethodGet && target.CustomIP == "" &&
 			(resp.StatusCode < 300 || resp.StatusCode >= 400) &&
 			contentTypeErr == nil && (contentType == "text/html" || contentType == "application/xhtml+xml") {
-			runtimeMatches, err := r.fingerprintTechnologiesWithRuntime(req.String(), resp.Headers, resp.Data, scanopts.ScreenshotTimeout, scanopts.ScreenshotIdle)
+			runtimeMatches, err := r.fingerprintTechnologiesWithRuntime(req.String(), append(slices.Clone(r.options.CustomHeaders), authHeaders...), resp.Headers, resp.Data, scanopts.ScreenshotTimeout, scanopts.ScreenshotIdle)
 			if err != nil && len(queryAuthParams) > 0 {
 				// Browser errors can include the authenticated URL.
 				gologger.Warning().Msgf("Could not run runtime technology detection '%s'", fullURL)
