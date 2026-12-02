@@ -116,6 +116,7 @@ func TestRunnerRuntimeResponseEligibility(t *testing.T) {
 		path        string
 		method      string
 		customIP    string
+		customHost  string
 		follow      bool
 		status      int
 		wantRuntime bool
@@ -125,6 +126,7 @@ func TestRunnerRuntimeResponseEligibility(t *testing.T) {
 		{name: "followed redirect", path: "/redirect", method: http.MethodGet, follow: true, status: http.StatusOK, wantRuntime: true},
 		{name: "POST", path: "/final", method: http.MethodPost, status: http.StatusOK},
 		{name: "pinned target", path: "/final", method: http.MethodGet, customIP: "127.0.0.1", status: http.StatusOK},
+		{name: "custom host", path: "/vhost", method: http.MethodGet, customHost: "vhost.example", status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var navigations atomic.Int32
@@ -132,7 +134,9 @@ func TestRunnerRuntimeResponseEligibility(t *testing.T) {
 				if req.Header.Get("Sec-Fetch-Mode") == "navigate" {
 					navigations.Add(1)
 				}
-				w.Header().Set("Server", "nginx")
+				if req.URL.Path != "/vhost" {
+					w.Header().Set("Server", "nginx")
+				}
 				switch req.URL.Path {
 				case "/redirect":
 					w.Header().Set("Content-Type", "text/html")
@@ -141,6 +145,13 @@ func TestRunnerRuntimeResponseEligibility(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = fmt.Fprint(w, `{"ok":true}`)
 				case "/final":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = fmt.Fprint(w, runtimeOnlyPage)
+				case "/vhost":
+					// The passive marker is only served for the requested virtual host.
+					if req.Host == "vhost.example" {
+						w.Header().Set("Server", "nginx")
+					}
 					w.Header().Set("Content-Type", "text/html; charset=utf-8")
 					_, _ = fmt.Fprint(w, runtimeOnlyPage)
 				}
@@ -162,7 +173,7 @@ func TestRunnerRuntimeResponseEligibility(t *testing.T) {
 			require.NoError(t, err)
 			defer r.Close()
 
-			target := httpx.Target{Host: srv.URL + tc.path, CustomIP: tc.customIP}
+			target := httpx.Target{Host: srv.URL + tc.path, CustomIP: tc.customIP, CustomHost: tc.customHost}
 			if tc.customIP != "" {
 				target.Host = strings.Replace(target.Host, "127.0.0.1", "localhost", 1)
 			}

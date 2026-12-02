@@ -2553,7 +2553,7 @@ retry:
 	if scanopts.TechDetect {
 		usedRuntimeDetection := false
 		contentType, _, contentTypeErr := mime.ParseMediaType(http.Header(resp.Headers).Get("Content-Type"))
-		if scanopts.TechDetectRuntime && r.browser != nil && method == http.MethodGet && target.CustomIP == "" &&
+		if scanopts.TechDetectRuntime && r.browser != nil && method == http.MethodGet && target.CustomIP == "" && target.CustomHost == "" &&
 			(resp.StatusCode < 300 || resp.StatusCode >= 400) &&
 			contentTypeErr == nil && (contentType == "text/html" || contentType == "application/xhtml+xml") {
 			runtimeMatches, err := r.fingerprintTechnologiesWithRuntime(req.String(), append(slices.Clone(r.options.CustomHeaders), authHeaders...), resp.Headers, resp.Data, scanopts.ScreenshotTimeout, scanopts.ScreenshotIdle)
