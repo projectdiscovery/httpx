@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
 	"go.uber.org/multierr"
@@ -17,6 +18,8 @@ type oneTimePool struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	FastDialer      *fastdialer.Dialer
+	// dialFn dials the pool address; overridable in tests
+	dialFn func(ctx context.Context) (net.Conn, error)
 }
 
 func newOneTimePool(ctx context.Context, address string, poolSize int) (*oneTimePool, error) {
@@ -30,11 +33,24 @@ func newOneTimePool(ctx context.Context, address string, poolSize int) (*oneTime
 		idleConnections: idleConnections,
 		InFlightConns:   inFlightConns,
 	}
+	pool.dialFn = pool.dial
 	if ctx != nil {
 		pool.ctx = ctx
 	}
 	pool.ctx, pool.cancel = context.WithCancel(ctx)
 	return pool, nil
+}
+
+// dialRetryDelay is how long Run waits before redialing a failed target
+const dialRetryDelay = 100 * time.Millisecond
+
+// dial connects to the pool address through the fast dialer when one is set
+func (p *oneTimePool) dial(ctx context.Context) (net.Conn, error) {
+	if p.FastDialer != nil {
+		return p.FastDialer.Dial(ctx, "tcp", p.address)
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", p.address)
 }
 
 // Acquire acquires an idle connection from the pool
@@ -52,23 +68,24 @@ func (p *oneTimePool) Acquire(c context.Context) (net.Conn, error) {
 
 func (p *oneTimePool) Run() error {
 	for {
+		conn, err := p.dialFn(p.ctx)
+		if err != nil {
+			// a target that refuses connections fails instantly; wait
+			// between attempts or the loop spins at full cpu
+			select {
+			case <-p.ctx.Done():
+				return p.ctx.Err()
+			case <-time.After(dialRetryDelay):
+			}
+			continue
+		}
+		p.InFlightConns.Add(conn)
 		select {
 		case <-p.ctx.Done():
+			p.InFlightConns.Remove(conn)
+			_ = conn.Close()
 			return p.ctx.Err()
-		default:
-			var (
-				conn net.Conn
-				err  error
-			)
-			if p.FastDialer != nil {
-				conn, err = p.FastDialer.Dial(p.ctx, "tcp", p.address)
-			} else {
-				conn, err = net.Dial("tcp", p.address)
-			}
-			if err == nil {
-				p.InFlightConns.Add(conn)
-				p.idleConnections <- conn
-			}
+		case p.idleConnections <- conn:
 		}
 	}
 }
