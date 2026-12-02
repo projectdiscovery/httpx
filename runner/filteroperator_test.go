@@ -27,6 +27,9 @@ func TestFilterOperatorParse(t *testing.T) {
 			{in: ">=5", operator: ">=", value: 5 * time.Second},
 			// Surrounding spaces are trimmed.
 			{in: ">= 5s ", operator: ">=", value: 5 * time.Second},
+			{in: " >= 5s ", operator: ">=", value: 5 * time.Second},
+			{in: ">=-1s", operator: ">=", value: -time.Second},
+			{in: ">=1m30s", operator: ">=", value: 90 * time.Second},
 		} {
 			t.Run(tc.in, func(t *testing.T) {
 				operator, value, err := f.Parse(tc.in)
@@ -42,6 +45,17 @@ func TestFilterOperatorParse(t *testing.T) {
 			// No operator at all.
 			"1s",
 			"",
+			// An unknown prefix must not silently bypass the operator switch.
+			"abc>1s",
+			"==1s",
+			// Chained comparisons are not a supported expression.
+			"<1s>2s",
+			">1s<2s",
+			// Repeated operators must not discard the rest of the expression.
+			">1s>2s",
+			"<=1s<=2s",
+			"!=1s!=2s",
+			">1s>",
 			// An operator with nothing after it.
 			">=",
 			// Not a number and not a duration.
