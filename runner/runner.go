@@ -2517,12 +2517,19 @@ retry:
 	// extract regex
 	var extractResult = map[string][]string{}
 	if scanopts.extractRegexps != nil {
-		for regex, compiledRegex := range scanopts.extractRegexps {
-			matches := compiledRegex.FindAllString(string(resp.Raw), -1)
+		// sorted so the output and extract_regex do not depend on map order
+		regexes := make([]string, 0, len(scanopts.extractRegexps))
+		for regex := range scanopts.extractRegexps {
+			regexes = append(regexes, regex)
+		}
+		sort.Strings(regexes)
+		for _, regex := range regexes {
+			matches := scanopts.extractRegexps[regex].FindAllString(string(resp.Raw), -1)
 			if len(matches) > 0 {
 				matches = sliceutil.Dedupe(matches)
 				builder.WriteString(" [" + strings.Join(matches, ",") + "]")
 				extractResult[regex] = matches
+				extractRegex = append(extractRegex, matches...)
 			}
 		}
 	}
