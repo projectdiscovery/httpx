@@ -27,11 +27,11 @@ func (f FilterOperator) Parse(flagValue string) (string, time.Duration, error) {
 		value    time.Duration
 		err      error
 	)
+	flagValue = strings.TrimSpace(flagValue)
 	for _, op := range compareOperators {
-		if strings.Contains(flagValue, op) {
-			splittedFlagValue := strings.SplitAfter(flagValue, op)
-			operator = strings.Trim(splittedFlagValue[0], " ")
-			timeVal := strings.Trim(splittedFlagValue[1], " ")
+		if strings.HasPrefix(flagValue, op) {
+			operator = op
+			timeVal := strings.TrimSpace(strings.TrimPrefix(flagValue, op))
 			value, err = time.ParseDuration(timeVal)
 			if err != nil && strings.Contains(err.Error(), "missing unit") {
 				// A bare number is read as seconds. This retry used to drop its
