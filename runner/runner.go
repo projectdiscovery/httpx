@@ -37,6 +37,7 @@ import (
 	"github.com/mfonda/simhash"
 	asnmap "github.com/projectdiscovery/asnmap/libs"
 	"github.com/projectdiscovery/httpx/common/authprovider"
+	"github.com/projectdiscovery/httpx/common/authprovider/authx"
 	"github.com/projectdiscovery/httpx/common/customextract"
 	"github.com/projectdiscovery/httpx/common/hashes/jarm"
 	"github.com/projectdiscovery/httpx/common/inputformats"
@@ -381,7 +382,7 @@ func New(options *Options) (*Runner, error) {
 	scanopts.extractRegexps = make(map[string]*regexp.Regexp)
 	if options.Screenshot || options.TechDetectRuntime {
 		// The browser download goes through -proxy / -http-proxy too.
-		browser, err := newBrowser(options.HTTPProxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
+		browser, err := newBrowser(options.Proxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
 		if err != nil {
 			return nil, err
 		}
@@ -1312,7 +1313,7 @@ func (r *Runner) RunEnumeration() {
 			if len(r.options.OutputFilterString) > 0 && stringsutil.ContainsAnyI(resp.Raw, r.options.OutputFilterString...) {
 				continue
 			}
-			if len(r.options.OutputFilterFavicon) > 0 && stringsutil.ContainsAnyI(resp.FavIconMMH3, r.options.OutputFilterFavicon...) {
+			if len(r.options.OutputFilterFavicon) > 0 && stringsutil.EqualFoldAny(resp.FavIconMMH3, r.options.OutputFilterFavicon...) {
 				continue
 			}
 			if len(r.options.matchStatusCode) > 0 && !sliceutil.Contains(r.options.matchStatusCode, resp.StatusCode) {
@@ -1424,7 +1425,8 @@ func (r *Runner) RunEnumeration() {
 
 			// store responses or chain in directory
 			if resp.Err == nil {
-				URL, _ := urlutil.Parse(resp.URL)
+				// unsafe results keep the path sent on the wire, which may not be RFC compliant
+				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
 				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
@@ -2032,7 +2034,6 @@ retry:
 		URL.TrimPort()
 	}
 
-	var reqURI string
 	// retry with unsafe
 	if err := URL.MergePath(scanopts.RequestURI, scanopts.Unsafe); err != nil {
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
@@ -2060,10 +2061,14 @@ retry:
 	hp.SetCustomHeaders(req, hp.CustomHeaders)
 
 	// Apply auth strategies if auth provider is configured
+	var queryAuthParams []authx.KV
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
+				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
+					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
+				}
 			}
 		}
 	}
@@ -2085,7 +2090,7 @@ retry:
 	if scanopts.Unsafe {
 		req.Header.Add("Connection", "close")
 	}
-	resp, err := hp.Do(req, httpx.UnsafeOptions{URIPath: reqURI})
+	resp, err := hp.Do(req, httpx.UnsafeOptions{})
 	if r.options.ShowStatistics {
 		r.stats.IncrementCounter("requests", 1)
 	}
@@ -2109,10 +2114,23 @@ retry:
 	}
 	var requestDump []byte
 	if scanopts.Unsafe {
+		// hp.Do consumed req.Body, so restore it before dumping
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
+		}
 		var errDump error
-		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), reqURI, req.Header, req.Body, rawhttp.DefaultOptions)
+		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), "", req.Header, req.Body, rawhttp.DefaultOptions)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
+		}
+		// DumpRequestRaw rewrites every LF in the dump to CRLF, body included,
+		// so put the original body bytes back
+		if scanopts.RequestBody != "" {
+			converted := []byte(strings.ReplaceAll(scanopts.RequestBody, "\n", "\r\n"))
+			if bytes.HasSuffix(requestDump, converted) {
+				requestDump = append(requestDump[:len(requestDump)-len(converted)], scanopts.RequestBody...)
+			}
 		}
 	} else {
 		// Create a copy on the fly of the request body
@@ -2133,14 +2151,14 @@ retry:
 		}
 	}
 	// fix the final output url
-	fullURL := req.String()
+	// query auth values are needed on the wire but stay out of the reported URL
+	fullURL := stripQueryAuth(req.String(), queryAuthParams)
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
 	} else {
-		if r.options.Unsafe {
-			parsedURL.Path = reqURI
-			// if the full url doesn't end with the custom path we pick the original input value
-		} else if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
+		// unsafe mode keeps the path as sent on the wire, otherwise if the full
+		// url doesn't end with the custom path we pick the original input value
+		if !r.options.Unsafe && !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
 			parsedURL.Path = scanopts.RequestURI
 		}
 		fullURL = parsedURL.String()
@@ -2585,6 +2603,7 @@ retry:
 	if scanopts.Favicon {
 		var err error
 		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, finalURL, true)
+		faviconURL = stripQueryAuth(faviconURL, queryAuthParams)
 		if err == nil {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -3261,9 +3280,6 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		return false
 	}
 
-	if isCdnIP && slices.Contains(r.options.CustomPorts, port) {
-		return true
-	}
 	// If the target is part of the CDN ips range - only ports 80 and 443 are allowed
 	if isCdnIP && port != "80" && port != "443" {
 		return true
@@ -3274,7 +3290,7 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 
 // parseURL parses url based on cli option(unsafe)
 func (r *Runner) parseURL(url string) (*urlutil.URL, error) {
-	urlx, err := urlutil.ParseURL(url, r.options.Unsafe)
+	urlx, err := urlutil.ParseURL(stringz.NormalizeScheme(url), r.options.Unsafe)
 	if err != nil {
 		gologger.Debug().Msgf("failed to parse url %v got %v in unsafe:%v", url, err, r.options.Unsafe)
 	}
@@ -3318,4 +3334,37 @@ func isWebSocket(resp *httpx.Response) bool {
 // stripANSI removes ANSI color codes from a string using pre-compiled regex
 func stripANSI(str string) string {
 	return ansiRegex.ReplaceAllString(str, "")
+}
+
+// stripQueryAuth removes the query parameters added by query auth, keeping the
+// other parameters as they were written
+func stripQueryAuth(rawURL string, params []authx.KV) string {
+	if len(params) == 0 {
+		return rawURL
+	}
+	base, query, hasQuery := strings.Cut(rawURL, "?")
+	if !hasQuery {
+		return rawURL
+	}
+	query, fragment, hasFragment := strings.Cut(query, "#")
+	pairs := strings.Split(query, "&")
+	for _, p := range params {
+		for i := len(pairs) - 1; i >= 0; i-- {
+			key, value, _ := strings.Cut(pairs[i], "=")
+			k, errKey := url.QueryUnescape(key)
+			v, errValue := url.QueryUnescape(value)
+			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {
+				pairs = append(pairs[:i], pairs[i+1:]...)
+				break
+			}
+		}
+	}
+	out := base
+	if len(pairs) > 0 {
+		out += "?" + strings.Join(pairs, "&")
+	}
+	if hasFragment {
+		out += "#" + fragment
+	}
+	return out
 }

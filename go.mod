@@ -9,7 +9,7 @@ require (
 	github.com/dop251/goja v0.0.0-20260311135729-065cd970411c
 	github.com/dustin/go-humanize v1.1.0
 	github.com/go-faker/faker/v4 v4.12.0
-	github.com/go-sql-driver/mysql v1.10.2
+	github.com/go-sql-driver/mysql v1.11.0
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/gocarina/gocsv v0.0.0-20240520201108-78e41c74b4b1
 	github.com/happyhackingspace/dit v0.0.36
@@ -25,28 +25,28 @@ require (
 	github.com/projectdiscovery/awesome-search-queries v0.0.0-20260104120501-961ef30f7193
 	github.com/projectdiscovery/cdncheck v1.4.0
 	github.com/projectdiscovery/clistats v0.1.11
-	github.com/projectdiscovery/dsl v0.9.4
-	github.com/projectdiscovery/fastdialer v0.6.4
-	github.com/projectdiscovery/fdmax v0.0.7
+	github.com/projectdiscovery/dsl v0.9.5
+	github.com/projectdiscovery/fastdialer v0.6.5
+	github.com/projectdiscovery/fdmax v0.0.8
 	github.com/projectdiscovery/goconfig v0.0.2
-	github.com/projectdiscovery/goflags v0.2.2
+	github.com/projectdiscovery/goflags v0.2.3
 	github.com/projectdiscovery/gologger v1.1.77
-	github.com/projectdiscovery/hmap v0.0.106
+	github.com/projectdiscovery/hmap v0.0.107
 	github.com/projectdiscovery/mapcidr v1.1.97
-	github.com/projectdiscovery/networkpolicy v0.1.59
-	github.com/projectdiscovery/ratelimit v0.1.0
-	github.com/projectdiscovery/rawhttp v0.3.2
-	github.com/projectdiscovery/retryablehttp-go v1.3.36
+	github.com/projectdiscovery/networkpolicy v0.1.60
+	github.com/projectdiscovery/ratelimit v0.1.1
+	github.com/projectdiscovery/rawhttp v0.3.3
+	github.com/projectdiscovery/retryablehttp-go v1.3.37
 	github.com/projectdiscovery/rod v0.117.0
-	github.com/projectdiscovery/tlsx v1.5.0
+	github.com/projectdiscovery/tlsx v1.5.1
 	github.com/projectdiscovery/useragent v0.0.110
 	github.com/projectdiscovery/utils v0.11.17
-	github.com/projectdiscovery/wappalyzergo v0.3.11
+	github.com/projectdiscovery/wappalyzergo v0.3.12
 	github.com/rs/xid v1.6.0
 	github.com/seh-msft/burpxml v1.0.1
 	github.com/spaolacci/murmur3 v1.1.0
 	github.com/stretchr/testify v1.12.1
-	github.com/weppos/publicsuffix-go v0.50.4-0.20260918082853-3c3d7dc4a0cb
+	github.com/weppos/publicsuffix-go v0.50.4
 	github.com/zmap/zcrypto v0.0.0-20261015050653-aa1de3126e87
 	go.mongodb.org/mongo-driver v1.17.10
 	go.uber.org/multierr v1.11.0
