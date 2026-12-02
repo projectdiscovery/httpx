@@ -25,23 +25,23 @@ require (
 	github.com/projectdiscovery/awesome-search-queries v0.0.0-20260104120501-961ef30f7193
 	github.com/projectdiscovery/cdncheck v1.4.0
 	github.com/projectdiscovery/clistats v0.1.11
-	github.com/projectdiscovery/dsl v0.9.4
-	github.com/projectdiscovery/fastdialer v0.6.4
-	github.com/projectdiscovery/fdmax v0.0.7
+	github.com/projectdiscovery/dsl v0.9.5
+	github.com/projectdiscovery/fastdialer v0.6.5
+	github.com/projectdiscovery/fdmax v0.0.8
 	github.com/projectdiscovery/goconfig v0.0.2
-	github.com/projectdiscovery/goflags v0.2.2
+	github.com/projectdiscovery/goflags v0.2.3
 	github.com/projectdiscovery/gologger v1.1.77
-	github.com/projectdiscovery/hmap v0.0.106
+	github.com/projectdiscovery/hmap v0.0.107
 	github.com/projectdiscovery/mapcidr v1.1.97
-	github.com/projectdiscovery/networkpolicy v0.1.59
-	github.com/projectdiscovery/ratelimit v0.1.0
-	github.com/projectdiscovery/rawhttp v0.3.2
-	github.com/projectdiscovery/retryablehttp-go v1.3.36
+	github.com/projectdiscovery/networkpolicy v0.1.60
+	github.com/projectdiscovery/ratelimit v0.1.1
+	github.com/projectdiscovery/rawhttp v0.3.3
+	github.com/projectdiscovery/retryablehttp-go v1.3.37
 	github.com/projectdiscovery/rod v0.117.0
-	github.com/projectdiscovery/tlsx v1.5.0
+	github.com/projectdiscovery/tlsx v1.5.1
 	github.com/projectdiscovery/useragent v0.0.110
 	github.com/projectdiscovery/utils v0.11.17
-	github.com/projectdiscovery/wappalyzergo v0.3.11
+	github.com/projectdiscovery/wappalyzergo v0.3.12
 	github.com/rs/xid v1.6.0
 	github.com/seh-msft/burpxml v1.0.1
 	github.com/spaolacci/murmur3 v1.1.0
