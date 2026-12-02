@@ -629,7 +629,7 @@ func (b *Browser) takeScreenshotAndGetBody(page *rod.Page, fullPage bool) ([]byt
 
 // closePage closes the page and performs cleanup
 func (b *Browser) closePage(page *rod.Page) {
-	_ = page.Close()
+	_ = page.Context(context.WithoutCancel(page.GetContext())).Close()
 }
 
 func (b *Browser) Close() {

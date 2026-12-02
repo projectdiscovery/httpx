@@ -11,6 +11,7 @@ import (
 	"image"
 	"io"
 	"iter"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -738,20 +739,17 @@ func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[strin
 	return kb
 }
 
-// fingerprintTechnologiesWithRuntime renders fullURL in the headless browser and runs
+// fingerprintTechnologiesWithRuntime renders the probe URL in the headless browser and runs
 // wappalyzer's runtime fingerprinting against it, combining the passive header/body
 // evidence with JavaScript/DOM/script evidence collected from the rendered page.
-func (r *Runner) fingerprintTechnologiesWithRuntime(fullURL string, headers map[string][]string, body []byte, timeout, idle time.Duration) (map[string]struct{}, error) {
-	page, cleanup, err := r.browser.NavigateForRuntime(fullURL, timeout, idle, r.options.CustomHeaders)
+func (r *Runner) fingerprintTechnologiesWithRuntime(navigationURL string, headers map[string][]string, body []byte, timeout, idle time.Duration) (map[string]struct{}, error) {
+	page, cleanup, err := r.browser.NavigateForRuntime(navigationURL, timeout, idle, r.options.CustomHeaders)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	return r.wappalyzer.FingerprintWithRuntime(ctx, headers, body, wappalyzer.RuntimeOptions{
+	return r.wappalyzer.FingerprintWithRuntime(page.GetContext(), headers, body, wappalyzer.RuntimeOptions{
 		Collector: newRuntimeCollector(page),
 		Timeout:   timeout,
 	})
@@ -2542,9 +2540,15 @@ retry:
 	var technologies []string
 	if scanopts.TechDetect {
 		usedRuntimeDetection := false
-		if scanopts.TechDetectRuntime && r.browser != nil {
-			runtimeMatches, err := r.fingerprintTechnologiesWithRuntime(fullURL, resp.Headers, resp.Data, scanopts.ScreenshotTimeout, scanopts.ScreenshotIdle)
-			if err != nil {
+		contentType, _, contentTypeErr := mime.ParseMediaType(http.Header(resp.Headers).Get("Content-Type"))
+		if scanopts.TechDetectRuntime && r.browser != nil &&
+			(resp.StatusCode < 300 || resp.StatusCode >= 400) &&
+			contentTypeErr == nil && (contentType == "text/html" || contentType == "application/xhtml+xml") {
+			runtimeMatches, err := r.fingerprintTechnologiesWithRuntime(req.String(), resp.Headers, resp.Data, scanopts.ScreenshotTimeout, scanopts.ScreenshotIdle)
+			if err != nil && len(queryAuthParams) > 0 {
+				// Browser errors can include the authenticated URL.
+				gologger.Warning().Msgf("Could not run runtime technology detection '%s'", fullURL)
+			} else if err != nil {
 				gologger.Warning().Msgf("Could not run runtime technology detection '%s': %s", fullURL, err)
 			}
 			// on collection errors runtimeMatches still holds passive and partial runtime matches;
