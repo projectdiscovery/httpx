@@ -3235,7 +3235,7 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 
 // parseURL parses url based on cli option(unsafe)
 func (r *Runner) parseURL(url string) (*urlutil.URL, error) {
-	urlx, err := urlutil.ParseURL(url, r.options.Unsafe)
+	urlx, err := urlutil.ParseURL(stringz.NormalizeScheme(url), r.options.Unsafe)
 	if err != nil {
 		gologger.Debug().Msgf("failed to parse url %v got %v in unsafe:%v", url, err, r.options.Unsafe)
 	}
