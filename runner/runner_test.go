@@ -696,7 +696,6 @@ func TestProtocolValidation(t *testing.T) {
 	require.Error(t, err)
 }
 
-
 func TestRunner_duplicate(t *testing.T) {
 	const (
 		pageA = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><title>Welcome</title></head><body>Hello world default page content here</body></html>"
@@ -1398,7 +1397,6 @@ func TestRunner_RateLimiter_Initialization(t *testing.T) {
 	})
 }
 
-
 func TestExtractPotentialFavIconsURLs_IgnoresAlternateLinks(t *testing.T) {
 	page := []byte(`<html><head>
 <link rel="alternate" type="application/rss+xml" href="/feed.xml">
@@ -1656,3 +1654,53 @@ func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
 	}
 }
 
+// -fd must only consider the responses that the matchers and filters let
+// through. A response that -mc drops must not count as the "seen" copy of a
+// later response that -mc keeps.
+func TestFilterDuplicatesIgnoresResponsesDroppedByMatchers(t *testing.T) {
+	body := strings.Repeat("<p>the same page content on every target of the scan</p>", 20)
+	droppedServed := make(chan struct{})
+	var once sync.Once
+	newServer := func(status int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if status == http.StatusOK {
+				// answer only after the 404 page was served and processed, whatever
+				// order the targets are scheduled in
+				<-droppedServed
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				defer once.Do(func() { close(droppedServed) })
+			}
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	dropped := newServer(http.StatusNotFound)
+	kept := newServer(http.StatusOK)
+
+	var results []Result
+	options := &Options{
+		Threads:               2,
+		RateLimit:             10,
+		Retries:               0,
+		Timeout:               5,
+		Methods:               http.MethodGet,
+		Delay:                 -1,
+		FilterOutDuplicates:   true,
+		OutputMatchStatusCode: "200",
+		OnResult:              func(r Result) { results = append(results, r) },
+		InputTargetHost:       []string{dropped, kept},
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	require.Len(t, results, 1, "the 200 response must not be dropped as a duplicate of the 404 that -mc 200 removed")
+	require.Equal(t, http.StatusOK, results[0].StatusCode)
+}
