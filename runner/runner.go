@@ -1247,10 +1247,6 @@ func (r *Runner) RunEnumeration() {
 				}
 			}
 
-			if r.options.FilterOutDuplicates && r.duplicate(&resp) {
-				continue
-			}
-
 			if len(r.options.filterStatusCode) > 0 && sliceutil.Contains(r.options.filterStatusCode, resp.StatusCode) {
 				continue
 			}
@@ -1382,6 +1378,12 @@ func (r *Runner) RunEnumeration() {
 						continue
 					}
 				}
+			}
+
+			// dedupe last, so only responses that passed every matcher and filter
+			// count as the seen copy of later ones
+			if r.options.FilterOutDuplicates && r.duplicate(&resp) {
+				continue
 			}
 
 			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
