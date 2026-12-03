@@ -805,6 +805,21 @@ func (options *Options) ValidateOptions() error {
 		}
 	}
 
+	for _, responseTime := range []struct {
+		flag       string
+		expression string
+	}{
+		{"-mrt, -match-response-time", options.OutputMatchResponseTime},
+		{"-frt, -filter-response-time", options.OutputFilterResponseTime},
+	} {
+		if responseTime.expression == "" {
+			continue
+		}
+		if _, _, err := (FilterOperator{flag: responseTime.flag}).Parse(responseTime.expression); err != nil {
+			return err
+		}
+	}
+
 	var err error
 	if options.matchStatusCode, err = stringz.StringToSliceInt(options.OutputMatchStatusCode); err != nil {
 		return errors.Wrap(err, "Invalid value for match status code option")
