@@ -11,6 +11,7 @@ import (
 	"image"
 	"io"
 	"iter"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -380,7 +381,7 @@ func New(options *Options) (*Runner, error) {
 	scanopts.MaxResponseBodySizeToSave = options.MaxResponseBodySizeToSave
 	scanopts.MaxResponseBodySizeToRead = options.MaxResponseBodySizeToRead
 	scanopts.extractRegexps = make(map[string]*regexp.Regexp)
-	if options.Screenshot {
+	if options.Screenshot || options.TechDetectRuntime {
 		// The browser download goes through -proxy / -http-proxy too.
 		browser, err := newBrowser(options.Proxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
 		if err != nil {
@@ -392,6 +393,7 @@ func New(options *Options) (*Runner, error) {
 		runner.browser = browser
 	}
 	scanopts.Screenshot = options.Screenshot
+	scanopts.TechDetectRuntime = options.TechDetectRuntime
 	scanopts.NoScreenshotBytes = options.NoScreenshotBytes
 	scanopts.NoHeadlessBody = options.NoHeadlessBody
 	scanopts.NoScreenshotFullPage = options.NoScreenshotFullPage
@@ -737,6 +739,37 @@ func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[strin
 	return kb
 }
 
+// fingerprintTechnologiesWithRuntime renders the probe URL in the headless browser and runs
+// wappalyzer's runtime fingerprinting against it, combining the passive header/body
+// evidence with JavaScript/DOM/script evidence collected from the rendered page.
+func (r *Runner) fingerprintTechnologiesWithRuntime(navigationURL string, navHeaders []string, headers map[string][]string, body []byte, timeout, idle time.Duration) (map[string]struct{}, error) {
+	page, cleanup, err := r.browser.NavigateForRuntime(navigationURL, timeout, idle, navHeaders)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	return r.wappalyzer.FingerprintWithRuntime(page.GetContext(), headers, body, wappalyzer.RuntimeOptions{
+		Collector: newRuntimeCollector(page),
+		Timeout:   timeout,
+	})
+}
+
+// technologyInfo resolves wappalyzer metadata for a detected technology, which may
+// carry a ":version" suffix, mirroring wappalyzer's FingerprintWithInfo lookup.
+func (r *Runner) technologyInfo(match string) (wappalyzer.AppInfo, bool) {
+	apps := r.wappalyzer.GetCompiledFingerprints().Apps
+	if fingerprint, ok := apps[match]; ok {
+		return wappalyzer.AppInfoFromFingerprint(fingerprint), true
+	}
+	if name, _, found := strings.Cut(match, ":"); found {
+		if fingerprint, ok := apps[name]; ok {
+			return wappalyzer.AppInfoFromFingerprint(fingerprint), true
+		}
+	}
+	return wappalyzer.AppInfo{}, false
+}
+
 func (r *Runner) testAndSet(k string) bool {
 	r.seenMux.Lock()
 	defer r.seenMux.Unlock()
@@ -1014,7 +1047,7 @@ func (r *Runner) Close() {
 	if r.options.HostMaxErrors >= 0 {
 		r.HostErrorsCache.Purge()
 	}
-	if r.options.Screenshot {
+	if r.browser != nil {
 		r.browser.Close()
 	}
 	if r.options.ShowStatistics {
@@ -2029,13 +2062,25 @@ retry:
 
 	// Apply auth strategies if auth provider is configured
 	var queryAuthParams []authx.KV
+	var authHeaders []string
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
+			before := req.Header.Clone()
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
 				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
 					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
 				}
+			}
+			for name, values := range req.Header {
+				if slices.Equal(before[name], values) {
+					continue
+				}
+				separator := ", "
+				if strings.EqualFold(name, "Cookie") {
+					separator = "; "
+				}
+				authHeaders = append(authHeaders, name+": "+strings.Join(values, separator))
 			}
 		}
 	}
@@ -2508,10 +2553,36 @@ retry:
 	technologyDetails := make(map[string]wappalyzer.AppInfo)
 	var technologies []string
 	if scanopts.TechDetect {
-		matches := r.wappalyzer.FingerprintWithInfo(resp.Headers, resp.Data)
-		for match, data := range matches {
-			technologies = append(technologies, match)
-			technologyDetails[match] = data
+		usedRuntimeDetection := false
+		contentType, _, contentTypeErr := mime.ParseMediaType(http.Header(resp.Headers).Get("Content-Type"))
+		if scanopts.TechDetectRuntime && r.browser != nil && method == http.MethodGet && target.CustomIP == "" && target.CustomHost == "" &&
+			(resp.StatusCode < 300 || resp.StatusCode >= 400) &&
+			contentTypeErr == nil && (contentType == "text/html" || contentType == "application/xhtml+xml") {
+			runtimeMatches, err := r.fingerprintTechnologiesWithRuntime(req.String(), append(slices.Clone(r.options.CustomHeaders), authHeaders...), resp.Headers, resp.Data, scanopts.ScreenshotTimeout, scanopts.ScreenshotIdle)
+			if err != nil && len(queryAuthParams) > 0 {
+				// Browser errors can include the authenticated URL.
+				gologger.Warning().Msgf("Could not run runtime technology detection '%s'", fullURL)
+			} else if err != nil {
+				gologger.Warning().Msgf("Could not run runtime technology detection '%s': %s", fullURL, err)
+			}
+			// on collection errors runtimeMatches still holds passive and partial runtime matches;
+			// it is empty only when navigation failed, in which case we fall back to passive detection
+			if len(runtimeMatches) > 0 {
+				for match := range runtimeMatches {
+					technologies = append(technologies, match)
+					if info, ok := r.technologyInfo(match); ok {
+						technologyDetails[match] = info
+					}
+				}
+				usedRuntimeDetection = true
+			}
+		}
+		if !usedRuntimeDetection {
+			matches := r.wappalyzer.FingerprintWithInfo(resp.Headers, resp.Data)
+			for match, data := range matches {
+				technologies = append(technologies, match)
+				technologyDetails[match] = data
+			}
 		}
 	}
 
