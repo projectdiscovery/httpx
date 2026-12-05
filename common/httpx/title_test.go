@@ -145,6 +145,8 @@ func TestExtractTitleCollapsesWhitespace(t *testing.T) {
 		{"tab between words", "<html><head><title>Home\tPage</title></head></html>", "Home Page"},
 		{"runs of spaces", "<html><head><title>a    b</title></head></html>", "a b"},
 		{"plain title unchanged", "<html><head><title>Example Domain</title></head></html>", "Example Domain"},
+		{"no-break space at the ends is trimmed", "<html><head><title>&nbsp; Example Domain&nbsp;</title></head></html>", "Example Domain"},
+		{"no-break space inside is kept", "<html><head><title>a&nbsp;b</title></head></html>", "a\u00a0b"},
 		{"empty title", "<html><head><title>  \n </title></head></html>", ""},
 	}
 	for _, tt := range tests {

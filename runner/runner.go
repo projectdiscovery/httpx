@@ -84,11 +84,6 @@ import (
 // Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
-	// probes holds the -tls-probe and -csp-probe runs that wait for a slot of the
-	// work pool. A goroutine that holds a slot cannot wait for a second one:
-	// with every slot held by such a goroutine, none would ever be released.
-	probesMux sync.Mutex
-	probes    []func()
 	options            *Options
 	hp                 *httpx.HTTPX
 	wappalyzer         *wappalyzer.Wappalyze
@@ -1672,7 +1667,7 @@ func (r *Runner) RunEnumeration() {
 		})
 	}
 
-	r.runProbes(wg)
+	wg.Wait()
 
 	close(output)
 
@@ -1780,6 +1775,18 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
+	r.processWith(line, func(work func()) {
+		wg.Add()
+		go func() {
+			defer wg.Done()
+			work()
+		}()
+	}, hp, protocol, scanopts, output)
+}
+
+// processWith probes line, handing each probe to run: the work pool runs it in
+// a goroutine of its own, a probe found in a response runs it inline.
+func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	protocols := []string{protocol}
 	if scanopts.NoFallback || protocol == httpx.HTTPandHTTPS {
 		protocols = []string{httpx.HTTPS, httpx.HTTP}
@@ -1792,18 +1799,16 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 				for _, prot := range protocols {
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					wg.Add()
-					go func(target httpx.Target, method, protocol string) {
-						defer wg.Done()
-						result := r.analyze(hp, protocol, target, method, line, scanopts)
+					run(func() {
+						result := r.analyze(hp, prot, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
-							r.probeTLSNames(result, wg, hp, protocol, scanopts, output)
+							r.probeTLSNames(result, hp, prot, scanopts, output)
 						}
 						if scanopts.CSPProbe && result.CSPData != nil {
-							r.probeCSPDomains(result, wg, hp, protocol, scanopts, output)
+							r.probeCSPDomains(result, hp, prot, scanopts, output)
 						}
-					}(target, method, prot)
+					})
 				}
 			}
 		}
@@ -1824,21 +1829,20 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 				for _, method := range scanopts.Methods {
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					wg.Add()
-					go func(port int, target httpx.Target, method, protocol string) {
-						defer wg.Done()
+					target := target
+					run(func() {
 						if urlx, err := r.parseURL(target.Host); err != nil {
 							gologger.Warning().Msgf("failed to update port of %v got %v", target.Host, err)
 						} else {
 							urlx.UpdatePort(fmt.Sprint(port))
 							target.Host = urlx.String()
 						}
-						result := r.analyze(hp, protocol, target, method, line, scanopts)
+						result := r.analyze(hp, wantedProtocol, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
-							r.probeTLSNames(result, wg, hp, protocol, scanopts, output)
+							r.probeTLSNames(result, hp, wantedProtocol, scanopts, output)
 						}
-					}(port, target, method, wantedProtocol)
+					})
 				}
 			}
 		}
@@ -1849,15 +1853,19 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 }
 
 // probeTLSNames probes the names of the certificate of result, for -tls-probe.
-func (r *Runner) probeTLSNames(result Result, wg *syncutil.AdaptiveWaitGroup, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+// The names are probed inline: the caller holds a slot of the work pool, and a
+// probe that waited for a second one would never get it once every slot is held
+// by a caller in the same wait.
+func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	names := append(slices.Clone(result.TLSData.SubjectAN), result.TLSData.SubjectCN)
-	r.probeLater(func() {
-		for _, name := range names {
-			if r.testAndSet(name) {
-				r.process(targetLine{Target: name}, wg, hp, protocol, scanopts, output)
-			}
+	for _, name := range names {
+		if r.IsInterrupted() {
+			return
 		}
-	})
+		if r.testAndSet(name) {
+			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output)
+		}
+	}
 }
 
 // probeCSPDomains probes the domains of the CSP of result, for -csp-probe.
@@ -1865,44 +1873,22 @@ func (r *Runner) probeTLSNames(result Result, wg *syncutil.AdaptiveWaitGroup, hp
 // turns -csp-probe off, which stops them from probing their own CSP domains.
 // The copy is a plain struct copy: ScanOptions.Clone leaves out some fields,
 // such as ExcludeCDN and ProbeAllIPS, which the probes still need.
-func (r *Runner) probeCSPDomains(result Result, wg *syncutil.AdaptiveWaitGroup, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	probeopts := *scanopts
 	probeopts.CSPProbe = false
 	domains := append(slices.Clone(result.CSPData.Domains), result.CSPData.Fqdns...)
-	r.probeLater(func() {
-		for _, domain := range domains {
-			if r.testAndSet(domain) {
-				r.process(targetLine{Target: domain}, wg, hp, protocol, &probeopts, output)
-			}
-		}
-	})
-}
-
-// probeLater keeps probe for runProbes: probe asks the work pool for slots,
-// and the caller holds one.
-func (r *Runner) probeLater(probe func()) {
-	r.probesMux.Lock()
-	defer r.probesMux.Unlock()
-	r.probes = append(r.probes, probe)
-}
-
-// runProbes waits for the work of the pool, then runs the probes it left, until
-// there are none: a probe may find more.
-func (r *Runner) runProbes(wg *syncutil.AdaptiveWaitGroup) {
-	for {
-		wg.Wait()
-		r.probesMux.Lock()
-		probes := r.probes
-		r.probes = nil
-		r.probesMux.Unlock()
-		if len(probes) == 0 {
+	for _, domain := range domains {
+		if r.IsInterrupted() {
 			return
 		}
-		for _, probe := range probes {
-			probe()
+		if r.testAndSet(domain) {
+			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output)
 		}
 	}
 }
+
+// inline runs work in the goroutine of the caller.
+func inline(work func()) { work() }
 
 // targetsOf returns the targets of an input: the target of a line pinned to an
 // ip, or the targets of a plain input.

@@ -42,10 +42,12 @@ func ExtractTitle(r *Response) (title string) {
 
 	title = html.UnescapeString(trimTitleTags(title))
 
-	// Collapse runs of ASCII whitespace into one space and trim the ends, as
-	// browsers do for document.title. Deleting line breaks and tabs instead
-	// glued the words around them together ("Foo\nBar" became "FooBar").
-	title = strings.Join(strings.FieldsFunc(title, isTitleSpace), " ")
+	// Collapse runs of ASCII whitespace into one space, as browsers do for
+	// document.title. Deleting line breaks and tabs instead glued the words
+	// around them together ("Foo\nBar" became "FooBar"). The ends are trimmed of
+	// any Unicode space, such as a no-break space, as before; one inside the
+	// title is kept.
+	title = strings.TrimSpace(strings.Join(strings.FieldsFunc(title, isTitleSpace), " "))
 
 	return title
 }
