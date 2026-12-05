@@ -84,6 +84,8 @@ import (
 // Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
+	// hostErrorsMux guards the read-modify-write of the counts of HostErrorsCache
+	hostErrorsMux sync.Mutex
 	options            *Options
 	hp                 *httpx.HTTPX
 	wappalyzer         *wappalyzer.Wappalyze
@@ -737,6 +739,21 @@ func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[strin
 	return kb
 }
 
+// recordHostError counts one more failure of hostPort for -maxhr. Threads
+// report failures of a host concurrently, so the read and the write of the
+// count are one step: apart, two failures read the same count and one is lost,
+// and a host stays under the limit that it passed.
+func (r *Runner) recordHostError(hostPort string) {
+	r.hostErrorsMux.Lock()
+	defer r.hostErrorsMux.Unlock()
+
+	count, err := r.HostErrorsCache.GetIFPresent(hostPort)
+	if err != nil || count < 0 {
+		count = 0
+	}
+	_ = r.HostErrorsCache.Set(hostPort, count+1)
+}
+
 func (r *Runner) testAndSet(k string) bool {
 	r.seenMux.Lock()
 	defer r.seenMux.Unlock()
@@ -1247,10 +1264,6 @@ func (r *Runner) RunEnumeration() {
 				}
 			}
 
-			if r.options.FilterOutDuplicates && r.duplicate(&resp) {
-				continue
-			}
-
 			if len(r.options.filterStatusCode) > 0 && sliceutil.Contains(r.options.filterStatusCode, resp.StatusCode) {
 				continue
 			}
@@ -1382,6 +1395,12 @@ func (r *Runner) RunEnumeration() {
 						continue
 					}
 				}
+			}
+
+			// dedupe last, so only responses that passed every matcher and filter
+			// count as the seen copy of later ones
+			if r.options.FilterOutDuplicates && r.duplicate(&resp) {
+				continue
 			}
 
 			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
@@ -2197,12 +2216,7 @@ retry:
 
 		// mark the host:port as failed to avoid further checks
 		if r.options.HostMaxErrors >= 0 {
-			errorCount, err := r.HostErrorsCache.GetIFPresent(hostPort)
-			if err != nil || errorCount == 0 {
-				_ = r.HostErrorsCache.Set(hostPort, 1)
-			} else if errorCount > 0 {
-				_ = r.HostErrorsCache.Set(hostPort, errorCount+1)
-			}
+			r.recordHostError(hostPort)
 		}
 
 		if r.options.Probe {
@@ -2517,12 +2531,19 @@ retry:
 	// extract regex
 	var extractResult = map[string][]string{}
 	if scanopts.extractRegexps != nil {
-		for regex, compiledRegex := range scanopts.extractRegexps {
-			matches := compiledRegex.FindAllString(string(resp.Raw), -1)
+		// sorted so the output and extract_regex do not depend on map order
+		regexes := make([]string, 0, len(scanopts.extractRegexps))
+		for regex := range scanopts.extractRegexps {
+			regexes = append(regexes, regex)
+		}
+		sort.Strings(regexes)
+		for _, regex := range regexes {
+			matches := scanopts.extractRegexps[regex].FindAllString(string(resp.Raw), -1)
 			if len(matches) > 0 {
 				matches = sliceutil.Dedupe(matches)
 				builder.WriteString(" [" + strings.Join(matches, ",") + "]")
 				extractResult[regex] = matches
+				extractRegex = append(extractRegex, matches...)
 			}
 		}
 	}
@@ -3235,7 +3256,7 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 
 // parseURL parses url based on cli option(unsafe)
 func (r *Runner) parseURL(url string) (*urlutil.URL, error) {
-	urlx, err := urlutil.ParseURL(url, r.options.Unsafe)
+	urlx, err := urlutil.ParseURL(stringz.NormalizeScheme(url), r.options.Unsafe)
 	if err != nil {
 		gologger.Debug().Msgf("failed to parse url %v got %v in unsafe:%v", url, err, r.options.Unsafe)
 	}

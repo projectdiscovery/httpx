@@ -805,6 +805,21 @@ func (options *Options) ValidateOptions() error {
 		}
 	}
 
+	for _, responseTime := range []struct {
+		flag       string
+		expression string
+	}{
+		{"-mrt, -match-response-time", options.OutputMatchResponseTime},
+		{"-frt, -filter-response-time", options.OutputFilterResponseTime},
+	} {
+		if responseTime.expression == "" {
+			continue
+		}
+		if _, _, err := (FilterOperator{flag: responseTime.flag}).Parse(responseTime.expression); err != nil {
+			return err
+		}
+	}
+
 	var err error
 	if options.matchStatusCode, err = stringz.StringToSliceInt(options.OutputMatchStatusCode); err != nil {
 		return errors.Wrap(err, "Invalid value for match status code option")
@@ -893,11 +908,18 @@ func (options *Options) ValidateOptions() error {
 	}
 
 	if options.Hashes != "" {
+		var hashTypes []string
 		for _, hashType := range strings.Split(options.Hashes, ",") {
-			if !sliceutil.Contains([]string{"md5", "sha1", "sha256", "sha512", "mmh3", "simhash"}, strings.ToLower(hashType)) {
-				gologger.Error().Msgf("Unsupported hash type: %s\n", hashType)
+			hashType = strings.ToLower(strings.TrimSpace(hashType))
+			if hashType == "" {
+				continue
 			}
+			if !sliceutil.Contains([]string{"md5", "sha1", "sha256", "sha512", "mmh3", "simhash"}, hashType) {
+				return fmt.Errorf("unsupported hash type '%s', supported: md5, sha1, sha256, sha512, mmh3, simhash", hashType)
+			}
+			hashTypes = append(hashTypes, hashType)
 		}
+		options.Hashes = strings.Join(hashTypes, ",")
 	}
 	if len(options.OutputMatchCdn) > 0 || len(options.OutputFilterCdn) > 0 {
 		options.OutputCDN = "true"
@@ -907,6 +929,9 @@ func (options *Options) ValidateOptions() error {
 		return fmt.Errorf("invalid protocol: %s", options.Protocol)
 	}
 
+	if options.Threads < 0 {
+		return fmt.Errorf("invalid threads %d, must be 0 or greater", options.Threads)
+	}
 	if options.Threads == 0 {
 		gologger.Info().Msgf("Threads automatically set to %d", defaultThreads)
 		options.Threads = defaultThreads
