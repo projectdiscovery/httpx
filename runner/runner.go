@@ -84,6 +84,8 @@ import (
 // Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
+	// hostErrorsMux guards the read-modify-write of the counts of HostErrorsCache
+	hostErrorsMux sync.Mutex
 	options            *Options
 	hp                 *httpx.HTTPX
 	wappalyzer         *wappalyzer.Wappalyze
@@ -735,6 +737,21 @@ func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[strin
 		kb["Forms"] = result.Forms
 	}
 	return kb
+}
+
+// recordHostError counts one more failure of hostPort for -maxhr. Threads
+// report failures of a host concurrently, so the read and the write of the
+// count are one step: apart, two failures read the same count and one is lost,
+// and a host stays under the limit that it passed.
+func (r *Runner) recordHostError(hostPort string) {
+	r.hostErrorsMux.Lock()
+	defer r.hostErrorsMux.Unlock()
+
+	count, err := r.HostErrorsCache.GetIFPresent(hostPort)
+	if err != nil || count < 0 {
+		count = 0
+	}
+	_ = r.HostErrorsCache.Set(hostPort, count+1)
 }
 
 func (r *Runner) testAndSet(k string) bool {
@@ -2199,12 +2216,7 @@ retry:
 
 		// mark the host:port as failed to avoid further checks
 		if r.options.HostMaxErrors >= 0 {
-			errorCount, err := r.HostErrorsCache.GetIFPresent(hostPort)
-			if err != nil || errorCount == 0 {
-				_ = r.HostErrorsCache.Set(hostPort, 1)
-			} else if errorCount > 0 {
-				_ = r.HostErrorsCache.Set(hostPort, errorCount+1)
-			}
+			r.recordHostError(hostPort)
 		}
 
 		if r.options.Probe {

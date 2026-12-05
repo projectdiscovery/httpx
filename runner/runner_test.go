@@ -1727,3 +1727,29 @@ func TestFilterDuplicatesIgnoresResponsesDroppedByMatchers(t *testing.T) {
 	require.Len(t, results, 1, "the 200 response must not be dropped as a duplicate of the 404 that -mc 200 removed")
 	require.Equal(t, http.StatusOK, results[0].StatusCode)
 }
+
+// -maxhr counts the failures of a host that threads report concurrently: none
+// may be lost.
+func TestRunner_recordHostError_concurrent(t *testing.T) {
+	r, err := New(&Options{HostMaxErrors: 30})
+	require.NoError(t, err)
+	defer r.Close()
+
+	const failures = 200
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range failures {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			r.recordHostError("example.com:443")
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	count, err := r.HostErrorsCache.GetIFPresent("example.com:443")
+	require.NoError(t, err)
+	require.Equal(t, failures, count)
+}
