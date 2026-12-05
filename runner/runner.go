@@ -84,6 +84,11 @@ import (
 // Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
+	// probes holds the -tls-probe and -csp-probe runs that wait for a slot of the
+	// work pool. A goroutine that holds a slot cannot wait for a second one:
+	// with every slot held by such a goroutine, none would ever be released.
+	probesMux sync.Mutex
+	probes    []func()
 	options            *Options
 	hp                 *httpx.HTTPX
 	wappalyzer         *wappalyzer.Wappalyze
@@ -1667,7 +1672,7 @@ func (r *Runner) RunEnumeration() {
 		})
 	}
 
-	wg.Wait()
+	r.runProbes(wg)
 
 	close(output)
 
@@ -1846,11 +1851,13 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 // probeTLSNames probes the names of the certificate of result, for -tls-probe.
 func (r *Runner) probeTLSNames(result Result, wg *syncutil.AdaptiveWaitGroup, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	names := append(slices.Clone(result.TLSData.SubjectAN), result.TLSData.SubjectCN)
-	for _, name := range names {
-		if r.testAndSet(name) {
-			r.process(targetLine{Target: name}, wg, hp, protocol, scanopts, output)
+	r.probeLater(func() {
+		for _, name := range names {
+			if r.testAndSet(name) {
+				r.process(targetLine{Target: name}, wg, hp, protocol, scanopts, output)
+			}
 		}
-	}
+	})
 }
 
 // probeCSPDomains probes the domains of the CSP of result, for -csp-probe.
@@ -1862,9 +1869,37 @@ func (r *Runner) probeCSPDomains(result Result, wg *syncutil.AdaptiveWaitGroup, 
 	probeopts := *scanopts
 	probeopts.CSPProbe = false
 	domains := append(slices.Clone(result.CSPData.Domains), result.CSPData.Fqdns...)
-	for _, domain := range domains {
-		if r.testAndSet(domain) {
-			r.process(targetLine{Target: domain}, wg, hp, protocol, &probeopts, output)
+	r.probeLater(func() {
+		for _, domain := range domains {
+			if r.testAndSet(domain) {
+				r.process(targetLine{Target: domain}, wg, hp, protocol, &probeopts, output)
+			}
+		}
+	})
+}
+
+// probeLater keeps probe for runProbes: probe asks the work pool for slots,
+// and the caller holds one.
+func (r *Runner) probeLater(probe func()) {
+	r.probesMux.Lock()
+	defer r.probesMux.Unlock()
+	r.probes = append(r.probes, probe)
+}
+
+// runProbes waits for the work of the pool, then runs the probes it left, until
+// there are none: a probe may find more.
+func (r *Runner) runProbes(wg *syncutil.AdaptiveWaitGroup) {
+	for {
+		wg.Wait()
+		r.probesMux.Lock()
+		probes := r.probes
+		r.probes = nil
+		r.probesMux.Unlock()
+		if len(probes) == 0 {
+			return
+		}
+		for _, probe := range probes {
+			probe()
 		}
 	}
 }
