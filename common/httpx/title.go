@@ -47,9 +47,30 @@ func ExtractTitle(r *Response) (title string) {
 	// around them together ("Foo\nBar" became "FooBar"). The ends are trimmed of
 	// any Unicode space, such as a no-break space, as before; one inside the
 	// title is kept.
-	title = strings.TrimSpace(strings.Join(strings.FieldsFunc(title, isTitleSpace), " "))
+	title = collapseTitleSpace(title)
 
 	return title
+}
+
+// collapseTitleSpace replaces each run of ASCII whitespace with one space in a
+// single pass, without allocating a slice entry per word, so a huge title
+// costs one buffer. The ends are trimmed of any Unicode space.
+func collapseTitleSpace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	pendingSpace := false
+	for _, r := range s {
+		if isTitleSpace(r) {
+			pendingSpace = true
+			continue
+		}
+		if pendingSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		pendingSpace = false
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func isTitleSpace(r rune) bool {
