@@ -1172,9 +1172,12 @@ func (r *Runner) RunEnumeration() {
 			case "": // no encoding do nothing
 			case "utf-8", "utf8":
 				bomUtf8 := []byte{0xEF, 0xBB, 0xBF}
-				_, err := csvFile.Write(bomUtf8)
-				if err != nil {
-					gologger.Fatal().Msgf("err on file write: %s\n", err)
+				// the BOM is a file prefix: without -o the rows go to stdout and
+				// csvFile is nil, so writing it failed the scan before any row
+				if csvFile != nil {
+					if _, err := csvFile.Write(bomUtf8); err != nil {
+						gologger.Fatal().Msgf("err on file write: %s\n", err)
+					}
 				}
 			default: // unknown encoding
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
