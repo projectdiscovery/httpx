@@ -31,6 +31,7 @@ require (
 	github.com/projectdiscovery/goconfig v0.0.2
 	github.com/projectdiscovery/goflags v0.2.3
 	github.com/projectdiscovery/gologger v1.1.77
+	github.com/projectdiscovery/govaluate v0.0.0-20260504230327-80320480bb6e
 	github.com/projectdiscovery/hmap v0.0.107
 	github.com/projectdiscovery/mapcidr v1.1.97
 	github.com/projectdiscovery/networkpolicy v0.1.60
@@ -119,7 +120,6 @@ require (
 	github.com/projectdiscovery/blackrock v0.0.4 // indirect
 	github.com/projectdiscovery/freeport v0.0.8 // indirect
 	github.com/projectdiscovery/gostruct v0.0.2 // indirect
-	github.com/projectdiscovery/govaluate v0.0.0-20260504230327-80320480bb6e // indirect
 	github.com/projectdiscovery/jarm-go v0.0.0-20260910160638-430e2bae86f6 // indirect
 	github.com/projectdiscovery/machineid v0.0.0-20250715113114-c77eb3567582 // indirect
 	github.com/projectdiscovery/retryabledns v1.0.119 // indirect

@@ -13,11 +13,13 @@ import (
 
 	"github.com/projectdiscovery/cdncheck"
 	"github.com/projectdiscovery/clistats"
+	"github.com/projectdiscovery/dsl"
 	"github.com/projectdiscovery/goconfig"
 	"github.com/projectdiscovery/goflags"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/gologger/formatter"
 	"github.com/projectdiscovery/gologger/levels"
+	"github.com/projectdiscovery/govaluate"
 	"github.com/projectdiscovery/httpx/common/customextract"
 	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/common/customlist"
@@ -817,6 +819,21 @@ func (options *Options) ValidateOptions() error {
 		}
 		if _, _, err := (FilterOperator{flag: responseTime.flag}).Parse(responseTime.expression); err != nil {
 			return err
+		}
+	}
+
+	for _, condition := range []struct {
+		flag       string
+		expression string
+	}{
+		{"-mdc, -match-condition", options.OutputMatchCondition},
+		{"-fdc, -filter-condition", options.OutputFilterCondition},
+	} {
+		if condition.expression == "" {
+			continue
+		}
+		if _, err := govaluate.NewEvaluableExpressionWithFunctions(condition.expression, dsl.DefaultHelperFunctions); err != nil {
+			return errors.Wrapf(err, "invalid expression for %s", condition.flag)
 		}
 	}
 
