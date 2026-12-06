@@ -788,3 +788,20 @@ func TestProbeDefaultOptionsReadBody(t *testing.T) {
 	require.Len(t, results, 1)
 	require.Equal(t, "<html>body</html>", results[0].ResponseBody)
 }
+
+// -tls-probe probes the names of a certificate with a pool of one thread: the
+// probe of a name asks the pool for a slot while the probe that found it holds
+// the only one.
+func TestRunner_probeTLSNames_singleThread(t *testing.T) {
+	certificate := selfSignedCertificate(t, "localhost")
+	server := serve(t, listen(t, "127.0.0.1:0"), titleHandler("tls"), &tls.Config{Certificates: []tls.Certificate{certificate}})
+
+	done := make(chan []Result, 1)
+	go func() { done <- probe(t, &Options{TLSProbe: true, TLSGrab: true, Threads: 1}, server.URL) }()
+	select {
+	case results := <-done:
+		require.NotEmpty(t, results)
+	case <-time.After(30 * time.Second):
+		t.Fatal("-tls-probe never finished with -threads 1")
+	}
+}
