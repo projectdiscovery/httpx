@@ -163,11 +163,8 @@ func extractDomainsFromHTML(data []byte, domains, fqdns map[string]struct{}, inp
 		}
 		// <meta http-equiv="refresh" content="0;url=https://...">
 		if httpEquiv, _ := s.Attr("http-equiv"); strings.EqualFold(httpEquiv, "refresh") {
-			if idx := strings.Index(strings.ToLower(content), "url="); idx >= 0 {
-				refreshURL := strings.TrimSpace(content[idx+4:])
-				if host := hostnameFromURL(refreshURL); host != "" {
-					addDomainCandidate(host, domains, fqdns, input)
-				}
+			if host := hostnameFromURL(metaRefreshURL(content)); host != "" {
+				addDomainCandidate(host, domains, fqdns, input)
 			}
 		}
 	})
@@ -250,6 +247,87 @@ func addDomainCandidate(d string, domains, fqdns map[string]struct{}, input stri
 	if d != val && d != inputHost {
 		fqdns[d] = struct{}{}
 	}
+}
+
+// metaRefreshURL returns the URL of a <meta http-equiv="refresh"> content
+// value. It follows the HTML standard parse: an optional delay, an optional
+// ";" or "," (or just whitespace), an optional "url =" and an optionally quoted
+// URL. Forms that browsers reject but earlier versions accepted, such as a
+// missing delay ("url=https://example.com/a,b") or junk before "url=", still
+// resolve through a case-insensitive "url=" search.
+func metaRefreshURL(content string) string {
+	s := strings.TrimSpace(content)
+	i := 0
+	for i < len(s) && (s[i] >= '0' && s[i] <= '9' || s[i] == '.') {
+		i++
+	}
+	hadDelay := i > 0
+	if hadDelay && i < len(s) && s[i] != ';' && s[i] != ',' && !isRefreshSpace(s[i]) {
+		return metaRefreshURLSearch(s)
+	}
+	rest := strings.TrimLeftFunc(s[i:], isRefreshSpaceRune)
+	if rest != "" && (rest[0] == ';' || rest[0] == ',') {
+		rest = strings.TrimLeftFunc(rest[1:], isRefreshSpaceRune)
+	}
+	if after, ok := cutRefreshURLKey(rest); ok {
+		return unquoteRefreshURL(after)
+	}
+	if !hadDelay {
+		return metaRefreshURLSearch(s)
+	}
+	bare := unquoteRefreshURL(rest)
+	if hostnameFromURL(bare) != "" {
+		return bare
+	}
+	if found := metaRefreshURLSearch(s); found != "" {
+		return found
+	}
+	return bare
+}
+
+// metaRefreshURLSearch returns what follows the first case-insensitive "url="
+// anywhere in content.
+func metaRefreshURLSearch(content string) string {
+	idx := strings.Index(strings.ToLower(content), "url=")
+	if idx < 0 {
+		return ""
+	}
+	return unquoteRefreshURL(content[idx+4:])
+}
+
+// cutRefreshURLKey strips a leading `url =` (any case, optional whitespace
+// around "=") and returns the remainder.
+func cutRefreshURLKey(s string) (string, bool) {
+	if len(s) < 3 || !strings.EqualFold(s[:3], "url") {
+		return s, false
+	}
+	after := strings.TrimLeftFunc(s[3:], isRefreshSpaceRune)
+	if !strings.HasPrefix(after, "=") {
+		return s, false
+	}
+	return after[1:], true
+}
+
+// unquoteRefreshURL trims whitespace and one pair of surrounding quotes. An
+// unterminated quote keeps the rest of the value.
+func unquoteRefreshURL(s string) string {
+	s = strings.TrimSpace(s)
+	if s != "" && (s[0] == '\'' || s[0] == '"') {
+		quote := s[0]
+		s = s[1:]
+		if end := strings.IndexByte(s, quote); end >= 0 {
+			s = s[:end]
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func isRefreshSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+}
+
+func isRefreshSpaceRune(r rune) bool {
+	return r < 0x80 && isRefreshSpace(byte(r))
 }
 
 func hostnameFromURL(raw string) string {
