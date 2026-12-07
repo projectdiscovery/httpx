@@ -100,8 +100,9 @@ func trimmedBodyPrefix(data []byte) []byte {
 	if len(prefix) > 1024 {
 		prefix = prefix[:1024]
 	}
-	trimmed := bytes.TrimSpace(prefix)
-	return bytes.TrimPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF})
+	// a UTF-8 BOM may be followed by whitespace before the first tag or token
+	trimmed := bytes.TrimPrefix(bytes.TrimSpace(prefix), []byte{0xEF, 0xBB, 0xBF})
+	return bytes.TrimSpace(trimmed)
 }
 
 func inputHostname(input string) string {
