@@ -112,10 +112,26 @@ func TestSetCustomHeaders(t *testing.T) {
 }
 
 func TestParseCustomCookies(t *testing.T) {
-	options := &Options{CustomHeaders: map[string][]string{"Cookie": {"a=1", "b=2"}}}
-	options.parseCustomCookies()
-	require.True(t, options.hasCustomCookies())
-	require.Len(t, options.customCookies, 2)
+	t.Run("multiple values under one key", func(t *testing.T) {
+		options := &Options{CustomHeaders: map[string][]string{"Cookie": {"a=1", "b=2"}}}
+		options.parseCustomCookies()
+		require.True(t, options.hasCustomCookies())
+		require.Len(t, options.customCookies, 2)
+	})
+
+	t.Run("case-variant keys are coalesced", func(t *testing.T) {
+		options := &Options{CustomHeaders: map[string][]string{
+			"Cookie": {"a=1"},
+			"cookie": {"b=2"},
+		}}
+		options.parseCustomCookies()
+		require.True(t, options.hasCustomCookies())
+		names := make([]string, 0, len(options.customCookies))
+		for _, c := range options.customCookies {
+			names = append(names, c.Name+"="+c.Value)
+		}
+		require.ElementsMatch(t, []string{"a=1", "b=2"}, names)
+	})
 }
 
 func TestHTTP11DisablesRetryableHTTP2FallbackClient(t *testing.T) {

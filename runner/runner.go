@@ -238,16 +238,6 @@ func New(options *Options) (*Runner, error) {
 	httpxOptions.ExtractFqdn = options.ExtractFqdn
 	// -csp-probe probes the domains of the CSP, so it needs them extracted
 	httpxOptions.ExtractCSP = options.CSPProbe
-	if options.CustomHeaders.Has("User-Agent:") {
-		httpxOptions.RandomAgent = false
-	} else {
-		httpxOptions.RandomAgent = options.RandomAgent
-	}
-	if options.CustomHeaders.Has("Referer:") {
-		httpxOptions.AutoReferer = false
-	} else {
-		httpxOptions.AutoReferer = options.AutoReferer
-	}
 	httpxOptions.ZTLS = options.ZTLS
 	httpxOptions.MaxResponseBodySizeToSave = int64(options.MaxResponseBodySizeToSave)
 	httpxOptions.MaxResponseBodySizeToRead = int64(options.MaxResponseBodySizeToRead)
@@ -279,22 +269,6 @@ func New(options *Options) (*Runner, error) {
 	}
 	httpxOptions.SniName = options.SniName
 
-	if options.SecretFile != "" {
-		authProviderOpts := &authprovider.AuthProviderOptions{
-			SecretsFiles: []string{options.SecretFile},
-		}
-		runner.authProvider, err = authprovider.NewAuthProvider(authProviderOpts)
-		if err != nil {
-			return nil, errors.Wrap(err, "could not create auth provider")
-		}
-		httpxOptions.AuthProvider = runner.authProvider
-	}
-
-	runner.hp, err = httpx.New(&httpxOptions)
-	if err != nil {
-		gologger.Fatal().Msgf("Could not create httpx instance: %s\n", err)
-	}
-
 	var scanopts ScanOptions
 
 	if options.InputRawRequest != "" {
@@ -316,6 +290,33 @@ func New(options *Options) (*Runner, error) {
 		scanopts.RequestBody = rrBody
 		options.rawRequest = string(rawRequest)
 		options.RequestBody = rrBody
+	}
+
+	if hasCustomHeader(httpxOptions.CustomHeaders, "User-Agent") {
+		httpxOptions.RandomAgent = false
+	} else {
+		httpxOptions.RandomAgent = options.RandomAgent
+	}
+	if hasCustomHeader(httpxOptions.CustomHeaders, "Referer") {
+		httpxOptions.AutoReferer = false
+	} else {
+		httpxOptions.AutoReferer = options.AutoReferer
+	}
+
+	if options.SecretFile != "" {
+		authProviderOpts := &authprovider.AuthProviderOptions{
+			SecretsFiles: []string{options.SecretFile},
+		}
+		runner.authProvider, err = authprovider.NewAuthProvider(authProviderOpts)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not create auth provider")
+		}
+		httpxOptions.AuthProvider = runner.authProvider
+	}
+
+	runner.hp, err = httpx.New(&httpxOptions)
+	if err != nil {
+		gologger.Fatal().Msgf("Could not create httpx instance: %s\n", err)
 	}
 
 	// disable automatic host header for rawhttp if manually specified
@@ -3357,4 +3358,14 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 		out += "#" + fragment
 	}
 	return out
+}
+
+func hasCustomHeader(headers map[string][]string, target string) bool {
+	for name := range headers {
+		key, _, _ := strings.Cut(name, ":")
+		if strings.EqualFold(strings.TrimSpace(key), target) {
+			return true
+		}
+	}
+	return false
 }

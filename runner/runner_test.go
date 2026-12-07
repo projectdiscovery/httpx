@@ -24,6 +24,7 @@ import (
 
 	"github.com/pkg/errors"
 	_ "github.com/projectdiscovery/fdmax/autofdmax"
+	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/projectdiscovery/mapcidr/asn"
 	stringsutil "github.com/projectdiscovery/utils/strings"
@@ -1356,6 +1357,51 @@ func TestRunner_InputRawRequestWithoutTrailingNewline(t *testing.T) {
 	require.Equal(t, []string{"secret"}, r.hp.CustomHeaders["X-Api-Key"])
 	require.Contains(t, r.hp.CustomHeaders, "Host")
 	require.Equal(t, []string{"127.0.0.1"}, r.hp.CustomHeaders["Host"])
+}
+
+func TestRunner_InputRawRequestHonorsUserAgentRefererAndCookies(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "raw_req_*")
+	require.NoError(t, err)
+
+	content := "GET /admin HTTP/1.1\r\nHost: example.com\r\nUser-Agent: CustomBot/1.0\r\nReferer: https://ref.example/\r\nCookie: sid=abc\r\n\r\n"
+	_, err = tmpFile.WriteString(content)
+	require.NoError(t, err)
+	require.NoError(t, tmpFile.Close())
+
+	options := &Options{
+		InputRawRequest: tmpFile.Name(),
+		RandomAgent:     true,
+		AutoReferer:     true,
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.False(t, r.hp.Options.RandomAgent, "RandomAgent must be disabled when -irr sets User-Agent")
+	require.False(t, r.hp.Options.AutoReferer, "AutoReferer must be disabled when -irr sets Referer")
+
+	req, err := r.hp.NewRequest(http.MethodGet, "https://example.com/admin")
+	require.NoError(t, err)
+	r.hp.SetCustomHeaders(req, r.hp.CustomHeaders)
+	require.Equal(t, "CustomBot/1.0", req.Header.Get("User-Agent"))
+	require.Equal(t, "https://ref.example/", req.Header.Get("Referer"))
+	require.Equal(t, "sid=abc", req.Header.Get("Cookie"))
+}
+
+func TestRunner_CustomHeaderWhitespaceDisablesRandomAgent(t *testing.T) {
+	options := &Options{
+		CustomHeaders: customheader.CustomHeaders{"  User-Agent : SpacedBot/1.0"},
+		RandomAgent:   true,
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.False(t, r.hp.Options.RandomAgent)
+	req, err := r.hp.NewRequest(http.MethodGet, "https://example.com/")
+	require.NoError(t, err)
+	r.hp.SetCustomHeaders(req, r.hp.CustomHeaders)
+	require.Equal(t, "SpacedBot/1.0", req.Header.Get("User-Agent"))
 }
 
 func TestRunner_RateLimiter_Initialization(t *testing.T) {

@@ -2,8 +2,6 @@ package customheader
 
 import (
 	"strings"
-
-	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
 // CustomHeaders valid for all requests
@@ -22,8 +20,13 @@ func (c *CustomHeaders) Set(value string) error {
 
 // Has checks if the list contains a header name
 func (c *CustomHeaders) Has(header string) bool {
+	target := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(header), ":"))
+	if target == "" {
+		return false
+	}
 	for _, customHeader := range *c {
-		if stringsutil.HasPrefixAny(strings.ToLower(customHeader), strings.ToLower(header)) {
+		name, _, _ := strings.Cut(customHeader, ":")
+		if strings.EqualFold(strings.TrimSpace(name), target) {
 			return true
 		}
 	}
