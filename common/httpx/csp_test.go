@@ -64,3 +64,30 @@ func TestCSPGrabCombinesHeadersAndMeta(t *testing.T) {
 	require.ElementsMatch(t, []string{"example.com", "example.org"}, result.Domains)
 	require.ElementsMatch(t, []string{"cdn.example.com", "api.example.com", "images.example.org"}, result.Fqdns)
 }
+
+func TestCSPGrabHeaderCaseInsensitive(t *testing.T) {
+	for _, header := range []string{
+		"content-security-policy",
+		"CONTENT-SECURITY-POLICY",
+		"content-security-policy-report-only",
+		"x-content-security-policy-report-only",
+		"X-WebKit-CSP-Report-Only",
+	} {
+		t.Run(header, func(t *testing.T) {
+			response := &Response{
+				Headers: map[string][]string{
+					header: {"default-src https://cdn.example.com; img-src *.images.example.org"},
+				},
+			}
+			result := (&HTTPX{}).CSPGrab(response)
+			require.NotNil(t, result)
+			require.ElementsMatch(t, []string{"example.com", "example.org"}, result.Domains)
+			require.ElementsMatch(t, []string{"cdn.example.com", "images.example.org"}, result.Fqdns)
+		})
+	}
+}
+
+func TestSanitizeURLMultiByteUTF8(t *testing.T) {
+	got := sanitizeURL("https://example.com/café")
+	require.Equal(t, "https://example.com/caf%C3%A9", got)
+}
