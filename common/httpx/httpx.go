@@ -80,7 +80,7 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.FollowRedirects {
 		// Follow redirects up to a maximum number
 		redirectFunc = func(redirectedRequest *http.Request, previousRequests []*http.Request) error {
-			if len(previousRequests) >= options.MaxRedirects {
+			if len(previousRequests) > options.MaxRedirects {
 				// https://github.com/golang/go/issues/10069
 				return http.ErrUseLastResponse
 			}
@@ -152,7 +152,7 @@ func New(options *Options) (*HTTPX, error) {
 				// Tell the http client to not follow redirect
 				return http.ErrUseLastResponse
 			}
-			if len(previousRequests) >= options.MaxRedirects {
+			if len(previousRequests) > options.MaxRedirects {
 				// https://github.com/golang/go/issues/10069
 				return http.ErrUseLastResponse
 			}

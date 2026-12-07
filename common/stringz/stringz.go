@@ -17,6 +17,24 @@ import (
 	"github.com/spaolacci/murmur3"
 )
 
+// NormalizeScheme lowercases the scheme of an URL. Schemes are case-insensitive
+// (RFC 3986), but parsers match them byte by byte.
+func NormalizeScheme(targetURL string) string {
+	scheme, rest, found := strings.Cut(targetURL, "://")
+	if !found || scheme == "" {
+		return targetURL
+	}
+	for i, r := range scheme {
+		isLetter := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'
+		isSuffix := r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'
+		if !isLetter && (i == 0 || !isSuffix) {
+			// not a valid scheme, leave the input untouched
+			return targetURL
+		}
+	}
+	return strings.ToLower(scheme) + "://" + rest
+}
+
 // TrimProtocol removes the HTTP scheme from an URI
 func TrimProtocol(targetURL string, addDefaultPort bool) string {
 	URL := strings.TrimSpace(targetURL)

@@ -98,6 +98,29 @@ func TestRunner_resumeAfterInterrupt(t *testing.T) {
 	require.Equal(t, fullOutput, combined, "interrupted + resumed should equal full scan")
 }
 
+func TestRunner_parseURL_schemeCase(t *testing.T) {
+	r, err := New(&Options{})
+	require.Nil(t, err, "could not create httpx runner")
+
+	// schemes are case-insensitive (RFC 3986): uppercase and mixed-case
+	// schemes must parse like their lowercase form instead of being dropped
+	for _, target := range []string{
+		"HTTP://example.com",
+		"Https://example.com:8443/path?q=1",
+		"http://example.com",
+		"https://example.com",
+		"WS://example.com/socket",
+	} {
+		parsed, err := r.parseURL(target)
+		require.NoError(t, err, target)
+		require.Equal(t, "example.com", parsed.Hostname(), target)
+	}
+
+	parsed, err := r.parseURL("HTTP://example.com")
+	require.NoError(t, err)
+	require.Equal(t, "http", parsed.Scheme)
+}
+
 func TestRunner_domain_targets(t *testing.T) {
 	options := &Options{}
 	r, err := New(options)
@@ -695,7 +718,6 @@ func TestProtocolValidation(t *testing.T) {
 	err := invalidOpts.ValidateOptions()
 	require.Error(t, err)
 }
-
 
 func TestRunner_duplicate(t *testing.T) {
 	const (
@@ -1398,7 +1420,6 @@ func TestRunner_RateLimiter_Initialization(t *testing.T) {
 	})
 }
 
-
 func TestExtractPotentialFavIconsURLs_IgnoresAlternateLinks(t *testing.T) {
 	page := []byte(`<html><head>
 <link rel="alternate" type="application/rss+xml" href="/feed.xml">
@@ -1656,3 +1677,79 @@ func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
 	}
 }
 
+// -fd must only consider the responses that the matchers and filters let
+// through. A response that -mc drops must not count as the "seen" copy of a
+// later response that -mc keeps.
+func TestFilterDuplicatesIgnoresResponsesDroppedByMatchers(t *testing.T) {
+	body := strings.Repeat("<p>the same page content on every target of the scan</p>", 20)
+	droppedServed := make(chan struct{})
+	var once sync.Once
+	newServer := func(status int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if status == http.StatusOK {
+				// answer only after the 404 page was served and processed, whatever
+				// order the targets are scheduled in
+				<-droppedServed
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				defer once.Do(func() { close(droppedServed) })
+			}
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	dropped := newServer(http.StatusNotFound)
+	kept := newServer(http.StatusOK)
+
+	var results []Result
+	options := &Options{
+		Threads:               2,
+		RateLimit:             10,
+		Retries:               0,
+		Timeout:               5,
+		Methods:               http.MethodGet,
+		Delay:                 -1,
+		FilterOutDuplicates:   true,
+		OutputMatchStatusCode: "200",
+		OnResult:              func(r Result) { results = append(results, r) },
+		InputTargetHost:       []string{dropped, kept},
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	require.Len(t, results, 1, "the 200 response must not be dropped as a duplicate of the 404 that -mc 200 removed")
+	require.Equal(t, http.StatusOK, results[0].StatusCode)
+}
+
+// -maxhr counts the failures of a host that threads report concurrently: none
+// may be lost.
+func TestRunner_recordHostError_concurrent(t *testing.T) {
+	r, err := New(&Options{HostMaxErrors: 30})
+	require.NoError(t, err)
+	defer r.Close()
+
+	const failures = 200
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range failures {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			r.recordHostError("example.com:443")
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	count, err := r.HostErrorsCache.GetIFPresent("example.com:443")
+	require.NoError(t, err)
+	require.Equal(t, failures, count)
+}

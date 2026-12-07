@@ -7,13 +7,11 @@ import (
 	"regexp"
 	"strings"
 
-	stringsutil "github.com/projectdiscovery/utils/strings"
 	"golang.org/x/net/html"
 	"slices"
 )
 
 var (
-	cutset                  = "\n\t\v\f\r"
 	reTitle                 = regexp.MustCompile(`(?im)<\s*title.*>(.*?)<\s*/\s*title>`)
 	reContentType           = regexp.MustCompile(`(?is)<meta\b[^>]*?charset\s*=\s*["']?([^"'\s;>/]+)`)
 	reGenerator             = regexp.MustCompile(`(?i)<meta\b[^>]*?name\s*=\s*["']generator["'][^>]*?content\s*=\s*["']([^"']+)["']|<meta\b[^>]*?content\s*=\s*["']([^"']+)["'][^>]*?name\s*=\s*["']generator["']`)
@@ -44,11 +42,39 @@ func ExtractTitle(r *Response) (title string) {
 
 	title = html.UnescapeString(trimTitleTags(title))
 
-	// remove unwanted chars
-	title = strings.TrimSpace(strings.Trim(title, cutset))
-	title = stringsutil.ReplaceAll(title, "", "\n", "\t", "\v", "\f", "\r")
+	// Collapse runs of ASCII whitespace into one space, as browsers do for
+	// document.title. Deleting line breaks and tabs instead glued the words
+	// around them together ("Foo\nBar" became "FooBar"). The ends are trimmed of
+	// any Unicode space, such as a no-break space, as before; one inside the
+	// title is kept.
+	title = collapseTitleSpace(title)
 
 	return title
+}
+
+// collapseTitleSpace replaces each run of ASCII whitespace with one space in a
+// single pass, without allocating a slice entry per word, so a huge title
+// costs one buffer. The ends are trimmed of any Unicode space.
+func collapseTitleSpace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	pendingSpace := false
+	for _, r := range s {
+		if isTitleSpace(r) {
+			pendingSpace = true
+			continue
+		}
+		if pendingSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		pendingSpace = false
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isTitleSpace(r rune) bool {
+	return r == ' ' || r == '\n' || r == '\t' || r == '\v' || r == '\f' || r == '\r'
 }
 
 // ExtractGenerator extracts the content of <meta name="generator"> from a response.

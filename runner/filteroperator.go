@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,23 +28,21 @@ func (f FilterOperator) Parse(flagValue string) (string, time.Duration, error) {
 		value    time.Duration
 		err      error
 	)
+	flagValue = strings.TrimSpace(flagValue)
 	for _, op := range compareOperators {
-		if strings.Contains(flagValue, op) {
-			splittedFlagValue := strings.SplitAfter(flagValue, op)
-			operator = strings.Trim(splittedFlagValue[0], " ")
-			timeVal := strings.Trim(splittedFlagValue[1], " ")
+		if strings.HasPrefix(flagValue, op) {
+			operator = op
+			timeVal := strings.TrimSpace(strings.TrimPrefix(flagValue, op))
 			value, err = time.ParseDuration(timeVal)
-			if err != nil && strings.Contains(err.Error(), "missing unit") {
-				// A bare number is read as seconds. This retry used to drop its
-				// error, so a number too large to hold as a duration left value
-				// at zero and reported nothing, and the filter then matched
-				// every host instead of rejecting the flag.
-				value, err = time.ParseDuration(fmt.Sprintf("%ss", timeVal))
+			if err != nil {
+				// Only a bare number can be retried as seconds. Appending a
+				// unit to a partial duration such as "1s2" would accept "1s2s".
+				if _, numberErr := strconv.ParseFloat(timeVal, 64); numberErr == nil {
+					value, err = time.ParseDuration(timeVal + "s")
+				}
 				if err != nil {
 					return operator, value, fmt.Errorf("invalid value provided for %s", f.flag)
 				}
-			} else if err != nil {
-				return operator, value, fmt.Errorf("invalid value provided for %s", f.flag)
 			}
 			break
 		}
