@@ -16,6 +16,10 @@ func TestMetaRefreshURLForms(t *testing.T) {
 		`<meta http-equiv="refresh" content='0; URL="https://double.refresh.example.com/"'>`:      "double.refresh.example.com",
 		`<meta http-equiv="refresh" content="5 ; url = https://spaced.refresh.example.com/next">`: "spaced.refresh.example.com",
 		`<meta http-equiv="Refresh" content="0,URL='https://comma.refresh.example.com/'">`:        "comma.refresh.example.com",
+		`<meta http-equiv="refresh" content="5 url=https://space.refresh.example.com/">`:          "space.refresh.example.com",
+		`<meta http-equiv="refresh" content="0 URL=https://upper.refresh.example.com/target">`:    "upper.refresh.example.com",
+		`<meta http-equiv="refresh" content="url=https://nodelay.refresh.example.com/">`:          "nodelay.refresh.example.com",
+		`<meta http-equiv="refresh" content="URL=https://commaurl.refresh.example.com/a,b">`:      "commaurl.refresh.example.com",
 	}
 	for meta, want := range tests {
 		t.Run(want, func(t *testing.T) {
@@ -34,9 +38,22 @@ func TestMetaRefreshURL(t *testing.T) {
 		"3 ; url = https://a.example.com/": "https://a.example.com/",
 		"0, url='https://a.example.com/'":  "https://a.example.com/",
 		"0;https://a.example.com/":         "https://a.example.com/",
-		"0":                                "",
 		"0;url=":                           "",
 		"0; url='https://a.example.com/x":  "https://a.example.com/x",
+
+		// forms that worked before quoted and spaced values were supported
+		"5 url=https://a.example.com/":         "https://a.example.com/",
+		"0 URL=https://a.example.com/target":   "https://a.example.com/target",
+		"url=https://a.example.com/":           "https://a.example.com/",
+		"URL=https://a.example.com/a,b":        "https://a.example.com/a,b",
+		"  URL = 'https://a.example.com/a,b' ": "https://a.example.com/a,b",
+		"0;url=https://a.example.com/a;b":      "https://a.example.com/a;b",
+		"0.5;url=https://a.example.com/":       "https://a.example.com/",
+		"5url=https://a.example.com/":          "https://a.example.com/",
+		"0; junk url=https://a.example.com/":   "https://a.example.com/",
+		"0;https://a.example.com/?x=url=y":     "https://a.example.com/?x=url=y",
+		"url=":                                 "",
+		"5":                                    "",
 	}
 	for content, want := range tests {
 		require.Equal(t, want, metaRefreshURL(content), content)
