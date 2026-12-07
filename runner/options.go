@@ -1043,14 +1043,17 @@ func (options *Options) ShouldSaveResume() bool {
 
 func flagsIncompatibleWithSilent(options *Options) []string {
 	var incompatibleFlagsList []string
-	for k, v := range map[string]bool{
-		"debug":          options.Debug,
-		"debug-request":  options.DebugRequests,
-		"debug-response": options.DebugResponse,
-		"verbose":        options.Verbose,
+	for _, flag := range []struct {
+		name string
+		set  bool
+	}{
+		{"debug", options.Debug},
+		{"debug-request", options.DebugRequests},
+		{"debug-response", options.DebugResponse},
+		{"verbose", options.Verbose},
 	} {
-		if v {
-			incompatibleFlagsList = append(incompatibleFlagsList, k)
+		if flag.set {
+			incompatibleFlagsList = append(incompatibleFlagsList, flag.name)
 		}
 	}
 	return incompatibleFlagsList
