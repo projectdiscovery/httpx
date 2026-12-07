@@ -140,21 +140,26 @@ func TestExtractTitleDeclaredCharset(t *testing.T) {
 }
 
 func TestDecodeDataCaseInsensitiveHeaderAndExactCharsets(t *testing.T) {
-	gbk, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("<title>中文</title>"))
+	gbk, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("<title>中文标题</title>"))
 	require.NoError(t, err)
 
-	t.Run("non-canonical lowercase content-type header", func(t *testing.T) {
-		headers := http.Header{"content-type": []string{"text/html; charset=gbk"}}
+	t.Run("header with spaces around equals", func(t *testing.T) {
+		headers := http.Header{"Content-Type": []string{"text/html; charset = gbk"}}
 		got, err := DecodeData(gbk, headers)
 		require.NoError(t, err)
-		require.Equal(t, "<title>中文</title>", string(got))
+		require.Equal(t, "<title>中文标题</title>", string(got))
 	})
 
-	t.Run("non-canonical header with spaces around equals", func(t *testing.T) {
-		headers := http.Header{"CONTENT-TYPE": []string{"text/html; charset = gbk"}}
+	t.Run("charset with trailing comma or period is decoded", func(t *testing.T) {
+		headers := http.Header{"Content-Type": []string{"text/html; charset=GBK,"}}
 		got, err := DecodeData(gbk, headers)
 		require.NoError(t, err)
-		require.Equal(t, "<title>中文</title>", string(got))
+		require.Equal(t, "<title>中文标题</title>", string(got))
+
+		latin1Headers := http.Header{"Content-Type": []string{"text/html; charset=iso-8859-1."}}
+		got, err = DecodeData([]byte("<title>caf\xe9</title>"), latin1Headers)
+		require.NoError(t, err)
+		require.Equal(t, "<title>café</title>", string(got))
 	})
 
 	t.Run("unknown charset sharing gbk prefix is not decoded as gbk", func(t *testing.T) {

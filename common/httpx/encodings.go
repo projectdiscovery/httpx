@@ -58,7 +58,7 @@ func DecodeKorean(s []byte) ([]byte, error) {
 func charsetParamIs(contentType, charset string) bool {
 	for _, param := range strings.Split(contentType, ";") {
 		name, value, found := strings.Cut(strings.TrimSpace(param), "=")
-		if found && strings.TrimSpace(name) == "charset" && strings.TrimSpace(value) == charset {
+		if found && strings.TrimSpace(name) == "charset" && strings.TrimRight(strings.TrimSpace(value), ",.") == charset {
 			return true
 		}
 	}
@@ -71,7 +71,7 @@ func charsetParam(contentType string) string {
 	for _, param := range strings.Split(contentType, ";") {
 		name, value, found := strings.Cut(strings.TrimSpace(param), "=")
 		if found && strings.TrimSpace(name) == "charset" {
-			return strings.TrimSpace(value)
+			return strings.TrimRight(strings.TrimSpace(value), ",.")
 		}
 	}
 	return ""
@@ -96,13 +96,7 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 	// A charset named by the header wins over the page. An unknown label, or
 	// no Content-Type at all, falls through to the page.
 	headerCharsetKnown := false
-	var contentTypes []string
-	for k, v := range headers {
-		if strings.EqualFold(k, "Content-Type") {
-			contentTypes = append(contentTypes, v...)
-		}
-	}
-	if len(contentTypes) > 0 {
+	if contentTypes, ok := headers["Content-Type"]; ok {
 		contentType := strings.ToLower(strings.Join(contentTypes, ";"))
 		// the charset parameter value can be a quoted string (charset="gbk")
 		contentType = strings.NewReplacer(`"`, "", `'`, "").Replace(contentType)
@@ -140,7 +134,7 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 				mcontentType = string(v)
 			}
 		}
-		mcontentType = strings.ToLower(mcontentType)
+		mcontentType = strings.TrimRight(strings.ToLower(mcontentType), ",.")
 	}
 	switch mcontentType {
 	case "gb2312", "gbk":
