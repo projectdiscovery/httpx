@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 
-	stringsutil "github.com/projectdiscovery/utils/strings"
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -97,15 +96,21 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 	// A charset named by the header wins over the page. An unknown label, or
 	// no Content-Type at all, falls through to the page.
 	headerCharsetKnown := false
-	if contentTypes, ok := headers["Content-Type"]; ok {
+	var contentTypes []string
+	for k, v := range headers {
+		if strings.EqualFold(k, "Content-Type") {
+			contentTypes = append(contentTypes, v...)
+		}
+	}
+	if len(contentTypes) > 0 {
 		contentType := strings.ToLower(strings.Join(contentTypes, ";"))
 		// the charset parameter value can be a quoted string (charset="gbk")
 		contentType = strings.NewReplacer(`"`, "", `'`, "").Replace(contentType)
 
 		switch {
-		case stringsutil.ContainsAny(contentType, "charset=gb2312", "charset=gbk"):
-			return Decodegbk([]byte(data))
-		case stringsutil.ContainsAny(contentType, "euc-kr"):
+		case charsetParamIs(contentType, "gb2312"), charsetParamIs(contentType, "gbk"):
+			return Decodegbk(data)
+		case charsetParamIs(contentType, "euc-kr"):
 			return DecodeKorean(data)
 		case charsetParamIs(contentType, "big5"):
 			return Decodebig5(data)
@@ -137,10 +142,10 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 		}
 		mcontentType = strings.ToLower(mcontentType)
 	}
-	switch {
-	case stringsutil.ContainsAny(mcontentType, "gb2312", "gbk"):
+	switch mcontentType {
+	case "gb2312", "gbk":
 		return Decodegbk(data)
-	case stringsutil.ContainsAny(mcontentType, "big5", "Big5"):
+	case "big5":
 		return Decodebig5(data)
 	}
 	return decodeCharset(data, mcontentType)
