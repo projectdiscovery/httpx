@@ -162,11 +162,8 @@ func extractDomainsFromHTML(data []byte, domains, fqdns map[string]struct{}, inp
 		}
 		// <meta http-equiv="refresh" content="0;url=https://...">
 		if httpEquiv, _ := s.Attr("http-equiv"); strings.EqualFold(httpEquiv, "refresh") {
-			if idx := strings.Index(strings.ToLower(content), "url="); idx >= 0 {
-				refreshURL := strings.TrimSpace(content[idx+4:])
-				if host := hostnameFromURL(refreshURL); host != "" {
-					addDomainCandidate(host, domains, fqdns, input)
-				}
+			if host := hostnameFromURL(metaRefreshURL(content)); host != "" {
+				addDomainCandidate(host, domains, fqdns, input)
 			}
 		}
 	})
@@ -249,6 +246,31 @@ func addDomainCandidate(d string, domains, fqdns map[string]struct{}, input stri
 	if d != val && d != inputHost {
 		fqdns[d] = struct{}{}
 	}
+}
+
+// metaRefreshURL returns the URL of a <meta http-equiv="refresh"> content
+// value such as `0; url='https://example.com/'`, following the shape the HTML
+// standard accepts: a delay, a ";" or ",", an optional "url =" and an
+// optionally quoted URL.
+func metaRefreshURL(content string) string {
+	idx := strings.IndexAny(content, ";,")
+	if idx < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(content[idx+1:])
+	if len(rest) >= 3 && strings.EqualFold(rest[:3], "url") {
+		if after := strings.TrimSpace(rest[3:]); strings.HasPrefix(after, "=") {
+			rest = strings.TrimSpace(after[1:])
+		}
+	}
+	if rest != "" && (rest[0] == '\'' || rest[0] == '"') {
+		quote := rest[0]
+		rest = rest[1:]
+		if end := strings.IndexByte(rest, quote); end >= 0 {
+			rest = rest[:end]
+		}
+	}
+	return strings.TrimSpace(rest)
 }
 
 func hostnameFromURL(raw string) string {
