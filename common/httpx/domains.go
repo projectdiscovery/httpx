@@ -275,10 +275,7 @@ func metaRefreshURL(content string) string {
 		return metaRefreshURLSearch(s)
 	}
 	bare := unquoteRefreshURL(rest)
-	if strings.HasPrefix(bare, "//") {
-		return bare
-	}
-	if idx := strings.Index(bare, "://"); idx >= 0 && !strings.ContainsFunc(bare[:idx], isRefreshSpaceRune) {
+	if hostnameFromURL(bare) != "" {
 		return bare
 	}
 	if found := metaRefreshURLSearch(s); found != "" {
