@@ -31,3 +31,18 @@ func TestExtractTitleRegexFallbackSkipsOnlySVG(t *testing.T) {
 		}
 	}
 }
+
+// An unclosed or nested SVG, and SVG tags inside a comment, must neither leak
+// an SVG title nor hide a real one.
+func TestExtractTitleSVGEdgeCases(t *testing.T) {
+	tests := map[string]string{
+		`<html><body><svg><title>icon</title><p>hi</p></body></html>`:                                     "",
+		`<html><body><svg><svg><title>a</title></svg><title>b</title></svg></body></html>`:                "",
+		`<html><head><!-- <svg> --><noscript><title>Real</title></noscript><!-- </svg> --></head></html>`: "Real",
+	}
+	for body, want := range tests {
+		if got := ExtractTitle(&Response{Data: []byte(body), Raw: body}); got != want {
+			t.Errorf("ExtractTitle(%q) = %q, want %q", body, got, want)
+		}
+	}
+}

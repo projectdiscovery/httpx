@@ -15,7 +15,6 @@ import (
 var errTitleNotFound = errors.New("title not found")
 
 var (
-	reSVGBlock              = regexp.MustCompile(`(?is)<svg\b.*?</svg\s*>`)
 	reTitle                 = regexp.MustCompile(`(?im)<\s*title.*>(.*?)<\s*/\s*title>`)
 	reContentType           = regexp.MustCompile(`(?is)<meta\b[^>]*?charset\s*=\s*["']?([^"'\s;>/]+)`)
 	reGenerator             = regexp.MustCompile(`(?i)<meta\b[^>]*?name\s*=\s*["']generator["'][^>]*?content\s*=\s*["']([^"']+)["']|<meta\b[^>]*?content\s*=\s*["']([^"']+)["'][^>]*?name\s*=\s*["']generator["']`)
@@ -34,16 +33,16 @@ var (
 func ExtractTitle(r *Response) (title string) {
 	// Try to parse the DOM
 	titleDom, err := getTitleWithDom(r)
-	// In case of error, or when the DOM has no title (a title inside <noscript>
-	// is text to the parser), fall back to regex, ignoring SVG titles
+	// The DOM is parsed with scripting off, so a title inside <noscript> is an
+	// element like any other, and one inside an SVG stays in the SVG namespace.
+	// A document that parsed and has no HTML title has no title; the regex is
+	// only for a document the parser failed on.
 	if err != nil {
-		raw := r.Raw
-		if errors.Is(err, errTitleNotFound) {
-			raw = reSVGBlock.ReplaceAllString(raw, "")
-		}
-		for _, match := range reTitle.FindAllString(raw, -1) {
-			title = match
-			break
+		if !errors.Is(err, errTitleNotFound) {
+			for _, match := range reTitle.FindAllString(r.Raw, -1) {
+				title = match
+				break
+			}
 		}
 	} else if titleDom != nil {
 		title = renderNode(titleDom)
@@ -122,7 +121,7 @@ func getTitleWithDom(r *Response) (*html.Node, error) {
 			crawler(child)
 		}
 	}
-	htmlDoc, err := html.Parse(bytes.NewReader(r.Data))
+	htmlDoc, err := html.ParseWithOptions(bytes.NewReader(r.Data), html.ParseOptionEnableScripting(false))
 	if err != nil {
 		return nil, err
 	}
