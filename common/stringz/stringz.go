@@ -74,7 +74,7 @@ func StringToSliceUInt32(s string) ([]uint32, error) {
 	}
 	for _, v := range strings.Split(s, ",") {
 		vTrim := strings.TrimSpace(v)
-		if i, err := strconv.ParseUint(vTrim, 10, 64); err == nil {
+		if i, err := strconv.ParseUint(vTrim, 10, 32); err == nil {
 			r = append(r, uint32(i))
 		} else {
 			return r, err
