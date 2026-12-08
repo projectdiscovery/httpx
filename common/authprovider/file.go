@@ -29,8 +29,8 @@ func NewFileAuthProvider(path string) (AuthProvider, error) {
 	if len(store.Secrets) == 0 {
 		return nil, ErrNoSecrets
 	}
-	for _, secret := range store.Secrets {
-		if err := secret.Validate(); err != nil {
+	for i := range store.Secrets {
+		if err := store.Secrets[i].Validate(); err != nil {
 			errorErr := errkit.FromError(err)
 			errorErr.Msgf("invalid secret in file: %s", path)
 			return nil, errorErr

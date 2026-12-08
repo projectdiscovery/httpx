@@ -24,6 +24,7 @@ import (
 
 	"github.com/pkg/errors"
 	_ "github.com/projectdiscovery/fdmax/autofdmax"
+	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/projectdiscovery/mapcidr/asn"
 	stringsutil "github.com/projectdiscovery/utils/strings"
@@ -719,7 +720,6 @@ func TestProtocolValidation(t *testing.T) {
 	require.Error(t, err)
 }
 
-
 func TestRunner_duplicate(t *testing.T) {
 	const (
 		pageA = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><head><title>Welcome</title></head><body>Hello world default page content here</body></html>"
@@ -1359,6 +1359,51 @@ func TestRunner_InputRawRequestWithoutTrailingNewline(t *testing.T) {
 	require.Equal(t, []string{"127.0.0.1"}, r.hp.CustomHeaders["Host"])
 }
 
+func TestRunner_InputRawRequestHonorsUserAgentRefererAndCookies(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "raw_req_*")
+	require.NoError(t, err)
+
+	content := "GET /admin HTTP/1.1\r\nHost: example.com\r\nUser-Agent: CustomBot/1.0\r\nReferer: https://ref.example/\r\nCookie: sid=abc\r\n\r\n"
+	_, err = tmpFile.WriteString(content)
+	require.NoError(t, err)
+	require.NoError(t, tmpFile.Close())
+
+	options := &Options{
+		InputRawRequest: tmpFile.Name(),
+		RandomAgent:     true,
+		AutoReferer:     true,
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.False(t, r.hp.Options.RandomAgent, "RandomAgent must be disabled when -irr sets User-Agent")
+	require.False(t, r.hp.Options.AutoReferer, "AutoReferer must be disabled when -irr sets Referer")
+
+	req, err := r.hp.NewRequest(http.MethodGet, "https://example.com/admin")
+	require.NoError(t, err)
+	r.hp.SetCustomHeaders(req, r.hp.CustomHeaders)
+	require.Equal(t, "CustomBot/1.0", req.Header.Get("User-Agent"))
+	require.Equal(t, "https://ref.example/", req.Header.Get("Referer"))
+	require.Equal(t, "sid=abc", req.Header.Get("Cookie"))
+}
+
+func TestRunner_CustomHeaderWhitespaceDisablesRandomAgent(t *testing.T) {
+	options := &Options{
+		CustomHeaders: customheader.CustomHeaders{"  User-Agent : SpacedBot/1.0"},
+		RandomAgent:   true,
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.False(t, r.hp.Options.RandomAgent)
+	req, err := r.hp.NewRequest(http.MethodGet, "https://example.com/")
+	require.NoError(t, err)
+	r.hp.SetCustomHeaders(req, r.hp.CustomHeaders)
+	require.Equal(t, "SpacedBot/1.0", req.Header.Get("User-Agent"))
+}
+
 func TestRunner_RateLimiter_Initialization(t *testing.T) {
 	t.Run("unlimited rate limiter initialization and concurrency", func(t *testing.T) {
 		const numGoroutines = 10
@@ -1420,7 +1465,6 @@ func TestRunner_RateLimiter_Initialization(t *testing.T) {
 		})
 	})
 }
-
 
 func TestExtractPotentialFavIconsURLs_IgnoresAlternateLinks(t *testing.T) {
 	page := []byte(`<html><head>
@@ -1679,3 +1723,79 @@ func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
 	}
 }
 
+// -fd must only consider the responses that the matchers and filters let
+// through. A response that -mc drops must not count as the "seen" copy of a
+// later response that -mc keeps.
+func TestFilterDuplicatesIgnoresResponsesDroppedByMatchers(t *testing.T) {
+	body := strings.Repeat("<p>the same page content on every target of the scan</p>", 20)
+	droppedServed := make(chan struct{})
+	var once sync.Once
+	newServer := func(status int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if status == http.StatusOK {
+				// answer only after the 404 page was served and processed, whatever
+				// order the targets are scheduled in
+				<-droppedServed
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				defer once.Do(func() { close(droppedServed) })
+			}
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	dropped := newServer(http.StatusNotFound)
+	kept := newServer(http.StatusOK)
+
+	var results []Result
+	options := &Options{
+		Threads:               2,
+		RateLimit:             10,
+		Retries:               0,
+		Timeout:               5,
+		Methods:               http.MethodGet,
+		Delay:                 -1,
+		FilterOutDuplicates:   true,
+		OutputMatchStatusCode: "200",
+		OnResult:              func(r Result) { results = append(results, r) },
+		InputTargetHost:       []string{dropped, kept},
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	require.Len(t, results, 1, "the 200 response must not be dropped as a duplicate of the 404 that -mc 200 removed")
+	require.Equal(t, http.StatusOK, results[0].StatusCode)
+}
+
+// -maxhr counts the failures of a host that threads report concurrently: none
+// may be lost.
+func TestRunner_recordHostError_concurrent(t *testing.T) {
+	r, err := New(&Options{HostMaxErrors: 30})
+	require.NoError(t, err)
+	defer r.Close()
+
+	const failures = 200
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range failures {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			r.recordHostError("example.com:443")
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	count, err := r.HostErrorsCache.GetIFPresent("example.com:443")
+	require.NoError(t, err)
+	require.Equal(t, failures, count)
+}

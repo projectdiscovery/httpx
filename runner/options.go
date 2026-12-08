@@ -13,11 +13,13 @@ import (
 
 	"github.com/projectdiscovery/cdncheck"
 	"github.com/projectdiscovery/clistats"
+	"github.com/projectdiscovery/dsl"
 	"github.com/projectdiscovery/goconfig"
 	"github.com/projectdiscovery/goflags"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/gologger/formatter"
 	"github.com/projectdiscovery/gologger/levels"
+	"github.com/projectdiscovery/govaluate"
 	"github.com/projectdiscovery/httpx/common/customextract"
 	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/common/customlist"
@@ -812,6 +814,36 @@ func (options *Options) ValidateOptions() error {
 		}
 	}
 
+	for _, responseTime := range []struct {
+		flag       string
+		expression string
+	}{
+		{"-mrt, -match-response-time", options.OutputMatchResponseTime},
+		{"-frt, -filter-response-time", options.OutputFilterResponseTime},
+	} {
+		if responseTime.expression == "" {
+			continue
+		}
+		if _, _, err := (FilterOperator{flag: responseTime.flag}).Parse(responseTime.expression); err != nil {
+			return err
+		}
+	}
+
+	for _, condition := range []struct {
+		flag       string
+		expression string
+	}{
+		{"-mdc, -match-condition", options.OutputMatchCondition},
+		{"-fdc, -filter-condition", options.OutputFilterCondition},
+	} {
+		if condition.expression == "" {
+			continue
+		}
+		if _, err := govaluate.NewEvaluableExpressionWithFunctions(condition.expression, dsl.DefaultHelperFunctions); err != nil {
+			return errors.Wrapf(err, "invalid expression for %s", condition.flag)
+		}
+	}
+
 	var err error
 	if options.matchStatusCode, err = stringz.StringToSliceInt(options.OutputMatchStatusCode); err != nil {
 		return errors.Wrap(err, "Invalid value for match status code option")
@@ -1018,14 +1050,17 @@ func (options *Options) ShouldSaveResume() bool {
 
 func flagsIncompatibleWithSilent(options *Options) []string {
 	var incompatibleFlagsList []string
-	for k, v := range map[string]bool{
-		"debug":          options.Debug,
-		"debug-request":  options.DebugRequests,
-		"debug-response": options.DebugResponse,
-		"verbose":        options.Verbose,
+	for _, flag := range []struct {
+		name string
+		set  bool
+	}{
+		{"debug", options.Debug},
+		{"debug-request", options.DebugRequests},
+		{"debug-response", options.DebugResponse},
+		{"verbose", options.Verbose},
 	} {
-		if v {
-			incompatibleFlagsList = append(incompatibleFlagsList, k)
+		if flag.set {
+			incompatibleFlagsList = append(incompatibleFlagsList, flag.name)
 		}
 	}
 	return incompatibleFlagsList
