@@ -16,13 +16,13 @@ func TestSupportPipelineCountsCoalescedCRLFReplies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 		buf := make([]byte, 4096)
 		_, _ = c.Read(buf)

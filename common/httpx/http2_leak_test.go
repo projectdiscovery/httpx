@@ -15,7 +15,7 @@ import (
 func TestSupportHTTP2DoesNotLeaveConnectionOpen(t *testing.T) {
 	var open atomic.Int64
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("ok"))
+		_, _ = w.Write([]byte("ok"))
 	}))
 	srv.EnableHTTP2 = true
 	srv.Config.ConnState = func(c net.Conn, s http.ConnState) {
