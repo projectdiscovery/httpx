@@ -21,6 +21,11 @@ const pipelineMaxBytes = 64 * 1024
 // than by splitting on a blank line.
 var pipelineStatusLine = regexp.MustCompile(`(?mi)^HTTP/1\.[01] \d{3}`)
 
+// insecureProbeTLSConfig matches the TLS configuration of the probing clients
+// in httpx.go: the pipeline probe sends dummy requests to arbitrary TLS
+// services to elicit replies, so it never authenticates the peer.
+var insecureProbeTLSConfig = &tls.Config{InsecureSkipVerify: true}
+
 func countStatusLines(data []byte) int {
 	return len(pipelineStatusLine.FindAll(data, -1))
 }
@@ -95,5 +100,5 @@ func pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error
 	}
 
 	// https
-	return tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{InsecureSkipVerify: true})
+	return tls.DialWithDialer(dialer, "tcp", addr, insecureProbeTLSConfig)
 }
