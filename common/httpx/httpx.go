@@ -148,7 +148,7 @@ func New(options *Options) (*HTTPX, error) {
 			if oldHost == "" {
 				oldHost = previousRequests[0].URL.Host
 			}
-			if newHost != oldHost {
+			if !strings.EqualFold(newHost, oldHost) {
 				// Tell the http client to not follow redirect
 				return http.ErrUseLastResponse
 			}
