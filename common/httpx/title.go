@@ -109,27 +109,33 @@ func CanHaveTitleTag(mimeType string) bool {
 }
 
 func getTitleWithDom(r *Response) (*html.Node, error) {
-	var title *html.Node
-	var crawler func(*html.Node)
-	crawler = func(node *html.Node) {
-		// an SVG <title> names the graphic, not the page
-		if node.Type == html.ElementNode && node.Data == "title" && node.Namespace == "" {
-			title = node
-			return
+	// Parse as a browser with scripting on does first, so a <noscript> title
+	// never beats a later ordinary one. Only when that finds no title is the
+	// document parsed with scripting off, which exposes a <noscript> title.
+	for _, scripting := range []bool{true, false} {
+		htmlDoc, err := html.ParseWithOptions(bytes.NewReader(r.Data), html.ParseOptionEnableScripting(scripting))
+		if err != nil {
+			return nil, err
 		}
-		for child := node.FirstChild; child != nil && title == nil; child = child.NextSibling {
-			crawler(child)
+		if title := findHTMLTitle(htmlDoc); title != nil {
+			return title, nil
 		}
-	}
-	htmlDoc, err := html.ParseWithOptions(bytes.NewReader(r.Data), html.ParseOptionEnableScripting(false))
-	if err != nil {
-		return nil, err
-	}
-	crawler(htmlDoc)
-	if title != nil {
-		return title, nil
 	}
 	return nil, errTitleNotFound
+}
+
+// findHTMLTitle returns the first <title> in the HTML namespace. An SVG
+// <title> names the graphic, not the page.
+func findHTMLTitle(node *html.Node) *html.Node {
+	if node.Type == html.ElementNode && node.Data == "title" && node.Namespace == "" {
+		return node
+	}
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		if title := findHTMLTitle(child); title != nil {
+			return title
+		}
+	}
+	return nil
 }
 
 func renderNode(n *html.Node) string {

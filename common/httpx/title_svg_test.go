@@ -46,3 +46,12 @@ func TestExtractTitleSVGEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+// A <noscript> title must not beat a later ordinary title: a browser with
+// scripting on ignores the noscript content.
+func TestExtractTitleNoscriptDoesNotBeatLaterTitle(t *testing.T) {
+	body := `<html><head><noscript><title>Enable JS</title></noscript><title>Real</title></head></html>`
+	if got := ExtractTitle(&Response{Data: []byte(body), Raw: body}); got != "Real" {
+		t.Errorf("ExtractTitle(%q) = %q, want %q", body, got, "Real")
+	}
+}
