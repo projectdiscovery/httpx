@@ -16,3 +16,18 @@ func TestExtractTitleIgnoresSVGTitle(t *testing.T) {
 		}
 	}
 }
+
+// A title the DOM parser does not expose, as inside <noscript>, is still the
+// page title. Only a title inside an SVG is skipped.
+func TestExtractTitleRegexFallbackSkipsOnlySVG(t *testing.T) {
+	tests := map[string]string{
+		`<html><body><noscript><title>Enable JS</title></noscript></body></html>`:                               "Enable JS",
+		`<html><body><svg><title>Logo</title></svg><noscript><title>Enable JS</title></noscript></body></html>`: "Enable JS",
+		`<html><body><svg><title>Logo</title></svg></body></html>`:                                              "",
+	}
+	for body, want := range tests {
+		if got := ExtractTitle(&Response{Data: []byte(body), Raw: body}); got != want {
+			t.Errorf("ExtractTitle(%q) = %q, want %q", body, got, want)
+		}
+	}
+}

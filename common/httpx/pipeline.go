@@ -12,6 +12,10 @@ import (
 // and reading back responses expecting at least 2 with HTTP/1.1 or HTTP/1.0
 const pipelineMinReplies = 2
 
+// pipelineMaxBytes caps what the probe reads, so a server that keeps sending
+// without ever completing a reply cannot hold it.
+const pipelineMaxBytes = 64 * 1024
+
 // pipelineStatusLine matches the start of an HTTP status line at the start of
 // a line. Replies end in CRLF CRLF, so they are counted by status line rather
 // than by splitting on a blank line.
@@ -56,8 +60,18 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	gotReplies := 0
 	var data []byte
 	reply := make([]byte, 4096)
-	for gotReplies < pipelineMinReplies {
-		if err := conn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
+	// one overall deadline: a server that trickles bytes keeps every single
+	// read inside its own 1s deadline
+	deadline := time.Now().Add(timeout)
+	for gotReplies < pipelineMinReplies && len(data) < pipelineMaxBytes {
+		readBy := time.Now().Add(1 * time.Second)
+		if readBy.After(deadline) {
+			readBy = deadline
+		}
+		if !time.Now().Before(readBy) {
+			break
+		}
+		if err := conn.SetReadDeadline(readBy); err != nil {
 			return false
 		}
 		n, err := conn.Read(reply)
