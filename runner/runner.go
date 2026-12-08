@@ -3263,11 +3263,14 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		// uses the dealer to pre-resolve the target
 		dnsData, err := r.hp.Dialer.GetDNSData(host)
 		// if we get an error the target cannot be resolved, so we return false so that the program logic continues as usual and handles the errors accordingly
-		if err != nil || len(dnsData.A) == 0 {
+		if err != nil {
 			return false
 		}
 		// pick the first ip as target
-		ip = dnsData.A[0]
+		ip = firstDNSIP(dnsData.A, dnsData.AAAA)
+		if ip == "" {
+			return false
+		}
 	}
 
 	isCdnIP, _, _, err := r.hp.CdnCheck(ip)
@@ -3281,6 +3284,17 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 	}
 
 	return false
+}
+
+// firstDNSIP returns the first A record, or the first AAAA record for hosts without one.
+func firstDNSIP(a, aaaa []string) string {
+	if len(a) > 0 {
+		return a[0]
+	}
+	if len(aaaa) > 0 {
+		return aaaa[0]
+	}
+	return ""
 }
 
 // parseURL parses url based on cli option(unsafe)
