@@ -2563,7 +2563,7 @@ retry:
 		}
 		sort.Strings(regexes)
 		for _, regex := range regexes {
-			matches := scanopts.extractRegexps[regex].FindAllString(string(resp.Raw), -1)
+			matches := customextract.FindAll(scanopts.extractRegexps[regex], string(resp.Raw))
 			if len(matches) > 0 {
 				matches = sliceutil.Dedupe(matches)
 				builder.WriteString(" [" + strings.Join(matches, ",") + "]")
