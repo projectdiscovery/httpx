@@ -1,0 +1,18 @@
+package httpx
+
+import "testing"
+
+// An inline SVG can carry its own <title>. It names the graphic, not the page,
+// so a page without an HTML title has an empty title.
+func TestExtractTitleIgnoresSVGTitle(t *testing.T) {
+	tests := map[string]string{
+		`<html><body><svg><title>Logo</title></svg></body></html>`:                                 "",
+		`<html><body><svg><title>Logo</title></svg><title>Late</title></body></html>`:              "Late",
+		`<html><head><title>Real</title></head><body><svg><title>Logo</title></svg></body></html>`: "Real",
+	}
+	for body, want := range tests {
+		if got := ExtractTitle(&Response{Data: []byte(body), Raw: body}); got != want {
+			t.Errorf("ExtractTitle(%q) = %q, want %q", body, got, want)
+		}
+	}
+}

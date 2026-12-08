@@ -4,14 +4,23 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
-	"strings"
+	"regexp"
 	"time"
-
-	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
 // SupportPipeline checks if the target host supports HTTP1.1 pipelining by sending x probes
 // and reading back responses expecting at least 2 with HTTP/1.1 or HTTP/1.0
+const pipelineMinReplies = 2
+
+// pipelineStatusLine matches the start of an HTTP status line at the start of
+// a line. Replies end in CRLF CRLF, so they are counted by status line rather
+// than by splitting on a blank line.
+var pipelineStatusLine = regexp.MustCompile(`(?mi)^HTTP/1\.[01] \d{3}`)
+
+func countStatusLines(data []byte) int {
+	return len(pipelineStatusLine.FindAll(data, -1))
+}
+
 func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	addr := host
 	if port == 0 {
@@ -25,11 +34,18 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	}
 	// dummy method while awaiting for full rawhttp implementation
 	dummyReq := fmt.Sprintf("%s / HTTP/1.1\nHost: %s\n\n", method, addr)
-	conn, err := pipelineDial(protocol, addr)
+	timeout := 10 * time.Second
+	if h.Options != nil && h.Options.Timeout > 0 {
+		timeout = h.Options.Timeout
+	}
+	conn, err := pipelineDial(protocol, addr, timeout)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = conn.Close() }()
+	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return false
+	}
 	// send some probes
 	nprobes := 10
 	for i := 0; i < nprobes; i++ {
@@ -38,35 +54,32 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 		}
 	}
 	gotReplies := 0
-	reply := make([]byte, 1024)
-	for i := 0; i < nprobes; i++ {
-		err := conn.SetReadDeadline(time.Now().Add(1 * time.Second))
-		if err != nil {
+	var data []byte
+	reply := make([]byte, 4096)
+	for gotReplies < pipelineMinReplies {
+		if err := conn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
 			return false
 		}
-
-		if _, err := conn.Read(reply); err != nil {
+		n, err := conn.Read(reply)
+		// Only the bytes of this read are new, the rest of the buffer is stale.
+		data = append(data, reply[:n]...)
+		gotReplies = countStatusLines(data)
+		if err != nil {
 			break
-		}
-
-		// The check is very naive, but it works most of the times
-		for _, s := range strings.Split(string(reply), "\n\n") {
-			if stringsutil.ContainsAnyI(s, "HTTP/1.1", "HTTP/1.0") {
-				gotReplies++
-			}
 		}
 	}
 
 	// expect at least 2 replies
-	return gotReplies >= 2 //nolint
+	return gotReplies >= pipelineMinReplies
 }
 
-func pipelineDial(protocol, addr string) (net.Conn, error) {
+func pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: timeout}
 	// http
 	if protocol == "http" {
-		return net.Dial("tcp", addr)
+		return dialer.Dial("tcp", addr)
 	}
 
 	// https
-	return tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
+	return tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{InsecureSkipVerify: true})
 }

@@ -3210,6 +3210,10 @@ func (r Result) CSVHeader() string { //nolint
 	return header
 }
 
+// csvPlainNumber matches a signed decimal number. It cannot run as a formula,
+// so the CSV guard leaves it alone (a negative favicon hash stays searchable).
+var csvPlainNumber = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
+
 // CSVRow the CSV Row
 func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
 	var res string
@@ -3229,7 +3233,7 @@ func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
 					if len(field) > 0 {
 						firstChar := field[0]
 						// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-						if firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@' {
+						if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@') && !csvPlainNumber.MatchString(field) {
 							record[i] = "'" + field
 						}
 					}

@@ -2,7 +2,7 @@ package httpx
 
 import (
 	"bytes"
-	"fmt"
+	"errors"
 	"io"
 	"regexp"
 	"strings"
@@ -10,6 +10,9 @@ import (
 	"golang.org/x/net/html"
 	"slices"
 )
+
+// errTitleNotFound reports a document that parsed but has no HTML title.
+var errTitleNotFound = errors.New("title not found")
 
 var (
 	reTitle                 = regexp.MustCompile(`(?im)<\s*title.*>(.*?)<\s*/\s*title>`)
@@ -31,12 +34,12 @@ func ExtractTitle(r *Response) (title string) {
 	// Try to parse the DOM
 	titleDom, err := getTitleWithDom(r)
 	// In case of error fallback to regex
-	if err != nil {
+	if err != nil && !errors.Is(err, errTitleNotFound) {
 		for _, match := range reTitle.FindAllString(r.Raw, -1) {
 			title = match
 			break
 		}
-	} else {
+	} else if titleDom != nil {
 		title = renderNode(titleDom)
 	}
 
@@ -104,7 +107,8 @@ func getTitleWithDom(r *Response) (*html.Node, error) {
 	var title *html.Node
 	var crawler func(*html.Node)
 	crawler = func(node *html.Node) {
-		if node.Type == html.ElementNode && node.Data == "title" {
+		// an SVG <title> names the graphic, not the page
+		if node.Type == html.ElementNode && node.Data == "title" && node.Namespace == "" {
 			title = node
 			return
 		}
@@ -120,7 +124,7 @@ func getTitleWithDom(r *Response) (*html.Node, error) {
 	if title != nil {
 		return title, nil
 	}
-	return nil, fmt.Errorf("title not found")
+	return nil, errTitleNotFound
 }
 
 func renderNode(n *html.Node) string {
