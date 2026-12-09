@@ -48,7 +48,7 @@ import (
 	osutil "github.com/projectdiscovery/utils/os"
 	"github.com/projectdiscovery/utils/structs"
 
-	"github.com/Mzack9999/gcache"
+	"github.com/projectdiscovery/gcache"
 	"github.com/logrusorgru/aurora"
 	"github.com/pkg/errors"
 

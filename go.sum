@@ -304,6 +304,8 @@ github.com/projectdiscovery/fdmax v0.0.8 h1:CP9Tx6/+/z1+1+mRDWbSdnnzIOBYGmZCq0mo
 github.com/projectdiscovery/fdmax v0.0.8/go.mod h1:k/kuL6YT7Y+iB9yCbFA9ogn4G0L2bivRWWRFSK944aM=
 github.com/projectdiscovery/freeport v0.0.8 h1:7EE+m7DY7Yc2afpB/F45V+zH2DL+M0skCSUc3gb5KUs=
 github.com/projectdiscovery/freeport v0.0.8/go.mod h1:dtIhwfdXOiA0gyr2PWno1X8RTqtzHbQDNfJGpSvptD4=
+github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c h1:s+lLAlrOrgwlPZQ9DFqNw+kia2nteKnJZ2Ek313yoUc=
+github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c/go.mod h1:rN35/D3lVx2YDeENFFz06uj8j3XIqK1Ym9XcISF5fzg=
 github.com/projectdiscovery/goconfig v0.0.3 h1:IPQbEsKBd5AqEAjReQvSZYyp8zGOzxrzue9zvJwQ8fY=
 github.com/projectdiscovery/goconfig v0.0.3/go.mod h1:Gunu7n9uaxcrHX8UoFlikXx+79jeDWULNK6gFbH+Uoo=
 github.com/projectdiscovery/goflags v0.2.4 h1:IUQIdbjAa6zVHnhLrhC6NLhGKF0g+bSRPrP3FKUhNGY=
@@ -312,8 +314,8 @@ github.com/projectdiscovery/gologger v1.1.78 h1:cAd2YFb6D9ldj4IjNY66QeNi61HyOZoa
 github.com/projectdiscovery/gologger v1.1.78/go.mod h1:8HP9RTUOciVhkR3GdevFuzuk0teGrAYEPr31HxFS27U=
 github.com/projectdiscovery/gostruct v0.0.2 h1:s8gP8ApugGM4go1pA+sVlPDXaWqNP5BBDDSv7VEdG1M=
 github.com/projectdiscovery/gostruct v0.0.2/go.mod h1:H86peL4HKwMXcQQtEa6lmC8FuD9XFt6gkNR0B/Mu5PE=
-github.com/projectdiscovery/govaluate v0.0.0-20260504230327-80320480bb6e h1:o+ulEIaC2+9V2Ezr6mI5xEhKWsf0V/+FUQIS723Aj6U=
-github.com/projectdiscovery/govaluate v0.0.0-20260504230327-80320480bb6e/go.mod h1:xH7bPwHxUlz1yx9UlVeTF+UVCUaKhTnZgaxHb5z362E=
+github.com/projectdiscovery/govaluate v0.0.0-20261208164851-3660bd5ec956 h1:ZaTpWc61ycrL1P23HWtjoeyksuxDW4q6Ooa0PbPheLI=
+github.com/projectdiscovery/govaluate v0.0.0-20261208164851-3660bd5ec956/go.mod h1:Z3VjpUJV1pnXDwvAddA8aZ4e839SoeftB7CSdZntAVI=
 github.com/projectdiscovery/hmap v0.0.108 h1:qTGSFOSUwZ93EznVWC+eCSKxSf9eRHqhvZrh27aA6Nc=
 github.com/projectdiscovery/hmap v0.0.108/go.mod h1:8OVHdcHTTZUqD+dFt5Ov32Ry4a0ontHQGDgbwFQcko0=
 github.com/projectdiscovery/jarm-go v0.0.0-20260910160638-430e2bae86f6 h1:GUHQYLllWhoca+C4UAT0+TTB1PrUT05klj39V6/KpK8=

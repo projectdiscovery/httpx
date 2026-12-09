@@ -3,7 +3,6 @@ module github.com/projectdiscovery/httpx
 go 1.27.4
 
 require (
-	github.com/Mzack9999/gcache v0.0.0-20230410081825-519e28eab057
 	github.com/PuerkitoBio/goquery v1.14.0
 	github.com/corona10/goimagehash v1.1.0
 	github.com/dop251/goja v0.0.0-20260311135729-065cd970411c
@@ -28,10 +27,11 @@ require (
 	github.com/projectdiscovery/dsl v0.9.6
 	github.com/projectdiscovery/fastdialer v0.6.6
 	github.com/projectdiscovery/fdmax v0.0.8
+	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c
 	github.com/projectdiscovery/goconfig v0.0.3
 	github.com/projectdiscovery/goflags v0.2.4
 	github.com/projectdiscovery/gologger v1.1.78
-	github.com/projectdiscovery/govaluate v0.0.0-20260504230327-80320480bb6e
+	github.com/projectdiscovery/govaluate v0.0.0-20261208164851-3660bd5ec956
 	github.com/projectdiscovery/hmap v0.0.108
 	github.com/projectdiscovery/mapcidr v1.1.97
 	github.com/projectdiscovery/networkpolicy v0.1.61
@@ -61,6 +61,7 @@ require (
 	aead.dev/minisign v0.2.0 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect
+	github.com/Mzack9999/gcache v0.0.0-20230410081825-519e28eab057 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/akrylysov/pogreb v0.10.2 // indirect
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect
