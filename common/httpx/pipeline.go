@@ -1,10 +1,13 @@
 package httpx
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
-	"regexp"
+	"net/http"
 	"time"
 )
 
@@ -16,18 +19,34 @@ const pipelineMinReplies = 2
 // without ever completing a reply cannot hold it.
 const pipelineMaxBytes = 64 * 1024
 
-// pipelineStatusLine matches the start of an HTTP status line at the start of
-// a line. Replies end in CRLF CRLF, so they are counted by status line rather
-// than by splitting on a blank line.
-var pipelineStatusLine = regexp.MustCompile(`(?mi)^HTTP/1\.[01] \d{3}`)
-
 // insecureProbeTLSConfig matches the TLS configuration of the probing clients
 // in httpx.go: the pipeline probe sends dummy requests to arbitrary TLS
 // services to elicit replies, so it never authenticates the peer.
 var insecureProbeTLSConfig = &tls.Config{InsecureSkipVerify: true}
 
-func countStatusLines(data []byte) int {
-	return len(pipelineStatusLine.FindAll(data, -1))
+// countFramedResponses counts framed HTTP responses in data so status lines
+// embedded inside a response body are not mistaken for pipelined replies.
+func countFramedResponses(data []byte, method string) int {
+	reader := bufio.NewReader(bytes.NewReader(data))
+	req := &http.Request{Method: method}
+	count := 0
+	for count < pipelineMinReplies {
+		resp, err := http.ReadResponse(reader, req)
+		if err != nil {
+			break
+		}
+		count++
+		if count >= pipelineMinReplies {
+			_ = resp.Body.Close()
+			break
+		}
+		_, copyErr := io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if copyErr != nil {
+			break
+		}
+	}
+	return count
 }
 
 func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
@@ -82,7 +101,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 		n, err := conn.Read(reply)
 		// Only the bytes of this read are new, the rest of the buffer is stale.
 		data = append(data, reply[:n]...)
-		gotReplies = countStatusLines(data)
+		gotReplies = countFramedResponses(data, method)
 		if err != nil {
 			break
 		}
@@ -100,5 +119,5 @@ func pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error
 	}
 
 	// https
-	return tls.DialWithDialer(dialer, "tcp", addr, insecureProbeTLSConfig)
+	return tls.DialWithDialer(dialer, "tcp", addr, insecureProbeTLSConfig.Clone())
 }

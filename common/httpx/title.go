@@ -110,18 +110,51 @@ func CanHaveTitleTag(mimeType string) bool {
 
 func getTitleWithDom(r *Response) (*html.Node, error) {
 	// Parse as a browser with scripting on does first, so a <noscript> title
-	// never beats a later ordinary one. Only when that finds no title is the
-	// document parsed with scripting off, which exposes a <noscript> title.
-	for _, scripting := range []bool{true, false} {
-		htmlDoc, err := html.ParseWithOptions(bytes.NewReader(r.Data), html.ParseOptionEnableScripting(scripting))
-		if err != nil {
-			return nil, err
-		}
-		if title := findHTMLTitle(htmlDoc); title != nil {
-			return title, nil
-		}
+	// never beats a later ordinary one. Only when that finds no title and the
+	// document contains a <noscript> element is it reparsed with scripting off,
+	// which exposes a <noscript> title.
+	htmlDoc, err := html.ParseWithOptions(bytes.NewReader(r.Data), html.ParseOptionEnableScripting(true))
+	if err != nil {
+		return nil, err
+	}
+	title, hasNoscript := findHTMLTitleAndNoscript(htmlDoc)
+	if title != nil {
+		return title, nil
+	}
+	if !hasNoscript {
+		return nil, errTitleNotFound
+	}
+	htmlDoc, err = html.ParseWithOptions(bytes.NewReader(r.Data), html.ParseOptionEnableScripting(false))
+	if err != nil {
+		return nil, err
+	}
+	if title := findHTMLTitle(htmlDoc); title != nil {
+		return title, nil
 	}
 	return nil, errTitleNotFound
+}
+
+// findHTMLTitleAndNoscript returns the first <title> in the HTML namespace and
+// reports whether the document contains any HTML <noscript> element.
+func findHTMLTitleAndNoscript(node *html.Node) (title *html.Node, hasNoscript bool) {
+	if node.Type == html.ElementNode && node.Namespace == "" {
+		if node.Data == "title" {
+			return node, false
+		}
+		if node.Data == "noscript" {
+			hasNoscript = true
+		}
+	}
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		childTitle, childNoscript := findHTMLTitleAndNoscript(child)
+		if childTitle != nil {
+			return childTitle, true
+		}
+		if childNoscript {
+			hasNoscript = true
+		}
+	}
+	return nil, hasNoscript
 }
 
 // findHTMLTitle returns the first <title> in the HTML namespace. An SVG

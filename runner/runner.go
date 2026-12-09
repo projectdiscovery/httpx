@@ -3263,7 +3263,7 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		// uses the dealer to pre-resolve the target
 		dnsData, err := r.hp.Dialer.GetDNSData(host)
 		// if we get an error the target cannot be resolved, so we return false so that the program logic continues as usual and handles the errors accordingly
-		if err != nil {
+		if err != nil || dnsData == nil {
 			return false
 		}
 		// pick the first ip as target
