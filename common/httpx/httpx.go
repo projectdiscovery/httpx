@@ -236,6 +236,9 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
 		DialContext: httpx.Dialer.Dial,
+		// The client only probes a target once, an idle connection kept open
+		// for it would hold a file descriptor for the rest of the scan.
+		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,

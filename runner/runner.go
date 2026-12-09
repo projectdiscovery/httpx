@@ -2212,10 +2212,18 @@ retry:
 	} else {
 		// unsafe mode keeps the path as sent on the wire, otherwise if the full
 		// url doesn't end with the custom path we pick the original input value
-		if !r.options.Unsafe && !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
-			parsedURL.Path = scanopts.RequestURI
+		if r.options.Unsafe {
+			if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
+				fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
+			} else {
+				fullURL = parsedURL.String()
+			}
+		} else {
+			if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
+				parsedURL.Path = scanopts.RequestURI
+			}
+			fullURL = parsedURL.String()
 		}
-		fullURL = parsedURL.String()
 	}
 
 	if r.options.Debug || r.options.DebugRequests {
@@ -3281,6 +3289,10 @@ func (r Result) CSVHeader() string { //nolint
 	return header
 }
 
+// csvPlainNumber matches a signed decimal number. It cannot run as a formula,
+// so the CSV guard leaves it alone (a negative favicon hash stays searchable).
+var csvPlainNumber = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
+
 // CSVRow the CSV Row
 func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
 	var res string
@@ -3300,7 +3312,7 @@ func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
 					if len(field) > 0 {
 						firstChar := field[0]
 						// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-						if firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@' {
+						if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@') && !csvPlainNumber.MatchString(field) {
 							record[i] = "'" + field
 						}
 					}
@@ -3330,11 +3342,14 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		// uses the dealer to pre-resolve the target
 		dnsData, err := r.hp.Dialer.GetDNSData(host)
 		// if we get an error the target cannot be resolved, so we return false so that the program logic continues as usual and handles the errors accordingly
-		if err != nil || len(dnsData.A) == 0 {
+		if err != nil || dnsData == nil {
 			return false
 		}
 		// pick the first ip as target
-		ip = dnsData.A[0]
+		ip = firstDNSIP(dnsData.A, dnsData.AAAA)
+		if ip == "" {
+			return false
+		}
 	}
 
 	isCdnIP, _, _, err := r.hp.CdnCheck(ip)
@@ -3348,6 +3363,28 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 	}
 
 	return false
+}
+
+// firstDNSIP returns the first A record, or the first AAAA record for hosts without one.
+func firstDNSIP(a, aaaa []string) string {
+	if len(a) > 0 {
+		return a[0]
+	}
+	if len(aaaa) > 0 {
+		return aaaa[0]
+	}
+	return ""
+}
+
+// unsafeWireTarget returns the request target from the first line of a raw
+// HTTP request dump, or "" if the dump does not start with an HTTP/1 line.
+func unsafeWireTarget(dump []byte) string {
+	line, _, _ := bytes.Cut(dump, []byte("\n"))
+	parts := strings.Fields(string(line))
+	if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/1.") {
+		return ""
+	}
+	return parts[1]
 }
 
 // parseURL parses url based on cli option(unsafe)
