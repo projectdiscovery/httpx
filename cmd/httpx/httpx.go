@@ -56,9 +56,13 @@ func main() {
 			if err != nil {
 				gologger.Fatal().Msgf("Could not decode jsonl file: %s\n", err)
 			}
-			options.OnResult(r)
+			if options.OnResult != nil {
+				options.OnResult(r)
+			}
 		}
-		options.OnClose()
+		if options.OnClose != nil {
+			options.OnClose()
+		}
 		return
 	}
 
