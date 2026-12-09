@@ -2167,10 +2167,18 @@ retry:
 	} else {
 		// unsafe mode keeps the path as sent on the wire, otherwise if the full
 		// url doesn't end with the custom path we pick the original input value
-		if !r.options.Unsafe && !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
-			parsedURL.Path = scanopts.RequestURI
+		if r.options.Unsafe {
+			if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
+				fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
+			} else {
+				fullURL = parsedURL.String()
+			}
+		} else {
+			if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
+				parsedURL.Path = scanopts.RequestURI
+			}
+			fullURL = parsedURL.String()
 		}
-		fullURL = parsedURL.String()
 	}
 
 	if r.options.Debug || r.options.DebugRequests {
@@ -3295,6 +3303,17 @@ func firstDNSIP(a, aaaa []string) string {
 		return aaaa[0]
 	}
 	return ""
+}
+
+// unsafeWireTarget returns the request target from the first line of a raw
+// HTTP request dump, or "" if the dump does not start with an HTTP/1 line.
+func unsafeWireTarget(dump []byte) string {
+	line, _, _ := bytes.Cut(dump, []byte("\n"))
+	parts := strings.Fields(string(line))
+	if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/1.") {
+		return ""
+	}
+	return parts[1]
 }
 
 // parseURL parses url based on cli option(unsafe)
