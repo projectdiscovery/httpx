@@ -163,7 +163,7 @@ func TestHTTP2ProbeUsesProxy(t *testing.T) {
 	if os.Getenv("HTTPX_TEST_ENV_PROXY") == "1" {
 		testHTTP2ProbeProxy(t, func(options *Options, proxy string) {
 			t.Setenv("HTTPS_PROXY", proxy)
-			t.Setenv("https_proxy", "")
+			t.Setenv("https_proxy", proxy)
 			t.Setenv("NO_PROXY", "")
 			t.Setenv("no_proxy", "")
 		})
