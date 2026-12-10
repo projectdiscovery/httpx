@@ -89,7 +89,7 @@ func main() {
 
 	httpxRunner.RunEnumeration()
 
-	if httpxRunner.IsInterrupted() && options.ShouldSaveResume() {
+	if httpxRunner.IsInterrupted() && httpxRunner.Err() == nil && options.ShouldSaveResume() {
 		gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFile)
 		err := httpxRunner.SaveResumeConfig()
 		if err != nil {
@@ -98,6 +98,10 @@ func main() {
 	}
 
 	httpxRunner.Close()
+
+	if err := httpxRunner.Err(); err != nil {
+		gologger.Fatal().Msgf("Could not save results: %s\n", err)
+	}
 }
 
 // setupOptionalAssetUpload is used to setup optional asset upload
