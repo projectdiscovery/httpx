@@ -494,7 +494,6 @@ func TestDo_FollowRedirectsToUnreachableTarget(t *testing.T) {
 	}
 }
 
-// A canceled request fails even if a redirect response was kept.
 func TestDoUnsafe_bodyFramedAcrossRedirect(t *testing.T) {
 	const body = "test-body-marker"
 	bodies := make(chan string, 2)
@@ -581,13 +580,13 @@ func captureRequestHead(t *testing.T) (string, <-chan string) {
 			return
 		}
 		defer func() { _ = conn.Close() }()
-		_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		var data []byte
 		buf := make([]byte, 4096)
 		for {
 			n, err := conn.Read(buf)
 			data = append(data, buf[:n]...)
-			if err != nil {
+			if strings.Contains(string(data), "\r\n\r\n") || err != nil {
 				break
 			}
 		}
@@ -598,6 +597,7 @@ func captureRequestHead(t *testing.T) (string, <-chan string) {
 	return ln.Addr().String(), heads
 }
 
+// A canceled request fails even if a redirect response was kept.
 func TestDo_FollowRedirectsCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -624,7 +624,6 @@ func TestDo_FollowRedirectsCanceled(t *testing.T) {
 	_, err = ht.Do(req, UnsafeOptions{})
 	require.ErrorIs(t, err, context.Canceled)
 }
-
 
 type trackingReadCloser struct {
 	closed bool

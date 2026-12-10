@@ -586,6 +586,8 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
 }
 
+const maxUnsafeBodySize = 100 << 20 // 100 MiB
+
 // FrameUnsafeBody returns a copy of headers with the body's Content-Length and a
 // body that replays itself, because rawhttp sizes only *bytes.Buffer and
 // *strings.Reader bodies and re-sends the same reader on redirects. A caller that
@@ -594,9 +596,12 @@ func FrameUnsafeBody(headers http.Header, body io.Reader) (http.Header, io.Reade
 	if body == nil || HasHeader(headers, "Content-Length") || HasHeader(headers, "Transfer-Encoding") {
 		return headers, body, nil
 	}
-	data, err := io.ReadAll(body)
+	data, err := io.ReadAll(io.LimitReader(body, maxUnsafeBodySize+1))
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(data) > maxUnsafeBodySize {
+		return nil, nil, fmt.Errorf("unsafe request body exceeds %d bytes", maxUnsafeBodySize)
 	}
 	if len(data) == 0 {
 		return headers, nil, nil
@@ -760,7 +765,6 @@ func (httpx *HTTPX) Sanitize(respStr string, trimLine, normalizeSpaces bool) str
 	}
 	return respStr
 }
-
 
 type readCloser struct {
 	io.Reader
