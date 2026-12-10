@@ -576,22 +576,58 @@ func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 // doUnsafe does an unsafe http request
 func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*http.Response, error) {
 	method := req.Method
-	headers := req.Header
 	targetURL := req.String()
-	body := req.Body
-	options := *rawhttp.DefaultOptions
-	options.Timeout = h.Options.Timeout
-	// rawhttp only sizes *bytes.Buffer and *strings.Reader bodies, so frame any other body here
-	if body != nil && req.ContentLength > 0 && !hasHeader(headers, "Content-Length") && !hasHeader(headers, "Transfer-Encoding") {
-		headers.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
-		options.AutomaticContentLength = false
+	headers, body, err := FrameUnsafeBody(req.Header, req.Body)
+	if err != nil {
+		return nil, err
 	}
-	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, &options)
+	options := rawhttp.DefaultOptions
+	options.Timeout = h.Options.Timeout
+	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
 }
 
-func hasHeader(headers http.Header, name string) bool {
+// FrameUnsafeBody returns a copy of headers with the body's Content-Length and a
+// body that replays itself, because rawhttp sizes only *bytes.Buffer and
+// *strings.Reader bodies and re-sends the same reader on redirects. A caller that
+// frames the body itself keeps headers and body as they are.
+func FrameUnsafeBody(headers http.Header, body io.Reader) (http.Header, io.Reader, error) {
+	if body == nil || HasHeader(headers, "Content-Length") || HasHeader(headers, "Transfer-Encoding") {
+		return headers, body, nil
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(data) == 0 {
+		return headers, nil, nil
+	}
+	framed := headers.Clone()
+	if framed == nil {
+		framed = http.Header{}
+	}
+	framed.Set("Content-Length", strconv.Itoa(len(data)))
+	return framed, &replayReader{data: data, reader: bytes.NewReader(data)}, nil
+}
+
+type replayReader struct {
+	data   []byte
+	reader *bytes.Reader
+}
+
+func (r *replayReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if err == io.EOF {
+		r.reader.Reset(r.data)
+	}
+	return n, err
+}
+
+// HasHeader reports whether headers set name. In -unsafe mode a -H line is kept
+// whole as the key ("Name: value"), so only the part before the colon is compared.
+func HasHeader(headers map[string][]string, name string) bool {
 	for key := range headers {
-		if strings.EqualFold(key, name) {
+		key, _, _ = strings.Cut(key, ":")
+		if strings.EqualFold(strings.TrimSpace(key), name) {
 			return true
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/projectdiscovery/httpx/common/httpx"
@@ -59,5 +60,6 @@ func testUnsafeDumpBody(t *testing.T, body string) {
 	result := r.analyze(r.HTTPX(), httpx.HTTP, httpx.Target{Host: srv.URL}, http.MethodPost, targetLine{Target: srv.URL}, &scanopts)
 	require.NoError(t, result.Err)
 	require.Equal(t, body, <-received, "server did not receive the request body")
+	require.Contains(t, string(result.RequestRaw), "Content-Length: "+strconv.Itoa(len(body)))
 	require.True(t, bytes.HasSuffix(result.RequestRaw, []byte(body)), "dumped body changed: %q", result.RequestRaw)
 }

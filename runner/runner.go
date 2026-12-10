@@ -293,12 +293,12 @@ func New(options *Options) (*Runner, error) {
 		options.RequestBody = rrBody
 	}
 
-	if hasCustomHeader(httpxOptions.CustomHeaders, "User-Agent") {
+	if httpx.HasHeader(httpxOptions.CustomHeaders, "User-Agent") {
 		httpxOptions.RandomAgent = false
 	} else {
 		httpxOptions.RandomAgent = options.RandomAgent
 	}
-	if hasCustomHeader(httpxOptions.CustomHeaders, "Referer") {
+	if httpx.HasHeader(httpxOptions.CustomHeaders, "Referer") {
 		httpxOptions.AutoReferer = false
 	} else {
 		httpxOptions.AutoReferer = options.AutoReferer
@@ -2173,8 +2173,11 @@ retry:
 			req.ContentLength = int64(len(scanopts.RequestBody))
 			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
 		}
-		var errDump error
-		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), "", req.Header, req.Body, rawhttp.DefaultOptions)
+		dumpHeaders, dumpBody, errDump := httpx.FrameUnsafeBody(req.Header, req.Body)
+		if errDump != nil {
+			return Result{URL: URL.String(), Input: origInput, Err: errDump}
+		}
+		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), "", dumpHeaders, dumpBody, rawhttp.DefaultOptions)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
 		}
@@ -3466,14 +3469,4 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 		out += "#" + fragment
 	}
 	return out
-}
-
-func hasCustomHeader(headers map[string][]string, target string) bool {
-	for name := range headers {
-		key, _, _ := strings.Cut(name, ":")
-		if strings.EqualFold(strings.TrimSpace(key), target) {
-			return true
-		}
-	}
-	return false
 }
