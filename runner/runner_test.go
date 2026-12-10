@@ -1868,3 +1868,35 @@ func TestRunner_pathDispatchAfterStop(t *testing.T) {
 		})
 	}
 }
+
+func TestRunner_outputFailureSkipsDelay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	paths := make([]string, 20)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("/p%d", i)
+	}
+	var r *Runner
+	options := &Options{
+		InputTargetHost:  []string{srv.URL},
+		RequestURIs:      strings.Join(paths, ","),
+		Methods:          http.MethodGet,
+		Threads:          1,
+		RateLimit:        1000,
+		Timeout:          5,
+		Delay:            250 * time.Millisecond,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		OnResult: func(Result) {
+			r.setOutputError(errors.New("write failed"))
+		},
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	start := time.Now()
+	r.RunEnumeration()
+	require.Less(t, time.Since(start), 2*time.Second, "skipped probes still waited for -delay")
+}

@@ -1867,6 +1867,9 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 		if len(customport.Ports) == 0 {
 			for _, method := range scanopts.Methods {
 				for _, prot := range protocols {
+					if r.Err() != nil {
+						continue
+					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					run(func() {
@@ -1897,6 +1900,9 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 			}
 			for _, wantedProtocol := range wantedProtocols {
 				for _, method := range scanopts.Methods {
+					if r.Err() != nil {
+						continue
+					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					target := target
