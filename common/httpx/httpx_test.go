@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -496,35 +497,62 @@ func TestDo_FollowRedirectsToUnreachableTarget(t *testing.T) {
 
 func TestDoUnsafe_bodyFramedAcrossRedirect(t *testing.T) {
 	const body = "test-body-marker"
-	bodies := make(chan string, 2)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got, _ := io.ReadAll(r.Body)
-		bodies <- string(got)
-		if r.URL.Path == "/start" {
-			http.Redirect(w, r, "/next", http.StatusTemporaryRedirect)
-			return
-		}
-		_, _ = w.Write([]byte("ok"))
-	}))
-	defer ts.Close()
+	cases := map[string]func() io.ReadCloser{
+		"stream":   func() io.ReadCloser { return io.NopCloser(strings.NewReader(body)) },
+		"seekable": func() io.ReadCloser { return StringBody(body) },
+	}
+	for name, newBody := range cases {
+		t.Run(name, func(t *testing.T) {
+			bodies := make(chan string, 2)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, _ := io.ReadAll(r.Body)
+				bodies <- string(got)
+				if r.URL.Path == "/start" {
+					http.Redirect(w, r, "/next", http.StatusTemporaryRedirect)
+					return
+				}
+				_, _ = w.Write([]byte("ok"))
+			}))
+			defer ts.Close()
 
-	options := DefaultOptions
-	options.CdnCheck = "false"
-	options.Timeout = 2 * time.Second
-	options.RetryMax = 0
-	options.Unsafe = true
-	ht, err := New(&options)
-	require.NoError(t, err)
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 2 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = true
+			ht, err := New(&options)
+			require.NoError(t, err)
 
-	req, err := ht.NewRequest(http.MethodPost, ts.URL+"/start")
+			req, err := ht.NewRequest(http.MethodPost, ts.URL+"/start")
+			require.NoError(t, err)
+			req.ContentLength = int64(len(body))
+			req.Body = newBody()
+			resp, err := ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, body, <-bodies, "first hop did not receive the body")
+			require.Equal(t, body, <-bodies, "307 hop did not replay the body")
+		})
+	}
+}
+
+type zeroReaderAt struct{}
+
+func (zeroReaderAt) ReadAt(p []byte, _ int64) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestFrameUnsafeBody_largeSeekableBody(t *testing.T) {
+	const size = 100<<20 + 1
+	headers, body, err := FrameUnsafeBody(http.Header{}, io.NewSectionReader(zeroReaderAt{}, 0, size))
 	require.NoError(t, err)
-	req.ContentLength = int64(len(body))
-	req.Body = io.NopCloser(strings.NewReader(body))
-	resp, err := ht.Do(req, UnsafeOptions{})
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.Equal(t, body, <-bodies, "first hop did not receive the body")
-	require.Equal(t, body, <-bodies, "307 hop did not replay the body")
+	require.Equal(t, strconv.Itoa(size), headers.Get("Content-Length"))
+	for pass := 1; pass <= 2; pass++ {
+		n, err := io.Copy(io.Discard, body)
+		require.NoError(t, err)
+		require.EqualValues(t, size, n, "pass %d did not send the whole body", pass)
+	}
 }
 
 func TestDoUnsafe_customFramingHeaderKept(t *testing.T) {

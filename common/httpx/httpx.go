@@ -586,8 +586,6 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
 }
 
-const maxUnsafeBodySize = 100 << 20 // 100 MiB
-
 // FrameUnsafeBody returns a copy of headers with the body's Content-Length and a
 // body that replays itself, because rawhttp sizes only *bytes.Buffer and
 // *strings.Reader bodies and re-sends the same reader on redirects. A caller that
@@ -596,35 +594,72 @@ func FrameUnsafeBody(headers http.Header, body io.Reader) (http.Header, io.Reade
 	if body == nil || HasHeader(headers, "Content-Length") || HasHeader(headers, "Transfer-Encoding") {
 		return headers, body, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(body, maxUnsafeBodySize+1))
+	replay, size, err := replayableBody(body)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(data) > maxUnsafeBodySize {
-		return nil, nil, fmt.Errorf("unsafe request body exceeds %d bytes", maxUnsafeBodySize)
-	}
-	if len(data) == 0 {
+	if size == 0 {
 		return headers, nil, nil
 	}
 	framed := headers.Clone()
 	if framed == nil {
 		framed = http.Header{}
 	}
-	framed.Set("Content-Length", strconv.Itoa(len(data)))
-	return framed, &replayReader{data: data, reader: bytes.NewReader(data)}, nil
+	framed.Set("Content-Length", strconv.FormatInt(size, 10))
+	return framed, replay, nil
+}
+
+// replayableBody sizes and rewinds a seekable body in place; any other reader
+// has to be buffered, since its length is known only once it is read.
+func replayableBody(body io.Reader) (*replayReader, int64, error) {
+	seeker, ok := body.(io.ReadSeeker)
+	if !ok {
+		data, err := io.ReadAll(body)
+		if err != nil {
+			return nil, 0, err
+		}
+		return &replayReader{ReadSeeker: bytes.NewReader(data)}, int64(len(data)), nil
+	}
+	start, err := seeker.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, 0, err
+	}
+	end, err := seeker.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, 0, err
+	}
+	if _, err := seeker.Seek(start, io.SeekStart); err != nil {
+		return nil, 0, err
+	}
+	return &replayReader{ReadSeeker: seeker, start: start}, end - start, nil
 }
 
 type replayReader struct {
-	data   []byte
-	reader *bytes.Reader
+	io.ReadSeeker
+	start int64
 }
 
 func (r *replayReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	if err == io.EOF {
-		r.reader.Reset(r.data)
+	n, err := r.ReadSeeker.Read(p)
+	if err != io.EOF {
+		return n, err
+	}
+	if _, seekErr := r.Seek(r.start, io.SeekStart); seekErr != nil {
+		return n, seekErr
 	}
 	return n, err
+}
+
+type stringBody struct {
+	*strings.Reader
+}
+
+func (stringBody) Close() error { return nil }
+
+// StringBody returns s as a request body that FrameUnsafeBody sizes and replays
+// without copying it.
+func StringBody(s string) io.ReadCloser {
+	return stringBody{strings.NewReader(s)}
 }
 
 // HasHeader reports whether headers set name. In -unsafe mode a -H line is kept
