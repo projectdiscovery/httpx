@@ -555,6 +555,33 @@ func TestFrameUnsafeBody_largeSeekableBody(t *testing.T) {
 	}
 }
 
+func TestFrameUnsafeBody_unseekableFile(t *testing.T) {
+	pr, pw, err := os.Pipe()
+	require.NoError(t, err)
+	defer pr.Close() //nolint:errcheck
+	_, err = pw.WriteString("abc")
+	require.NoError(t, err)
+	require.NoError(t, pw.Close())
+
+	headers, body, err := FrameUnsafeBody(http.Header{}, pr)
+	require.NoError(t, err)
+	require.Equal(t, "3", headers.Get("Content-Length"))
+	data, err := io.ReadAll(body)
+	require.NoError(t, err)
+	require.Equal(t, "abc", string(data))
+}
+
+func TestFrameUnsafeBody_offsetPastEnd(t *testing.T) {
+	body := strings.NewReader("abc")
+	_, err := body.Seek(5, io.SeekStart)
+	require.NoError(t, err)
+
+	headers, framed, err := FrameUnsafeBody(http.Header{}, body)
+	require.NoError(t, err)
+	require.Empty(t, headers.Get("Content-Length"))
+	require.Nil(t, framed)
+}
+
 func TestDoUnsafe_customFramingHeaderKept(t *testing.T) {
 	cases := []struct {
 		header string
