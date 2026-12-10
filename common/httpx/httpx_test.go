@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,7 +164,7 @@ func TestHTTP2ProbeUsesProxy(t *testing.T) {
 	if os.Getenv("HTTPX_TEST_ENV_PROXY") == "1" {
 		testHTTP2ProbeProxy(t, func(options *Options, proxy string) {
 			t.Setenv("HTTPS_PROXY", proxy)
-			t.Setenv("https_proxy", "")
+			t.Setenv("https_proxy", proxy)
 			t.Setenv("NO_PROXY", "")
 			t.Setenv("no_proxy", "")
 		})
@@ -209,12 +210,12 @@ func testHTTP2ProbeProxy(t *testing.T, setProxy func(*Options, string)) {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		defer upstream.Close()
+		defer func() { _ = upstream.Close() }()
 		client, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
 			return
 		}
-		defer client.Close()
+		defer func() { _ = client.Close() }()
 		_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		go func() { _, _ = io.Copy(upstream, client); _ = upstream.Close() }()
 		_, _ = io.Copy(client, upstream)
@@ -493,6 +494,109 @@ func TestDo_FollowRedirectsToUnreachableTarget(t *testing.T) {
 	}
 }
 
+func TestDoUnsafe_bodyFramedAcrossRedirect(t *testing.T) {
+	const body = "test-body-marker"
+	bodies := make(chan string, 2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ := io.ReadAll(r.Body)
+		bodies <- string(got)
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/next", http.StatusTemporaryRedirect)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	req, err := ht.NewRequest(http.MethodPost, ts.URL+"/start")
+	require.NoError(t, err)
+	req.ContentLength = int64(len(body))
+	req.Body = io.NopCloser(strings.NewReader(body))
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, body, <-bodies, "first hop did not receive the body")
+	require.Equal(t, body, <-bodies, "307 hop did not replay the body")
+}
+
+func TestDoUnsafe_customFramingHeaderKept(t *testing.T) {
+	cases := []struct {
+		header string
+		want   []string
+	}{
+		{header: "Transfer-Encoding: chunked", want: []string{"Transfer-Encoding: chunked"}},
+		{header: "Content-Length: 1", want: []string{"Content-Length: 1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.header, func(t *testing.T) {
+			addr, heads := captureRequestHead(t)
+
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 2 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = true
+			options.CustomHeaders = map[string][]string{tc.header: {""}}
+			ht, err := New(&options)
+			require.NoError(t, err)
+
+			req, err := ht.NewRequest(http.MethodPost, "http://"+addr+"/")
+			require.NoError(t, err)
+			ht.SetCustomHeaders(req, ht.CustomHeaders)
+			req.Body = io.NopCloser(strings.NewReader("abc"))
+			_, err = ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+
+			var framing []string
+			for _, line := range strings.Split(<-heads, "\r\n") {
+				name, _, _ := strings.Cut(line, ":")
+				if strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "Transfer-Encoding") {
+					framing = append(framing, line)
+				}
+			}
+			require.Equal(t, tc.want, framing)
+		})
+	}
+}
+
+func captureRequestHead(t *testing.T) (string, <-chan string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	heads := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			heads <- ""
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var data []byte
+		buf := make([]byte, 4096)
+		for {
+			n, err := conn.Read(buf)
+			data = append(data, buf[:n]...)
+			if strings.Contains(string(data), "\r\n\r\n") || err != nil {
+				break
+			}
+		}
+		head, _, _ := strings.Cut(string(data), "\r\n\r\n")
+		heads <- head
+		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	}()
+	return ln.Addr().String(), heads
+}
+
 // A canceled request fails even if a redirect response was kept.
 func TestDo_FollowRedirectsCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -520,7 +624,6 @@ func TestDo_FollowRedirectsCanceled(t *testing.T) {
 	_, err = ht.Do(req, UnsafeOptions{})
 	require.ErrorIs(t, err, context.Canceled)
 }
-
 
 type trackingReadCloser struct {
 	closed bool
