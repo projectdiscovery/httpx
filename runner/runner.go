@@ -1655,11 +1655,17 @@ func (r *Runner) RunEnumeration() {
 	}
 
 	if r.options.Stream {
-		for item := range streamChan {
-			if r.IsInterrupted() {
-				break
+	stream:
+		for {
+			select {
+			case <-r.interruptCh:
+				break stream
+			case item, ok := <-streamChan:
+				if !ok {
+					break stream
+				}
+				_ = processItem(item)
 			}
-			_ = processItem(item)
 		}
 	} else {
 		r.hm.Scan(func(k, _ []byte) error {
@@ -1833,9 +1839,15 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 	}
 
 	r.processWith(line, func(work func()) {
+		if r.IsInterrupted() {
+			return
+		}
 		wg.Add()
 		go func() {
 			defer wg.Done()
+			if r.IsInterrupted() {
+				return
+			}
 			work()
 		}()
 	}, hp, protocol, scanopts, output)

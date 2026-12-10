@@ -87,3 +87,47 @@ func TestRunnerOutputWriteFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, info.Size())
 }
+
+func TestRunnerStreamInterruptWithIdleStdin(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	stdinR, stdinW, err := os.Pipe()
+	require.NoError(t, err)
+	defer stdinW.Close() //nolint:errcheck
+	defer stdinR.Close() //nolint:errcheck
+	stdin := os.Stdin
+	os.Stdin = stdinR
+	defer func() { os.Stdin = stdin }()
+	_, err = fmt.Fprintln(stdinW, srv.URL)
+	require.NoError(t, err)
+
+	var r *Runner
+	options := &Options{
+		Methods:          http.MethodGet,
+		Threads:          1,
+		RateLimit:        10,
+		Timeout:          5,
+		Delay:            -1,
+		NoFallbackScheme: true,
+		Stream:           true,
+		DisableStdout:    true,
+		OnResult: func(Result) {
+			r.Interrupt()
+		},
+	}
+	r, err = New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	done := make(chan struct{})
+	go func() {
+		r.RunEnumeration()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("RunEnumeration kept waiting for stdin after Interrupt")
+	}
+}

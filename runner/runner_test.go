@@ -1818,3 +1818,37 @@ func TestRunner_recordHostError_concurrent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, failures, count)
 }
+
+func TestRunner_interruptStopsPathDispatch(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+	}))
+	defer srv.Close()
+
+	paths := make([]string, 30)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("/p%d", i)
+	}
+	var r *Runner
+	options := &Options{
+		InputTargetHost:  []string{srv.URL},
+		RequestURIs:      strings.Join(paths, ","),
+		Methods:          http.MethodGet,
+		Threads:          1,
+		RateLimit:        1000,
+		Timeout:          5,
+		Delay:            -1,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		OnResult: func(Result) {
+			r.Interrupt()
+		},
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	require.Less(t, hits.Load(), int64(4))
+}
