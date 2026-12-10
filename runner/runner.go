@@ -1838,14 +1838,15 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
+	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
-		if r.IsInterrupted() {
+		if r.Err() != nil {
 			return
 		}
 		wg.Add()
 		go func() {
 			defer wg.Done()
-			if r.IsInterrupted() {
+			if r.Err() != nil {
 				return
 			}
 			work()
