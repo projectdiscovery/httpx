@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,7 +31,10 @@ func TestAnalyze_unsafeDumpKeepsRequestBody(t *testing.T) {
 
 func testUnsafeDumpBody(t *testing.T, body string) {
 	t.Helper()
+	received := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ := io.ReadAll(r.Body)
+		received <- string(got)
 		_, _ = w.Write([]byte("ok"))
 	}))
 	t.Cleanup(srv.Close)
@@ -54,5 +58,6 @@ func testUnsafeDumpBody(t *testing.T, body string) {
 	scanopts := r.GetScanOpts()
 	result := r.analyze(r.HTTPX(), httpx.HTTP, httpx.Target{Host: srv.URL}, http.MethodPost, targetLine{Target: srv.URL}, &scanopts)
 	require.NoError(t, result.Err)
+	require.Equal(t, body, <-received, "server did not receive the request body")
 	require.True(t, bytes.HasSuffix(result.RequestRaw, []byte(body)), "dumped body changed: %q", result.RequestRaw)
 }

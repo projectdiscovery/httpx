@@ -579,9 +579,23 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	headers := req.Header
 	targetURL := req.String()
 	body := req.Body
-	options := rawhttp.DefaultOptions
+	options := *rawhttp.DefaultOptions
 	options.Timeout = h.Options.Timeout
-	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
+	// rawhttp only sizes *bytes.Buffer and *strings.Reader bodies, so frame any other body here
+	if body != nil && req.ContentLength > 0 && !hasHeader(headers, "Content-Length") && !hasHeader(headers, "Transfer-Encoding") {
+		headers.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
+		options.AutomaticContentLength = false
+	}
+	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, &options)
+}
+
+func hasHeader(headers http.Header, name string) bool {
+	for key := range headers {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // Verify the http calls and apply-cascade all the filters, as soon as one matches it returns true
