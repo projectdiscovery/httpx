@@ -609,18 +609,18 @@ func FrameUnsafeBody(headers http.Header, body io.Reader) (http.Header, io.Reade
 	return framed, replay, nil
 }
 
-// sizedBody is an in-memory body that reports its own size, such as
-// strings.Reader, bytes.Reader and io.SectionReader.
-type sizedBody interface {
+// inMemoryBody is a body whose Len is the exact number of unread bytes, such as
+// strings.Reader and bytes.Reader.
+type inMemoryBody interface {
 	io.ReadSeeker
-	Size() int64
+	Len() int
 }
 
-// replayableBody replays a sizedBody in place; any other reader has to be
-// buffered, since its length is known only once it is read: a file's seek
-// offsets are not its length (pipes cannot seek, procfs reports zero).
+// replayableBody replays an inMemoryBody in place; any other reader has to be
+// buffered, since only reading it gives its length: seek offsets and Size can
+// disagree with the bytes read (pipes, procfs, a section past its source's end).
 func replayableBody(body io.Reader) (*replayReader, int64, error) {
-	sized, ok := body.(sizedBody)
+	mem, ok := body.(inMemoryBody)
 	if !ok {
 		data, err := io.ReadAll(body)
 		if err != nil {
@@ -628,11 +628,11 @@ func replayableBody(body io.Reader) (*replayReader, int64, error) {
 		}
 		return &replayReader{ReadSeeker: bytes.NewReader(data)}, int64(len(data)), nil
 	}
-	start, err := sized.Seek(0, io.SeekCurrent)
+	start, err := mem.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return nil, 0, err
 	}
-	return &replayReader{ReadSeeker: sized, start: start}, max(sized.Size()-start, 0), nil
+	return &replayReader{ReadSeeker: mem, start: start}, int64(mem.Len()), nil
 }
 
 type replayReader struct {

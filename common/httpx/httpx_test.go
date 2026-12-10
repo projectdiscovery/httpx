@@ -536,16 +536,9 @@ func TestDoUnsafe_bodyFramedAcrossRedirect(t *testing.T) {
 	}
 }
 
-type zeroReaderAt struct{}
-
-func (zeroReaderAt) ReadAt(p []byte, _ int64) (int, error) {
-	clear(p)
-	return len(p), nil
-}
-
-func TestFrameUnsafeBody_largeSeekableBody(t *testing.T) {
+func TestFrameUnsafeBody_largeStringBody(t *testing.T) {
 	const size = 100<<20 + 1
-	headers, body, err := FrameUnsafeBody(http.Header{}, io.NewSectionReader(zeroReaderAt{}, 0, size))
+	headers, body, err := FrameUnsafeBody(http.Header{}, StringBody(strings.Repeat("a", size)))
 	require.NoError(t, err)
 	require.Equal(t, strconv.Itoa(size), headers.Get("Content-Length"))
 	for pass := 1; pass <= 2; pass++ {
@@ -575,10 +568,13 @@ type zeroSizeSeeker struct{ *strings.Reader }
 
 func (zeroSizeSeeker) Seek(int64, int) (int64, error) { return 0, nil }
 
-func TestFrameUnsafeBody_fileWithUnreliableSize(t *testing.T) {
+func TestFrameUnsafeBody_unreliableSize(t *testing.T) {
 	bodies := map[string]func(t *testing.T) (io.Reader, string){
 		"seek reports zero": func(*testing.T) (io.Reader, string) {
 			return zeroSizeSeeker{strings.NewReader("abc")}, "abc"
+		},
+		"section past source end": func(*testing.T) (io.Reader, string) {
+			return io.NewSectionReader(strings.NewReader("abc"), 0, 5), "abc"
 		},
 		"procfs": func(t *testing.T) (io.Reader, string) {
 			want, err := os.ReadFile("/proc/self/cmdline")
