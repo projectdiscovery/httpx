@@ -1831,6 +1831,7 @@ func TestRunner_pathDispatchAfterStop(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var hits atomic.Int64
+			var stopped atomic.Bool
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				hits.Add(1)
 			}))
@@ -1852,6 +1853,7 @@ func TestRunner_pathDispatchAfterStop(t *testing.T) {
 				NoFallbackScheme: true,
 				DisableStdout:    true,
 				OnResult: func(Result) {
+					stopped.Store(true)
 					tt.stop(r)
 				},
 			}
@@ -1860,6 +1862,7 @@ func TestRunner_pathDispatchAfterStop(t *testing.T) {
 			defer r.Close()
 			r.RunEnumeration()
 
+			require.True(t, stopped.Load(), "the scan was never stopped")
 			require.GreaterOrEqual(t, hits.Load(), tt.min)
 			require.LessOrEqual(t, hits.Load(), tt.max)
 		})
