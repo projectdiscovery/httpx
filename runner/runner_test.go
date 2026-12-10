@@ -99,6 +99,25 @@ func TestRunner_resumeAfterInterrupt(t *testing.T) {
 	require.Equal(t, fullOutput, combined, "interrupted + resumed should equal full scan")
 }
 
+func TestRunner_concurrentInterrupt(t *testing.T) {
+	for i := 0; i < 50000; i++ {
+		r := &Runner{interruptCh: make(chan struct{})}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for j := 0; j < 4; j++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				r.Interrupt()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		require.True(t, r.IsInterrupted())
+	}
+}
+
 func TestRunner_parseURL_schemeCase(t *testing.T) {
 	r, err := New(&Options{})
 	require.Nil(t, err, "could not create httpx runner")

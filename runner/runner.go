@@ -105,6 +105,7 @@ type Runner struct {
 	httpApiEndpoint    *Server
 	authProvider       authprovider.AuthProvider
 	interruptCh        chan struct{}
+	interruptOnce      sync.Once
 	pinnedProxyWarning sync.Once
 	outputErrMu        sync.Mutex
 	outputErr          error
@@ -116,11 +117,7 @@ func (r *Runner) HTTPX() *httpx.HTTPX {
 
 // Interrupt signals the runner to stop dispatching new items.
 func (r *Runner) Interrupt() {
-	select {
-	case <-r.interruptCh:
-	default:
-		close(r.interruptCh)
-	}
+	r.interruptOnce.Do(func() { close(r.interruptCh) })
 }
 
 // IsInterrupted returns true if the runner was interrupted.
