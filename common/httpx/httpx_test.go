@@ -571,6 +571,39 @@ func TestFrameUnsafeBody_unseekableFile(t *testing.T) {
 	require.Equal(t, "abc", string(data))
 }
 
+type zeroSizeSeeker struct{ *strings.Reader }
+
+func (zeroSizeSeeker) Seek(int64, int) (int64, error) { return 0, nil }
+
+func TestFrameUnsafeBody_fileWithUnreliableSize(t *testing.T) {
+	bodies := map[string]func(t *testing.T) (io.Reader, string){
+		"seek reports zero": func(*testing.T) (io.Reader, string) {
+			return zeroSizeSeeker{strings.NewReader("abc")}, "abc"
+		},
+		"procfs": func(t *testing.T) (io.Reader, string) {
+			want, err := os.ReadFile("/proc/self/cmdline")
+			if err != nil {
+				t.Skip("no procfs")
+			}
+			f, err := os.Open("/proc/self/cmdline")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = f.Close() })
+			return f, string(want)
+		},
+	}
+	for name, open := range bodies {
+		t.Run(name, func(t *testing.T) {
+			body, want := open(t)
+			headers, framed, err := FrameUnsafeBody(http.Header{}, body)
+			require.NoError(t, err)
+			require.Equal(t, strconv.Itoa(len(want)), headers.Get("Content-Length"))
+			data, err := io.ReadAll(framed)
+			require.NoError(t, err)
+			require.Equal(t, want, string(data))
+		})
+	}
+}
+
 func TestFrameUnsafeBody_offsetPastEnd(t *testing.T) {
 	body := strings.NewReader("abc")
 	_, err := body.Seek(5, io.SeekStart)
