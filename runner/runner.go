@@ -11,6 +11,7 @@ import (
 	"image"
 	"io"
 	"iter"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -37,6 +38,7 @@ import (
 	"github.com/mfonda/simhash"
 	asnmap "github.com/projectdiscovery/asnmap/libs"
 	"github.com/projectdiscovery/httpx/common/authprovider"
+	"github.com/projectdiscovery/httpx/common/authprovider/authx"
 	"github.com/projectdiscovery/httpx/common/customextract"
 	"github.com/projectdiscovery/httpx/common/hashes/jarm"
 	"github.com/projectdiscovery/httpx/common/inputformats"
@@ -46,7 +48,7 @@ import (
 	osutil "github.com/projectdiscovery/utils/os"
 	"github.com/projectdiscovery/utils/structs"
 
-	"github.com/Mzack9999/gcache"
+	"github.com/projectdiscovery/gcache"
 	"github.com/logrusorgru/aurora"
 	"github.com/pkg/errors"
 
@@ -83,6 +85,8 @@ import (
 // Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
+	// hostErrorsMux guards the read-modify-write of the counts of HostErrorsCache
+	hostErrorsMux sync.Mutex
 	options            *Options
 	hp                 *httpx.HTTPX
 	wappalyzer         *wappalyzer.Wappalyze
@@ -254,16 +258,6 @@ func New(options *Options) (*Runner, error) {
 	httpxOptions.ExtractFqdn = options.ExtractFqdn
 	// -csp-probe probes the domains of the CSP, so it needs them extracted
 	httpxOptions.ExtractCSP = options.CSPProbe
-	if options.CustomHeaders.Has("User-Agent:") {
-		httpxOptions.RandomAgent = false
-	} else {
-		httpxOptions.RandomAgent = options.RandomAgent
-	}
-	if options.CustomHeaders.Has("Referer:") {
-		httpxOptions.AutoReferer = false
-	} else {
-		httpxOptions.AutoReferer = options.AutoReferer
-	}
 	httpxOptions.ZTLS = options.ZTLS
 	httpxOptions.MaxResponseBodySizeToSave = int64(options.MaxResponseBodySizeToSave)
 	httpxOptions.MaxResponseBodySizeToRead = int64(options.MaxResponseBodySizeToRead)
@@ -295,22 +289,6 @@ func New(options *Options) (*Runner, error) {
 	}
 	httpxOptions.SniName = options.SniName
 
-	if options.SecretFile != "" {
-		authProviderOpts := &authprovider.AuthProviderOptions{
-			SecretsFiles: []string{options.SecretFile},
-		}
-		runner.authProvider, err = authprovider.NewAuthProvider(authProviderOpts)
-		if err != nil {
-			return nil, errors.Wrap(err, "could not create auth provider")
-		}
-		httpxOptions.AuthProvider = runner.authProvider
-	}
-
-	runner.hp, err = httpx.New(&httpxOptions)
-	if err != nil {
-		gologger.Fatal().Msgf("Could not create httpx instance: %s\n", err)
-	}
-
 	var scanopts ScanOptions
 
 	if options.InputRawRequest != "" {
@@ -332,6 +310,33 @@ func New(options *Options) (*Runner, error) {
 		scanopts.RequestBody = rrBody
 		options.rawRequest = string(rawRequest)
 		options.RequestBody = rrBody
+	}
+
+	if hasCustomHeader(httpxOptions.CustomHeaders, "User-Agent") {
+		httpxOptions.RandomAgent = false
+	} else {
+		httpxOptions.RandomAgent = options.RandomAgent
+	}
+	if hasCustomHeader(httpxOptions.CustomHeaders, "Referer") {
+		httpxOptions.AutoReferer = false
+	} else {
+		httpxOptions.AutoReferer = options.AutoReferer
+	}
+
+	if options.SecretFile != "" {
+		authProviderOpts := &authprovider.AuthProviderOptions{
+			SecretsFiles: []string{options.SecretFile},
+		}
+		runner.authProvider, err = authprovider.NewAuthProvider(authProviderOpts)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not create auth provider")
+		}
+		httpxOptions.AuthProvider = runner.authProvider
+	}
+
+	runner.hp, err = httpx.New(&httpxOptions)
+	if err != nil {
+		gologger.Fatal().Msgf("Could not create httpx instance: %s\n", err)
 	}
 
 	// disable automatic host header for rawhttp if manually specified
@@ -398,9 +403,9 @@ func New(options *Options) (*Runner, error) {
 	scanopts.MaxResponseBodySizeToSave = options.MaxResponseBodySizeToSave
 	scanopts.MaxResponseBodySizeToRead = options.MaxResponseBodySizeToRead
 	scanopts.extractRegexps = make(map[string]*regexp.Regexp)
-	if options.Screenshot {
+	if options.Screenshot || options.TechDetectRuntime {
 		// The browser download goes through -proxy / -http-proxy too.
-		browser, err := newBrowser(options.HTTPProxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
+		browser, err := newBrowser(options.Proxy, options.Proxy, options.UseInstalledChrome, options.ParseHeadlessOptionalArguments())
 		if err != nil {
 			return nil, err
 		}
@@ -410,6 +415,7 @@ func New(options *Options) (*Runner, error) {
 		runner.browser = browser
 	}
 	scanopts.Screenshot = options.Screenshot
+	scanopts.TechDetectRuntime = options.TechDetectRuntime
 	scanopts.NoScreenshotBytes = options.NoScreenshotBytes
 	scanopts.NoHeadlessBody = options.NoHeadlessBody
 	scanopts.NoScreenshotFullPage = options.NoScreenshotFullPage
@@ -755,6 +761,52 @@ func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[strin
 	return kb
 }
 
+// fingerprintTechnologiesWithRuntime renders the probe URL in the headless browser and runs
+// wappalyzer's runtime fingerprinting against it, combining the passive header/body
+// evidence with JavaScript/DOM/script evidence collected from the rendered page.
+func (r *Runner) fingerprintTechnologiesWithRuntime(navigationURL string, navHeaders []string, headers map[string][]string, body []byte, timeout, idle time.Duration) (map[string]struct{}, error) {
+	page, cleanup, err := r.browser.NavigateForRuntime(navigationURL, timeout, idle, navHeaders)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	return r.wappalyzer.FingerprintWithRuntime(page.GetContext(), headers, body, wappalyzer.RuntimeOptions{
+		Collector: newRuntimeCollector(page),
+		Timeout:   timeout,
+	})
+}
+
+// technologyInfo resolves wappalyzer metadata for a detected technology, which may
+// carry a ":version" suffix, mirroring wappalyzer's FingerprintWithInfo lookup.
+func (r *Runner) technologyInfo(match string) (wappalyzer.AppInfo, bool) {
+	apps := r.wappalyzer.GetCompiledFingerprints().Apps
+	if fingerprint, ok := apps[match]; ok {
+		return wappalyzer.AppInfoFromFingerprint(fingerprint), true
+	}
+	if name, _, found := strings.Cut(match, ":"); found {
+		if fingerprint, ok := apps[name]; ok {
+			return wappalyzer.AppInfoFromFingerprint(fingerprint), true
+		}
+	}
+	return wappalyzer.AppInfo{}, false
+}
+
+// recordHostError counts one more failure of hostPort for -maxhr. Threads
+// report failures of a host concurrently, so the read and the write of the
+// count are one step: apart, two failures read the same count and one is lost,
+// and a host stays under the limit that it passed.
+func (r *Runner) recordHostError(hostPort string) {
+	r.hostErrorsMux.Lock()
+	defer r.hostErrorsMux.Unlock()
+
+	count, err := r.HostErrorsCache.GetIFPresent(hostPort)
+	if err != nil || count < 0 {
+		count = 0
+	}
+	_ = r.HostErrorsCache.Set(hostPort, count+1)
+}
+
 func (r *Runner) testAndSet(k string) bool {
 	r.seenMux.Lock()
 	defer r.seenMux.Unlock()
@@ -1032,7 +1084,7 @@ func (r *Runner) Close() {
 	if r.options.HostMaxErrors >= 0 {
 		r.HostErrorsCache.Purge()
 	}
-	if r.options.Screenshot {
+	if r.browser != nil {
 		r.browser.Close()
 	}
 	if r.options.ShowStatistics {
@@ -1244,10 +1296,6 @@ func (r *Runner) RunEnumeration() {
 				}
 			}
 
-			if r.options.FilterOutDuplicates && r.duplicate(&resp) {
-				continue
-			}
-
 			if len(r.options.filterStatusCode) > 0 && sliceutil.Contains(r.options.filterStatusCode, resp.StatusCode) {
 				continue
 			}
@@ -1275,7 +1323,7 @@ func (r *Runner) RunEnumeration() {
 			if len(r.options.OutputFilterString) > 0 && stringsutil.ContainsAnyI(resp.Raw, r.options.OutputFilterString...) {
 				continue
 			}
-			if len(r.options.OutputFilterFavicon) > 0 && stringsutil.ContainsAnyI(resp.FavIconMMH3, r.options.OutputFilterFavicon...) {
+			if len(r.options.OutputFilterFavicon) > 0 && stringsutil.EqualFoldAny(resp.FavIconMMH3, r.options.OutputFilterFavicon...) {
 				continue
 			}
 			if len(r.options.matchStatusCode) > 0 && !sliceutil.Contains(r.options.matchStatusCode, resp.StatusCode) {
@@ -1381,13 +1429,20 @@ func (r *Runner) RunEnumeration() {
 				}
 			}
 
+			// dedupe last, so only responses that passed every matcher and filter
+			// count as the seen copy of later ones
+			if r.options.FilterOutDuplicates && r.duplicate(&resp) {
+				continue
+			}
+
 			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
 				gologger.Silent().Msgf("%s\n", resp.str)
 			}
 
 			// store responses or chain in directory
 			if resp.Err == nil {
-				URL, _ := urlutil.Parse(resp.URL)
+				// unsafe results keep the path sent on the wire, which may not be RFC compliant
+				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
 				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
@@ -1780,6 +1835,18 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
+	r.processWith(line, func(work func()) {
+		wg.Add()
+		go func() {
+			defer wg.Done()
+			work()
+		}()
+	}, hp, protocol, scanopts, output)
+}
+
+// processWith probes line, handing each probe to run: the work pool runs it in
+// a goroutine of its own, a probe found in a response runs it inline.
+func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	protocols := []string{protocol}
 	if scanopts.NoFallback || protocol == httpx.HTTPandHTTPS {
 		protocols = []string{httpx.HTTPS, httpx.HTTP}
@@ -1792,18 +1859,16 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 				for _, prot := range protocols {
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					wg.Add()
-					go func(target httpx.Target, method, protocol string) {
-						defer wg.Done()
-						result := r.analyze(hp, protocol, target, method, line, scanopts)
+					run(func() {
+						result := r.analyze(hp, prot, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
-							r.probeTLSNames(result, wg, hp, protocol, scanopts, output)
+							r.probeTLSNames(result, hp, prot, scanopts, output)
 						}
 						if scanopts.CSPProbe && result.CSPData != nil {
-							r.probeCSPDomains(result, wg, hp, protocol, scanopts, output)
+							r.probeCSPDomains(result, hp, prot, scanopts, output)
 						}
-					}(target, method, prot)
+					})
 				}
 			}
 		}
@@ -1824,21 +1889,20 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 				for _, method := range scanopts.Methods {
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					wg.Add()
-					go func(port int, target httpx.Target, method, protocol string) {
-						defer wg.Done()
+					target := target
+					run(func() {
 						if urlx, err := r.parseURL(target.Host); err != nil {
 							gologger.Warning().Msgf("failed to update port of %v got %v", target.Host, err)
 						} else {
 							urlx.UpdatePort(fmt.Sprint(port))
 							target.Host = urlx.String()
 						}
-						result := r.analyze(hp, protocol, target, method, line, scanopts)
+						result := r.analyze(hp, wantedProtocol, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
-							r.probeTLSNames(result, wg, hp, protocol, scanopts, output)
+							r.probeTLSNames(result, hp, wantedProtocol, scanopts, output)
 						}
-					}(port, target, method, wantedProtocol)
+					})
 				}
 			}
 		}
@@ -1849,11 +1913,17 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 }
 
 // probeTLSNames probes the names of the certificate of result, for -tls-probe.
-func (r *Runner) probeTLSNames(result Result, wg *syncutil.AdaptiveWaitGroup, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+// The names are probed inline: the caller holds a slot of the work pool, and a
+// probe that waited for a second one would never get it once every slot is held
+// by a caller in the same wait.
+func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	names := append(slices.Clone(result.TLSData.SubjectAN), result.TLSData.SubjectCN)
 	for _, name := range names {
+		if r.IsInterrupted() {
+			return
+		}
 		if r.testAndSet(name) {
-			r.process(targetLine{Target: name}, wg, hp, protocol, scanopts, output)
+			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output)
 		}
 	}
 }
@@ -1863,16 +1933,22 @@ func (r *Runner) probeTLSNames(result Result, wg *syncutil.AdaptiveWaitGroup, hp
 // turns -csp-probe off, which stops them from probing their own CSP domains.
 // The copy is a plain struct copy: ScanOptions.Clone leaves out some fields,
 // such as ExcludeCDN and ProbeAllIPS, which the probes still need.
-func (r *Runner) probeCSPDomains(result Result, wg *syncutil.AdaptiveWaitGroup, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	probeopts := *scanopts
 	probeopts.CSPProbe = false
 	domains := append(slices.Clone(result.CSPData.Domains), result.CSPData.Fqdns...)
 	for _, domain := range domains {
+		if r.IsInterrupted() {
+			return
+		}
 		if r.testAndSet(domain) {
-			r.process(targetLine{Target: domain}, wg, hp, protocol, &probeopts, output)
+			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output)
 		}
 	}
 }
+
+// inline runs work in the goroutine of the caller.
+func inline(work func()) { work() }
 
 // targetsOf returns the targets of an input: the target of a line pinned to an
 // ip, or the targets of a plain input.
@@ -2006,7 +2082,6 @@ retry:
 		URL.TrimPort()
 	}
 
-	var reqURI string
 	// retry with unsafe
 	if err := URL.MergePath(scanopts.RequestURI, scanopts.Unsafe); err != nil {
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
@@ -2034,10 +2109,26 @@ retry:
 	hp.SetCustomHeaders(req, hp.CustomHeaders)
 
 	// Apply auth strategies if auth provider is configured
+	var queryAuthParams []authx.KV
+	var authHeaders []string
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
+			before := req.Header.Clone()
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
+				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
+					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
+				}
+			}
+			for name, values := range req.Header {
+				if slices.Equal(before[name], values) {
+					continue
+				}
+				separator := ", "
+				if strings.EqualFold(name, "Cookie") {
+					separator = "; "
+				}
+				authHeaders = append(authHeaders, name+": "+strings.Join(values, separator))
 			}
 		}
 	}
@@ -2059,7 +2150,7 @@ retry:
 	if scanopts.Unsafe {
 		req.Header.Add("Connection", "close")
 	}
-	resp, err := hp.Do(req, httpx.UnsafeOptions{URIPath: reqURI})
+	resp, err := hp.Do(req, httpx.UnsafeOptions{})
 	if r.options.ShowStatistics {
 		r.stats.IncrementCounter("requests", 1)
 	}
@@ -2083,10 +2174,23 @@ retry:
 	}
 	var requestDump []byte
 	if scanopts.Unsafe {
+		// hp.Do consumed req.Body, so restore it before dumping
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
+		}
 		var errDump error
-		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), reqURI, req.Header, req.Body, rawhttp.DefaultOptions)
+		requestDump, errDump = rawhttp.DumpRequestRaw(req.Method, req.String(), "", req.Header, req.Body, rawhttp.DefaultOptions)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
+		}
+		// DumpRequestRaw rewrites every LF in the dump to CRLF, body included,
+		// so put the original body bytes back
+		if scanopts.RequestBody != "" {
+			converted := []byte(strings.ReplaceAll(scanopts.RequestBody, "\n", "\r\n"))
+			if bytes.HasSuffix(requestDump, converted) {
+				requestDump = append(requestDump[:len(requestDump)-len(converted)], scanopts.RequestBody...)
+			}
 		}
 	} else {
 		// Create a copy on the fly of the request body
@@ -2107,17 +2211,25 @@ retry:
 		}
 	}
 	// fix the final output url
-	fullURL := req.String()
+	// query auth values are needed on the wire but stay out of the reported URL
+	fullURL := stripQueryAuth(req.String(), queryAuthParams)
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
 	} else {
+		// unsafe mode keeps the path as sent on the wire, otherwise if the full
+		// url doesn't end with the custom path we pick the original input value
 		if r.options.Unsafe {
-			parsedURL.Path = reqURI
-			// if the full url doesn't end with the custom path we pick the original input value
-		} else if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
-			parsedURL.Path = scanopts.RequestURI
+			if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
+				fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
+			} else {
+				fullURL = parsedURL.String()
+			}
+		} else {
+			if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
+				parsedURL.Path = scanopts.RequestURI
+			}
+			fullURL = parsedURL.String()
 		}
-		fullURL = parsedURL.String()
 	}
 
 	if r.options.Debug || r.options.DebugRequests {
@@ -2188,12 +2300,7 @@ retry:
 
 		// mark the host:port as failed to avoid further checks
 		if r.options.HostMaxErrors >= 0 {
-			errorCount, err := r.HostErrorsCache.GetIFPresent(hostPort)
-			if err != nil || errorCount == 0 {
-				_ = r.HostErrorsCache.Set(hostPort, 1)
-			} else if errorCount > 0 {
-				_ = r.HostErrorsCache.Set(hostPort, errorCount+1)
-			}
+			r.recordHostError(hostPort)
 		}
 
 		if r.options.Probe {
@@ -2497,10 +2604,36 @@ retry:
 	technologyDetails := make(map[string]wappalyzer.AppInfo)
 	var technologies []string
 	if scanopts.TechDetect {
-		matches := r.wappalyzer.FingerprintWithInfo(resp.Headers, resp.Data)
-		for match, data := range matches {
-			technologies = append(technologies, match)
-			technologyDetails[match] = data
+		usedRuntimeDetection := false
+		contentType, _, contentTypeErr := mime.ParseMediaType(http.Header(resp.Headers).Get("Content-Type"))
+		if scanopts.TechDetectRuntime && r.browser != nil && method == http.MethodGet && target.CustomIP == "" && target.CustomHost == "" &&
+			(resp.StatusCode < 300 || resp.StatusCode >= 400) &&
+			contentTypeErr == nil && (contentType == "text/html" || contentType == "application/xhtml+xml") {
+			runtimeMatches, err := r.fingerprintTechnologiesWithRuntime(req.String(), append(slices.Clone(r.options.CustomHeaders), authHeaders...), resp.Headers, resp.Data, scanopts.ScreenshotTimeout, scanopts.ScreenshotIdle)
+			if err != nil && len(queryAuthParams) > 0 {
+				// Browser errors can include the authenticated URL.
+				gologger.Warning().Msgf("Could not run runtime technology detection '%s'", fullURL)
+			} else if err != nil {
+				gologger.Warning().Msgf("Could not run runtime technology detection '%s': %s", fullURL, err)
+			}
+			// on collection errors runtimeMatches still holds passive and partial runtime matches;
+			// it is empty only when navigation failed, in which case we fall back to passive detection
+			if len(runtimeMatches) > 0 {
+				for match := range runtimeMatches {
+					technologies = append(technologies, match)
+					if info, ok := r.technologyInfo(match); ok {
+						technologyDetails[match] = info
+					}
+				}
+				usedRuntimeDetection = true
+			}
+		}
+		if !usedRuntimeDetection {
+			matches := r.wappalyzer.FingerprintWithInfo(resp.Headers, resp.Data)
+			for match, data := range matches {
+				technologies = append(technologies, match)
+				technologyDetails[match] = data
+			}
 		}
 	}
 
@@ -2508,12 +2641,19 @@ retry:
 	// extract regex
 	var extractResult = map[string][]string{}
 	if scanopts.extractRegexps != nil {
-		for regex, compiledRegex := range scanopts.extractRegexps {
-			matches := compiledRegex.FindAllString(string(resp.Raw), -1)
+		// sorted so the output and extract_regex do not depend on map order
+		regexes := make([]string, 0, len(scanopts.extractRegexps))
+		for regex := range scanopts.extractRegexps {
+			regexes = append(regexes, regex)
+		}
+		sort.Strings(regexes)
+		for _, regex := range regexes {
+			matches := customextract.FindAll(scanopts.extractRegexps[regex], string(resp.Raw))
 			if len(matches) > 0 {
 				matches = sliceutil.Dedupe(matches)
 				builder.WriteString(" [" + strings.Join(matches, ",") + "]")
 				extractResult[regex] = matches
+				extractRegex = append(extractRegex, matches...)
 			}
 		}
 	}
@@ -2539,6 +2679,7 @@ retry:
 	if scanopts.Favicon {
 		var err error
 		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, finalURL, true)
+		faviconURL = stripQueryAuth(faviconURL, queryAuthParams)
 		if err == nil {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -3154,6 +3295,10 @@ func (r Result) CSVHeader() string { //nolint
 	return header
 }
 
+// csvPlainNumber matches a signed decimal number. It cannot run as a formula,
+// so the CSV guard leaves it alone (a negative favicon hash stays searchable).
+var csvPlainNumber = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
+
 // CSVRow the CSV Row
 func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
 	var res string
@@ -3173,7 +3318,7 @@ func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
 					if len(field) > 0 {
 						firstChar := field[0]
 						// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-						if firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@' {
+						if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@') && !csvPlainNumber.MatchString(field) {
 							record[i] = "'" + field
 						}
 					}
@@ -3203,11 +3348,14 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		// uses the dealer to pre-resolve the target
 		dnsData, err := r.hp.Dialer.GetDNSData(host)
 		// if we get an error the target cannot be resolved, so we return false so that the program logic continues as usual and handles the errors accordingly
-		if err != nil || len(dnsData.A) == 0 {
+		if err != nil || dnsData == nil {
 			return false
 		}
 		// pick the first ip as target
-		ip = dnsData.A[0]
+		ip = firstDNSIP(dnsData.A, dnsData.AAAA)
+		if ip == "" {
+			return false
+		}
 	}
 
 	isCdnIP, _, _, err := r.hp.CdnCheck(ip)
@@ -3215,9 +3363,6 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 		return false
 	}
 
-	if isCdnIP && slices.Contains(r.options.CustomPorts, port) {
-		return true
-	}
 	// If the target is part of the CDN ips range - only ports 80 and 443 are allowed
 	if isCdnIP && port != "80" && port != "443" {
 		return true
@@ -3226,9 +3371,31 @@ func (r *Runner) skipCDNPort(host, ip, port string) bool {
 	return false
 }
 
+// firstDNSIP returns the first A record, or the first AAAA record for hosts without one.
+func firstDNSIP(a, aaaa []string) string {
+	if len(a) > 0 {
+		return a[0]
+	}
+	if len(aaaa) > 0 {
+		return aaaa[0]
+	}
+	return ""
+}
+
+// unsafeWireTarget returns the request target from the first line of a raw
+// HTTP request dump, or "" if the dump does not start with an HTTP/1 line.
+func unsafeWireTarget(dump []byte) string {
+	line, _, _ := bytes.Cut(dump, []byte("\n"))
+	parts := strings.Fields(string(line))
+	if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/1.") {
+		return ""
+	}
+	return parts[1]
+}
+
 // parseURL parses url based on cli option(unsafe)
 func (r *Runner) parseURL(url string) (*urlutil.URL, error) {
-	urlx, err := urlutil.ParseURL(url, r.options.Unsafe)
+	urlx, err := urlutil.ParseURL(stringz.NormalizeScheme(url), r.options.Unsafe)
 	if err != nil {
 		gologger.Debug().Msgf("failed to parse url %v got %v in unsafe:%v", url, err, r.options.Unsafe)
 	}
@@ -3272,4 +3439,47 @@ func isWebSocket(resp *httpx.Response) bool {
 // stripANSI removes ANSI color codes from a string using pre-compiled regex
 func stripANSI(str string) string {
 	return ansiRegex.ReplaceAllString(str, "")
+}
+
+// stripQueryAuth removes the query parameters added by query auth, keeping the
+// other parameters as they were written
+func stripQueryAuth(rawURL string, params []authx.KV) string {
+	if len(params) == 0 {
+		return rawURL
+	}
+	base, query, hasQuery := strings.Cut(rawURL, "?")
+	if !hasQuery {
+		return rawURL
+	}
+	query, fragment, hasFragment := strings.Cut(query, "#")
+	pairs := strings.Split(query, "&")
+	for _, p := range params {
+		for i := len(pairs) - 1; i >= 0; i-- {
+			key, value, _ := strings.Cut(pairs[i], "=")
+			k, errKey := url.QueryUnescape(key)
+			v, errValue := url.QueryUnescape(value)
+			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {
+				pairs = append(pairs[:i], pairs[i+1:]...)
+				break
+			}
+		}
+	}
+	out := base
+	if len(pairs) > 0 {
+		out += "?" + strings.Join(pairs, "&")
+	}
+	if hasFragment {
+		out += "#" + fragment
+	}
+	return out
+}
+
+func hasCustomHeader(headers map[string][]string, target string) bool {
+	for name := range headers {
+		key, _, _ := strings.Cut(name, ":")
+		if strings.EqualFold(strings.TrimSpace(key), target) {
+			return true
+		}
+	}
+	return false
 }

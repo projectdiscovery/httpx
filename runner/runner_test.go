@@ -24,6 +24,7 @@ import (
 
 	"github.com/pkg/errors"
 	_ "github.com/projectdiscovery/fdmax/autofdmax"
+	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/projectdiscovery/mapcidr/asn"
 	stringsutil "github.com/projectdiscovery/utils/strings"
@@ -96,6 +97,29 @@ func TestRunner_resumeAfterInterrupt(t *testing.T) {
 	// union of interrupted + resumed must equal the full scan
 	combined := append(interruptedOutput, resumedOutput...)
 	require.Equal(t, fullOutput, combined, "interrupted + resumed should equal full scan")
+}
+
+func TestRunner_parseURL_schemeCase(t *testing.T) {
+	r, err := New(&Options{})
+	require.Nil(t, err, "could not create httpx runner")
+
+	// schemes are case-insensitive (RFC 3986): uppercase and mixed-case
+	// schemes must parse like their lowercase form instead of being dropped
+	for _, target := range []string{
+		"HTTP://example.com",
+		"Https://example.com:8443/path?q=1",
+		"http://example.com",
+		"https://example.com",
+		"WS://example.com/socket",
+	} {
+		parsed, err := r.parseURL(target)
+		require.NoError(t, err, target)
+		require.Equal(t, "example.com", parsed.Hostname(), target)
+	}
+
+	parsed, err := r.parseURL("HTTP://example.com")
+	require.NoError(t, err)
+	require.Equal(t, "http", parsed.Scheme)
 }
 
 func TestRunner_domain_targets(t *testing.T) {
@@ -547,6 +571,11 @@ func TestOptions_hasMatcherOrFilter(t *testing.T) {
 			options:  Options{OutputFilterPageType: []string{"error"}},
 			expected: true,
 		},
+		{
+			name:     "filter duplicates",
+			options:  Options{FilterOutDuplicates: true},
+			expected: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -638,6 +667,48 @@ func TestStoreResponse_omitBodyStoresHeadersOnly(t *testing.T) {
 	}
 }
 
+// -sr with -fd stores only the responses that -fd keeps, as it does for the
+// other filters: a near-duplicate that is not printed must not be stored.
+func TestStoreResponse_filterDuplicatesStoresFirstOnly(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<html><head><title>same</title></head><body>the same page on every target</body></html>")
+	})
+	var targets []string
+	for range 3 {
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		targets = append(targets, srv.URL)
+	}
+
+	var results []Result
+	dir := t.TempDir()
+	options := &Options{
+		Threads:             1,
+		RateLimit:           10,
+		Retries:             0,
+		Timeout:             5,
+		Methods:             http.MethodGet,
+		Delay:               -1,
+		StoreResponse:       true,
+		StoreResponseDir:    dir,
+		FilterOutDuplicates: true,
+		OnResult:            func(r Result) { results = append(results, r) },
+		InputTargetHost:     targets,
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	require.Len(t, results, 1, "-fd should keep one of the identical responses")
+	files, err := filepath.Glob(filepath.Join(dir, "response", "*", "*.txt"))
+	require.NoError(t, err)
+	require.Len(t, files, 1, "only the kept response should be stored, got %v", files)
+}
+
 func TestProtocolValidation(t *testing.T) {
 	for _, proto := range []string{"", "http11", "http2", "http3", "HTTP11", "HTTP2", "HTTP3"} {
 		opts := &Options{Protocol: proto}
@@ -648,7 +719,6 @@ func TestProtocolValidation(t *testing.T) {
 	err := invalidOpts.ValidateOptions()
 	require.Error(t, err)
 }
-
 
 func TestRunner_duplicate(t *testing.T) {
 	const (
@@ -1289,6 +1359,51 @@ func TestRunner_InputRawRequestWithoutTrailingNewline(t *testing.T) {
 	require.Equal(t, []string{"127.0.0.1"}, r.hp.CustomHeaders["Host"])
 }
 
+func TestRunner_InputRawRequestHonorsUserAgentRefererAndCookies(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "raw_req_*")
+	require.NoError(t, err)
+
+	content := "GET /admin HTTP/1.1\r\nHost: example.com\r\nUser-Agent: CustomBot/1.0\r\nReferer: https://ref.example/\r\nCookie: sid=abc\r\n\r\n"
+	_, err = tmpFile.WriteString(content)
+	require.NoError(t, err)
+	require.NoError(t, tmpFile.Close())
+
+	options := &Options{
+		InputRawRequest: tmpFile.Name(),
+		RandomAgent:     true,
+		AutoReferer:     true,
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.False(t, r.hp.Options.RandomAgent, "RandomAgent must be disabled when -irr sets User-Agent")
+	require.False(t, r.hp.Options.AutoReferer, "AutoReferer must be disabled when -irr sets Referer")
+
+	req, err := r.hp.NewRequest(http.MethodGet, "https://example.com/admin")
+	require.NoError(t, err)
+	r.hp.SetCustomHeaders(req, r.hp.CustomHeaders)
+	require.Equal(t, "CustomBot/1.0", req.Header.Get("User-Agent"))
+	require.Equal(t, "https://ref.example/", req.Header.Get("Referer"))
+	require.Equal(t, "sid=abc", req.Header.Get("Cookie"))
+}
+
+func TestRunner_CustomHeaderWhitespaceDisablesRandomAgent(t *testing.T) {
+	options := &Options{
+		CustomHeaders: customheader.CustomHeaders{"  User-Agent : SpacedBot/1.0"},
+		RandomAgent:   true,
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.False(t, r.hp.Options.RandomAgent)
+	req, err := r.hp.NewRequest(http.MethodGet, "https://example.com/")
+	require.NoError(t, err)
+	r.hp.SetCustomHeaders(req, r.hp.CustomHeaders)
+	require.Equal(t, "SpacedBot/1.0", req.Header.Get("User-Agent"))
+}
+
 func TestRunner_RateLimiter_Initialization(t *testing.T) {
 	t.Run("unlimited rate limiter initialization and concurrency", func(t *testing.T) {
 		const numGoroutines = 10
@@ -1351,7 +1466,6 @@ func TestRunner_RateLimiter_Initialization(t *testing.T) {
 	})
 }
 
-
 func TestExtractPotentialFavIconsURLs_IgnoresAlternateLinks(t *testing.T) {
 	page := []byte(`<html><head>
 <link rel="alternate" type="application/rss+xml" href="/feed.xml">
@@ -1364,4 +1478,324 @@ func TestExtractPotentialFavIconsURLs_IgnoresAlternateLinks(t *testing.T) {
 	candidates, _, err := extractPotentialFavIconsURLs(page)
 	require.NoError(t, err)
 	require.Equal(t, []string{"/favicon.ico", "/favicon.png"}, candidates)
+}
+
+// Unsafe mode must report the probed URL with its request path, just like the
+// default mode does.
+func TestUnsafeResultKeepsRequestPath(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	var (
+		mu      sync.Mutex
+		results []Result
+	)
+
+	options := &Options{
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
+		RequestURI: "/some/path",
+		OnResult: func(r Result) {
+			if r.Err != nil || r.URL == "" {
+				return
+			}
+			mu.Lock()
+			results = append(results, r)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	require.Len(t, results, 1)
+	require.Equal(t, ts.URL+"/some/path", results[0].URL)
+}
+
+// Unsafe mode must send the query string on the wire. Passing URL.Path as the
+// rawhttp URIPath dropped it.
+func TestUnsafeRequestKeepsQueryString(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		got     string
+		results []Result
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.RequestURI
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	options := &Options{
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
+		RequestURI: "/some/path?x=1&y=2",
+		OnResult: func(res Result) {
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, "/some/path?x=1&y=2", got)
+	require.Len(t, results, 1)
+	require.Contains(t, string(results[0].RequestRaw), "GET /some/path?x=1&y=2")
+}
+
+// Unsafe mode must follow a redirect to the redirect target's own path.
+// Passing the original path as the rawhttp URIPath made every hop re-request
+// it, looping to the redirect limit.
+func TestUnsafeRequestFollowsRedirectPath(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		finalHits int
+		results   []Result
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			mu.Lock()
+			finalHits++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	options := &Options{
+		Threads:    1,
+		RateLimit:  10,
+		Retries:    0,
+		Timeout:    5,
+		Methods:    http.MethodGet,
+		Delay:      -1,
+		Unsafe:     true,
+		RequestURI: "/start",
+		OnResult: func(res Result) {
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
+		},
+		InputTargetHost: []string{strings.TrimPrefix(ts.URL, "http://")},
+	}
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, finalHits)
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+}
+
+// Unsafe mode must report the request target it sent on the wire, both in the
+// dumped request and in the result URL, including non RFC compliant paths.
+func TestUnsafeResultMatchesRequestTarget(t *testing.T) {
+	tests := []struct {
+		name       string
+		inputPath  string
+		requestURI string
+		want       string
+	}{
+		{name: "encoded slash via path flag", requestURI: "/some%2Fpath"},
+		{name: "non standard path via path flag", requestURI: "/%invalid", want: "/%invalid"},
+		{name: "non standard path via input", inputPath: "/%invalid", want: "/%invalid"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = listener.Close() }()
+
+			targets := make(chan string, 16)
+			go func() {
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer func() { _ = conn.Close() }()
+						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+						reader := bufio.NewReader(conn)
+						line, err := reader.ReadString('\n')
+						if err != nil {
+							return
+						}
+						// httpx may probe https on the same port first, so skip
+						// connections that do not start with an HTTP/1 request line.
+						parts := strings.Fields(line)
+						if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/1.") {
+							return
+						}
+						targets <- parts[1]
+						for {
+							header, err := reader.ReadString('\n')
+							if err != nil || header == "\r\n" {
+								break
+							}
+						}
+						_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+					}(conn)
+				}
+			}()
+
+			var (
+				mu      sync.Mutex
+				results []Result
+			)
+			base := "http://" + listener.Addr().String()
+			options := &Options{
+				Threads:    1,
+				RateLimit:  10,
+				Retries:    0,
+				Timeout:    5,
+				Methods:    http.MethodGet,
+				Delay:      -1,
+				Unsafe:     true,
+				RequestURI: tt.requestURI,
+				OnResult: func(res Result) {
+					mu.Lock()
+					results = append(results, res)
+					mu.Unlock()
+				},
+				InputTargetHost: []string{base + tt.inputPath},
+			}
+
+			r, err := New(options)
+			require.NoError(t, err)
+			defer r.Close()
+			r.RunEnumeration()
+
+			var got string
+			select {
+			case got = <-targets:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no request reached the server")
+			}
+			if tt.want != "" {
+				require.Equal(t, tt.want, got)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Err)
+			require.Contains(t, string(results[0].RequestRaw), "GET "+got+" HTTP/1.1")
+			require.Equal(t, base+got, results[0].URL)
+		})
+	}
+}
+
+// -fd must only consider the responses that the matchers and filters let
+// through. A response that -mc drops must not count as the "seen" copy of a
+// later response that -mc keeps.
+func TestFilterDuplicatesIgnoresResponsesDroppedByMatchers(t *testing.T) {
+	body := strings.Repeat("<p>the same page content on every target of the scan</p>", 20)
+	droppedServed := make(chan struct{})
+	var once sync.Once
+	newServer := func(status int) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if status == http.StatusOK {
+				// answer only after the 404 page was served and processed, whatever
+				// order the targets are scheduled in
+				<-droppedServed
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				defer once.Do(func() { close(droppedServed) })
+			}
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	dropped := newServer(http.StatusNotFound)
+	kept := newServer(http.StatusOK)
+
+	var results []Result
+	options := &Options{
+		Threads:               2,
+		RateLimit:             10,
+		Retries:               0,
+		Timeout:               5,
+		Methods:               http.MethodGet,
+		Delay:                 -1,
+		FilterOutDuplicates:   true,
+		OutputMatchStatusCode: "200",
+		OnResult:              func(r Result) { results = append(results, r) },
+		InputTargetHost:       []string{dropped, kept},
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	require.Len(t, results, 1, "the 200 response must not be dropped as a duplicate of the 404 that -mc 200 removed")
+	require.Equal(t, http.StatusOK, results[0].StatusCode)
+}
+
+// -maxhr counts the failures of a host that threads report concurrently: none
+// may be lost.
+func TestRunner_recordHostError_concurrent(t *testing.T) {
+	r, err := New(&Options{HostMaxErrors: 30})
+	require.NoError(t, err)
+	defer r.Close()
+
+	const failures = 200
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range failures {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			r.recordHostError("example.com:443")
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	count, err := r.HostErrorsCache.GetIFPresent("example.com:443")
+	require.NoError(t, err)
+	require.Equal(t, failures, count)
 }

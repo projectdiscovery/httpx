@@ -80,7 +80,7 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.FollowRedirects {
 		// Follow redirects up to a maximum number
 		redirectFunc = func(redirectedRequest *http.Request, previousRequests []*http.Request) error {
-			if len(previousRequests) >= options.MaxRedirects {
+			if len(previousRequests) > options.MaxRedirects {
 				// https://github.com/golang/go/issues/10069
 				return http.ErrUseLastResponse
 			}
@@ -148,11 +148,11 @@ func New(options *Options) (*HTTPX, error) {
 			if oldHost == "" {
 				oldHost = previousRequests[0].URL.Host
 			}
-			if newHost != oldHost {
+			if !strings.EqualFold(newHost, oldHost) {
 				// Tell the http client to not follow redirect
 				return http.ErrUseLastResponse
 			}
-			if len(previousRequests) >= options.MaxRedirects {
+			if len(previousRequests) > options.MaxRedirects {
 				// https://github.com/golang/go/issues/10069
 				return http.ErrUseLastResponse
 			}
@@ -236,12 +236,16 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
 		DialContext: httpx.Dialer.Dial,
+		// The client only probes a target once, an idle connection kept open
+		// for it would hold a file descriptor for the rest of the scan.
+		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
 		},
 		Protocols: &protocols,
 	}
+	transport2.Proxy = transport.Proxy
 	transport2.DialTLSContext = httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone())
 	transport2.TLSClientConfig.NextProtos = []string{"h2"}
 	if httpx.Options.SniName != "" {
