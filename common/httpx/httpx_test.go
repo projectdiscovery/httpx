@@ -3,10 +3,13 @@ package httpx
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,6 +157,81 @@ func TestClient2SpeaksHTTP2Only(t *testing.T) {
 	require.True(t, transport.Protocols.HTTP2())
 	require.True(t, transport.Protocols.UnencryptedHTTP2())
 	require.False(t, transport.Protocols.HTTP1())
+}
+
+func TestHTTP2ProbeUsesProxy(t *testing.T) {
+	if os.Getenv("HTTPX_TEST_ENV_PROXY") == "1" {
+		testHTTP2ProbeProxy(t, func(options *Options, proxy string) {
+			t.Setenv("HTTPS_PROXY", proxy)
+			t.Setenv("https_proxy", "")
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+		})
+		return
+	}
+
+	for _, tc := range []struct {
+		name string
+		set  func(*Options, string)
+	}{
+		{"proxy", func(o *Options, proxy string) { o.Proxy = proxy }},
+		{"http proxy", func(o *Options, proxy string) { o.HTTPProxy = proxy }},
+		{"socks proxy", func(o *Options, proxy string) { o.SocksProxy = proxy }},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testHTTP2ProbeProxy(t, tc.set) })
+	}
+
+	t.Run("environment", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHTTP2ProbeUsesProxy$")
+		cmd.Env = append(os.Environ(), "HTTPX_TEST_ENV_PROXY=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+	})
+}
+
+func testHTTP2ProbeProxy(t *testing.T, setProxy func(*Options, string)) {
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	target.EnableHTTP2 = true
+	target.StartTLS()
+	defer target.Close()
+
+	var connects atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
+			return
+		}
+		connects.Add(1)
+		upstream, err := net.Dial("tcp", target.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer upstream.Close()
+		client, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		go func() { _, _ = io.Copy(upstream, client); _ = upstream.Close() }()
+		_, _ = io.Copy(client, upstream)
+	}))
+	defer proxy.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	setProxy(&options, proxy.URL)
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	supported := ht.SupportHTTP2(HTTPS, http.MethodGet, "https://proxy-test.invalid")
+	require.EqualValues(t, 1, connects.Load())
+	require.True(t, supported)
 }
 
 func TestDefaultProtocolKeepsRetryableHTTP2FallbackClient(t *testing.T) {

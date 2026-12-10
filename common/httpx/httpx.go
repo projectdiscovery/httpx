@@ -245,6 +245,7 @@ func New(options *Options) (*HTTPX, error) {
 		},
 		Protocols: &protocols,
 	}
+	transport2.Proxy = transport.Proxy
 	transport2.DialTLSContext = httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone())
 	transport2.TLSClientConfig.NextProtos = []string{"h2"}
 	if httpx.Options.SniName != "" {
