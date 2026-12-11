@@ -10,10 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// -pdu uploads an existing results file. Every callback the upload forwards to
-// is optional: without dashboard credentials setupOptionalAssetUpload returns
-// before it sets them, which RunEnumeration guards and this entry point did
-// not, so the first decoded record called a nil OnResult.
+// -pdu uploads an existing results file. Without dashboard credentials,
+// setupOptionalAssetUpload must still attempt dashboard initialization for -pdu
+// and exit non-zero instead of silently succeeding or calling a nil OnResult.
 func TestDashboardUploadWithoutCredentials(t *testing.T) {
 	binary := filepath.Join(t.TempDir(), "httpx")
 	if runtime.GOOS == "windows" {
@@ -43,7 +42,11 @@ func TestDashboardUploadWithoutCredentials(t *testing.T) {
 	}
 
 	output, err = cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	require.Error(t, err, string(output))
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.NotEqual(t, 0, exitErr.ExitCode())
 	require.NotContains(t, string(output), "panic")
-	require.Contains(t, string(output), "UI Dashboard is disabled", "the upload entry ran without a dashboard")
+	require.NotContains(t, string(output), "UI Dashboard is disabled")
+	require.Contains(t, string(output), "To view results in UI dashboard")
 }
