@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hdm/jarm-go"
 	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/jarm-go"
 )
 
 const (
