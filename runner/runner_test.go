@@ -99,6 +99,25 @@ func TestRunner_resumeAfterInterrupt(t *testing.T) {
 	require.Equal(t, fullOutput, combined, "interrupted + resumed should equal full scan")
 }
 
+func TestRunner_concurrentInterrupt(t *testing.T) {
+	for i := 0; i < 50000; i++ {
+		r := &Runner{interruptCh: make(chan struct{})}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for j := 0; j < 4; j++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				r.Interrupt()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		require.True(t, r.IsInterrupted())
+	}
+}
+
 func TestRunner_parseURL_schemeCase(t *testing.T) {
 	r, err := New(&Options{})
 	require.Nil(t, err, "could not create httpx runner")
@@ -1798,4 +1817,86 @@ func TestRunner_recordHostError_concurrent(t *testing.T) {
 	count, err := r.HostErrorsCache.GetIFPresent("example.com:443")
 	require.NoError(t, err)
 	require.Equal(t, failures, count)
+}
+
+func TestRunner_pathDispatchAfterStop(t *testing.T) {
+	tests := []struct {
+		name     string
+		stop     func(r *Runner)
+		min, max int64
+	}{
+		{"interrupt finishes the admitted target", func(r *Runner) { r.Interrupt() }, 30, 30},
+		{"output failure drops queued probes", func(r *Runner) { r.setOutputError(errors.New("write failed")) }, 1, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var hits atomic.Int64
+			var stopped atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+			}))
+			defer srv.Close()
+
+			paths := make([]string, 30)
+			for i := range paths {
+				paths[i] = fmt.Sprintf("/p%d", i)
+			}
+			var r *Runner
+			options := &Options{
+				InputTargetHost:  []string{srv.URL},
+				RequestURIs:      strings.Join(paths, ","),
+				Methods:          http.MethodGet,
+				Threads:          1,
+				RateLimit:        1000,
+				Timeout:          5,
+				Delay:            -1,
+				NoFallbackScheme: true,
+				DisableStdout:    true,
+				OnResult: func(Result) {
+					stopped.Store(true)
+					tt.stop(r)
+				},
+			}
+			r, err := New(options)
+			require.NoError(t, err)
+			defer r.Close()
+			r.RunEnumeration()
+
+			require.True(t, stopped.Load(), "the scan was never stopped")
+			require.GreaterOrEqual(t, hits.Load(), tt.min)
+			require.LessOrEqual(t, hits.Load(), tt.max)
+		})
+	}
+}
+
+func TestRunner_outputFailureSkipsDelay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+
+	paths := make([]string, 20)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("/p%d", i)
+	}
+	var r *Runner
+	options := &Options{
+		InputTargetHost:  []string{srv.URL},
+		RequestURIs:      strings.Join(paths, ","),
+		Methods:          http.MethodGet,
+		Threads:          1,
+		RateLimit:        1000,
+		Timeout:          5,
+		Delay:            250 * time.Millisecond,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		OnResult: func(Result) {
+			r.setOutputError(errors.New("write failed"))
+		},
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	start := time.Now()
+	r.RunEnumeration()
+	require.Less(t, time.Since(start), 2*time.Second, "skipped probes still waited for -delay")
 }

@@ -105,7 +105,10 @@ type Runner struct {
 	httpApiEndpoint    *Server
 	authProvider       authprovider.AuthProvider
 	interruptCh        chan struct{}
+	interruptOnce      sync.Once
 	pinnedProxyWarning sync.Once
+	outputErrMu        sync.Mutex
+	outputErr          error
 }
 
 func (r *Runner) HTTPX() *httpx.HTTPX {
@@ -114,11 +117,7 @@ func (r *Runner) HTTPX() *httpx.HTTPX {
 
 // Interrupt signals the runner to stop dispatching new items.
 func (r *Runner) Interrupt() {
-	select {
-	case <-r.interruptCh:
-	default:
-		close(r.interruptCh)
-	}
+	r.interruptOnce.Do(func() { close(r.interruptCh) })
 }
 
 // IsInterrupted returns true if the runner was interrupted.
@@ -129,6 +128,23 @@ func (r *Runner) IsInterrupted() bool {
 	default:
 		return false
 	}
+}
+
+// Err returns the first error that kept RunEnumeration from saving results.
+func (r *Runner) Err() error {
+	r.outputErrMu.Lock()
+	defer r.outputErrMu.Unlock()
+	return r.outputErr
+}
+
+func (r *Runner) setOutputError(err error) {
+	gologger.Error().Msgf("%s", err)
+	r.outputErrMu.Lock()
+	if r.outputErr == nil {
+		r.outputErr = err
+	}
+	r.outputErrMu.Unlock()
+	r.Interrupt()
 }
 
 // picked based on try-fail but it seems to close to one it's used https://www.hackerfactor.com/blog/index.php?/archives/432-Looks-Like-It.html#c1992
@@ -1141,30 +1157,20 @@ func (r *Runner) RunEnumeration() {
 
 		if r.options.Output != "" && r.options.OutputAll {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
-			defer func() {
-				_ = plainFile.Close()
-			}()
+			defer r.closeOutput(plainFile)
 			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+".json")
-			defer func() {
-				_ = jsonFile.Close()
-			}()
+			defer r.closeOutput(jsonFile)
 			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+".csv")
-			defer func() {
-				_ = csvFile.Close()
-			}()
+			defer r.closeOutput(csvFile)
 			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+".md")
-			defer func() {
-				_ = mdFile.Close()
-			}()
+			defer r.closeOutput(mdFile)
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
 		jsonAndCsvAndMD := (r.options.JSONOutput && r.options.CSVOutput && r.options.MarkDownOutput)
 		if r.options.Output != "" && plainFile == nil && !jsonOrCsvOrMD {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
-			defer func() {
-				_ = plainFile.Close()
-			}()
+			defer r.closeOutput(plainFile)
 		}
 
 		if r.options.Output != "" && r.options.JSONOutput && jsonFile == nil {
@@ -1173,9 +1179,7 @@ func (r *Runner) RunEnumeration() {
 				ext = ".json"
 			}
 			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
-			defer func() {
-				_ = jsonFile.Close()
-			}()
+			defer r.closeOutput(jsonFile)
 		}
 
 		if r.options.Output != "" && r.options.CSVOutput && csvFile == nil {
@@ -1184,9 +1188,7 @@ func (r *Runner) RunEnumeration() {
 				ext = ".csv"
 			}
 			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
-			defer func() {
-				_ = csvFile.Close()
-			}()
+			defer r.closeOutput(csvFile)
 		}
 
 		if r.options.Output != "" && r.options.MarkDownOutput && mdFile == nil {
@@ -1195,9 +1197,7 @@ func (r *Runner) RunEnumeration() {
 				ext = ".md"
 			}
 			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
-			defer func() {
-				_ = mdFile.Close()
-			}()
+			defer r.closeOutput(mdFile)
 		}
 
 		if r.options.CSVOutput {
@@ -1205,14 +1205,7 @@ func (r *Runner) RunEnumeration() {
 			switch outEncoding {
 			case "": // no encoding do nothing
 			case "utf-8", "utf8":
-				bomUtf8 := []byte{0xEF, 0xBB, 0xBF}
-				// the BOM is a file prefix: without -o the rows go to stdout and
-				// csvFile is nil, so writing it failed the scan before any row
-				if csvFile != nil {
-					if _, err := csvFile.Write(bomUtf8); err != nil {
-						gologger.Fatal().Msgf("err on file write: %s\n", err)
-					}
-				}
+				r.writeOutput(&csvFile, "\xEF\xBB\xBF")
 			default: // unknown encoding
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
@@ -1221,10 +1214,7 @@ func (r *Runner) RunEnumeration() {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
 
-			if csvFile != nil {
-				//nolint:errcheck // this method needs a small refactor to reduce complexity
-				csvFile.WriteString(headers + "\n")
-			}
+			r.writeOutput(&csvFile, headers+"\n")
 		}
 		if r.options.StoreResponseDir != "" {
 			var err error
@@ -1240,9 +1230,9 @@ func (r *Runner) RunEnumeration() {
 				indexFile, err = os.Create(indexPath)
 			}
 			if err != nil {
-				gologger.Fatal().Msgf("Could not open/create index file '%s': %s\n", r.options.Output, err)
+				gologger.Fatal().Msgf("Could not open/create index file '%s': %s\n", indexPath, err)
 			}
-			defer indexFile.Close() //nolint
+			defer r.closeOutput(indexFile)
 		}
 
 		if r.options.Screenshot {
@@ -1255,9 +1245,9 @@ func (r *Runner) RunEnumeration() {
 				indexScreenshotFile, err = os.Create(indexScreenshotPath)
 			}
 			if err != nil {
-				gologger.Fatal().Msgf("Could not open/create index screenshot file '%s': %s\n", r.options.Output, err)
+				gologger.Fatal().Msgf("Could not open/create index screenshot file '%s': %s\n", indexScreenshotPath, err)
 			}
-			defer indexScreenshotFile.Close() //nolint
+			defer r.closeOutput(indexScreenshotFile)
 		}
 
 		for resp := range output {
@@ -1295,7 +1285,9 @@ func (r *Runner) RunEnumeration() {
 			if len(r.options.OutputFilterPageType) > 0 {
 				if pageType, ok := resp.KnowledgeBase["PageType"].(string); ok {
 					if stringsutil.EqualFoldAny(pageType, r.options.OutputFilterPageType...) {
-						logFilteredErrorPage(r.options.OutputFilterErrorPagePath, resp.URL)
+						if err := logFilteredErrorPage(r.options.OutputFilterErrorPagePath, resp.URL); err != nil {
+							r.setOutputError(err)
+						}
 						continue
 					}
 				}
@@ -1477,10 +1469,8 @@ func (r *Runner) RunEnumeration() {
 					data = append(data, respRaw...)
 					data = append(data, []byte("\n\n\n")...)
 					data = append(data, []byte(resp.URL)...)
-					_ = fileutil.CreateFolder(responseBaseDir)
-					writeErr := os.WriteFile(responsePath, data, 0644)
-					if writeErr != nil {
-						gologger.Error().Msgf("Could not write response at path '%s', to disk: %s", responsePath, writeErr)
+					if err := writeResultFile(responseBaseDir, responsePath, data); err != nil {
+						r.setOutputError(err)
 					}
 					resp.StoredResponsePath = responsePath
 				}
@@ -1488,10 +1478,8 @@ func (r *Runner) RunEnumeration() {
 				if r.scanopts.Screenshot {
 					screenshotPath = fileutilz.AbsPathOrDefault(filepath.Join(screenshotBaseDir, screenshotResponseFile))
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
-					_ = fileutil.CreateFolder(screenshotBaseDir)
-					err := os.WriteFile(screenshotPath, resp.ScreenshotBytes, 0644)
-					if err != nil {
-						gologger.Error().Msgf("Could not write screenshot at path '%s', to disk: %s", screenshotPath, err)
+					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
+						r.setOutputError(err)
 					}
 
 					resp.ScreenshotPath = screenshotPath
@@ -1503,11 +1491,11 @@ func (r *Runner) RunEnumeration() {
 
 				if indexFile != nil {
 					indexData := fmt.Sprintf("%s %s (%d %s)\n", resp.StoredResponsePath, resp.URL, resp.StatusCode, http.StatusText(resp.StatusCode))
-					_, _ = indexFile.WriteString(indexData)
+					r.writeOutput(&indexFile, indexData)
 				}
 				if indexScreenshotFile != nil && resp.ScreenshotPathRel != "" {
 					indexData := fmt.Sprintf("%s %s (%d %s)\n", resp.ScreenshotPathRel, resp.URL, resp.StatusCode, http.StatusText(resp.StatusCode))
-					_, _ = indexScreenshotFile.WriteString(indexData)
+					r.writeOutput(&indexScreenshotFile, indexData)
 				}
 
 				if r.scanopts.StoreVisionReconClusters {
@@ -1532,9 +1520,8 @@ func (r *Runner) RunEnumeration() {
 				}
 			}
 
-			//nolint:errcheck // this method needs a small refactor to reduce complexity
 			if plainFile != nil {
-				plainFile.WriteString(handleStripAnsiCharacters(resp.str, r.options.NoColor) + "\n")
+				r.writeOutput(&plainFile, handleStripAnsiCharacters(resp.str, r.options.NoColor)+"\n")
 			}
 
 			if len(r.options.ExcludeOutputFields) > 0 {
@@ -1556,10 +1543,7 @@ func (r *Runner) RunEnumeration() {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
-				//nolint:errcheck // this method needs a small refactor to reduce complexity
-				if jsonFile != nil {
-					jsonFile.WriteString(row + "\n")
-				}
+				r.writeOutput(&jsonFile, row+"\n")
 			}
 
 			if r.options.CSVOutput {
@@ -1569,10 +1553,7 @@ func (r *Runner) RunEnumeration() {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
-				//nolint:errcheck // this method needs a small refactor to reduce complexity
-				if csvFile != nil {
-					csvFile.WriteString(row + "\n")
-				}
+				r.writeOutput(&csvFile, row+"\n")
 			}
 
 			if r.options.MarkDownOutput || r.options.OutputAll {
@@ -1581,9 +1562,7 @@ func (r *Runner) RunEnumeration() {
 					if !r.options.OutputAll {
 						gologger.Silent().Msgf("%s", header)
 					}
-					if mdFile != nil {
-						_, _ = mdFile.WriteString(header)
-					}
+					r.writeOutput(&mdFile, header)
 					markdownHeaderWritten = true
 				}
 
@@ -1592,9 +1571,7 @@ func (r *Runner) RunEnumeration() {
 				if !r.options.OutputAll {
 					gologger.Silent().Msgf("%s", row)
 				}
-				if mdFile != nil {
-					_, _ = mdFile.WriteString(row)
-				}
+				r.writeOutput(&mdFile, row)
 			}
 
 			for _, nextStep := range nextSteps {
@@ -1611,39 +1588,8 @@ func (r *Runner) RunEnumeration() {
 		defer wgoutput.Done()
 
 		if r.options.Screenshot {
-			screenshotHtmlPath := filepath.Join(r.options.StoreResponseDir, "screenshot", "screenshot.html")
-			screenshotHtml, err := os.Create(screenshotHtmlPath)
-			if err != nil {
-				gologger.Warning().Msgf("Could not create HTML file %s\n", err)
-			}
-			defer func() {
-				_ = screenshotHtml.Close()
-			}()
-
-			templateMap := template.FuncMap{
-				"safeURL": func(u string) template.URL {
-					if osutil.IsWindows() {
-						u = filepath.ToSlash(u)
-					}
-					return template.URL(u)
-				},
-			}
-			tmpl, err := template.
-				New("screenshotTemplate").
-				Funcs(templateMap).
-				Parse(static.HtmlTemplate)
-			if err != nil {
-				gologger.Warning().Msgf("Could not create HTML template: %v\n", err)
-			}
-
-			if err = tmpl.Execute(screenshotHtml, struct {
-				Options Options
-				Output  chan Result
-			}{
-				Options: *r.options,
-				Output:  output,
-			}); err != nil {
-				gologger.Warning().Msgf("Could not execute HTML template: %v\n", err)
+			if err := r.writeScreenshotHTML(output); err != nil {
+				r.setOutputError(err)
 			}
 		}
 
@@ -1709,11 +1655,17 @@ func (r *Runner) RunEnumeration() {
 	}
 
 	if r.options.Stream {
-		for item := range streamChan {
-			if r.IsInterrupted() {
-				break
+	stream:
+		for {
+			select {
+			case <-r.interruptCh:
+				break stream
+			case item, ok := <-streamChan:
+				if !ok {
+					break stream
+				}
+				_ = processItem(item)
 			}
-			_ = processItem(item)
 		}
 	} else {
 		r.hm.Scan(func(k, _ []byte) error {
@@ -1728,24 +1680,62 @@ func (r *Runner) RunEnumeration() {
 	wgoutput.Wait()
 
 	if r.scanopts.StoreVisionReconClusters {
-		visionReconClusters := filepath.Join(r.options.StoreResponseDir, "vision_recon_clusters.json")
-		clusterReportJSON, err := json.Marshal(r.pHashClusters)
-		if err != nil {
-			gologger.Fatal().Msgf("Failed to marshal report to JSON: %v", err)
-		}
-		file, err := os.Create(visionReconClusters)
-		if err != nil {
-			gologger.Fatal().Msgf("Failed to create JSON file: %v", err)
-		}
-		defer func() {
-			_ = file.Close()
-		}()
-
-		_, err = file.Write(clusterReportJSON)
-		if err != nil {
-			gologger.Fatal().Msgf("Failed to write to JSON file: %v", err)
+		if err := r.writeVisionReconClusters(); err != nil {
+			r.setOutputError(err)
 		}
 	}
+}
+
+func (r *Runner) writeScreenshotHTML(output chan Result) (err error) {
+	screenshotHtmlPath := filepath.Join(r.options.StoreResponseDir, "screenshot", "screenshot.html")
+	screenshotHtml, err := os.Create(screenshotHtmlPath)
+	if err != nil {
+		return fmt.Errorf("could not create HTML file '%s': %w", screenshotHtmlPath, err)
+	}
+	defer func() {
+		if closeErr := screenshotHtml.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("could not close HTML file '%s': %w", screenshotHtmlPath, closeErr)
+		}
+	}()
+
+	templateMap := template.FuncMap{
+		"safeURL": func(u string) template.URL {
+			if osutil.IsWindows() {
+				u = filepath.ToSlash(u)
+			}
+			return template.URL(u)
+		},
+	}
+	tmpl, err := template.
+		New("screenshotTemplate").
+		Funcs(templateMap).
+		Parse(static.HtmlTemplate)
+	if err != nil {
+		return fmt.Errorf("could not create HTML template: %w", err)
+	}
+
+	if err := tmpl.Execute(screenshotHtml, struct {
+		Options Options
+		Output  chan Result
+	}{
+		Options: *r.options,
+		Output:  output,
+	}); err != nil {
+		return fmt.Errorf("could not write HTML file '%s': %w", screenshotHtmlPath, err)
+	}
+	return nil
+}
+
+func (r *Runner) writeVisionReconClusters() error {
+	visionReconClusters := filepath.Join(r.options.StoreResponseDir, "vision_recon_clusters.json")
+	clusterReportJSON, err := json.Marshal(r.pHashClusters)
+	if err != nil {
+		return fmt.Errorf("could not marshal vision recon clusters: %w", err)
+	}
+	if err := os.WriteFile(visionReconClusters, clusterReportJSON, 0644); err != nil {
+		return fmt.Errorf("could not write vision recon clusters '%s': %w", visionReconClusters, err)
+	}
+	return nil
 }
 
 func handleStripAnsiCharacters(data string, skip bool) string {
@@ -1755,23 +1745,22 @@ func handleStripAnsiCharacters(data string, skip bool) string {
 	return stripANSI(data)
 }
 
-func logFilteredErrorPage(fileName, url string) {
+func logFilteredErrorPage(fileName, url string) (err error) {
 	dir := filepath.Dir(fileName)
 	if !fileutil.FolderExists(dir) {
-		err := fileutil.CreateFolder(dir)
-		if err != nil {
-			gologger.Fatal().Msgf("Could not create directory '%s': %s\n", dir, err)
-			return
+		if err := fileutil.CreateFolder(dir); err != nil {
+			return fmt.Errorf("could not create directory '%s': %w", dir, err)
 		}
 	}
 
 	file, err := fileutil.OpenOrCreateFile(fileName)
 	if err != nil {
-		gologger.Fatal().Msgf("Could not open/create output file '%s': %s\n", fileName, err)
-		return
+		return fmt.Errorf("could not open/create output file '%s': %w", fileName, err)
 	}
 	defer func() {
-		_ = file.Close()
+		if closeErr := file.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("could not close output file '%s': %w", fileName, closeErr)
+		}
 	}()
 
 	info := map[string]interface{}{
@@ -1781,19 +1770,13 @@ func logFilteredErrorPage(fileName, url string) {
 
 	data, err := json.Marshal(info)
 	if err != nil {
-		fmt.Println("Failed to marshal JSON:", err)
-		return
+		return fmt.Errorf("could not marshal filtered error page: %w", err)
 	}
 
-	if _, err := file.Write(data); err != nil {
-		gologger.Fatal().Msgf("Failed to write to '%s': %s\n", fileName, err)
-		return
+	if _, err := file.Write(append(data, '\n')); err != nil {
+		return fmt.Errorf("could not write output file '%s': %w", fileName, err)
 	}
-
-	if _, err := file.WriteString("\n"); err != nil {
-		gologger.Fatal().Msgf("Failed to write newline to '%s': %s\n", fileName, err)
-		return
-	}
+	return nil
 }
 
 func openOrCreateFile(resume bool, filename string) *os.File {
@@ -1808,6 +1791,32 @@ func openOrCreateFile(resume bool, filename string) *os.File {
 		gologger.Fatal().Msgf("Could not open/create output file '%s': %s\n", filename, err)
 	}
 	return f
+}
+
+func (r *Runner) writeOutput(file **os.File, data string) {
+	if *file == nil {
+		return
+	}
+	if _, err := (*file).WriteString(data); err != nil {
+		r.setOutputError(fmt.Errorf("could not write output file '%s': %w", (*file).Name(), err))
+		*file = nil
+	}
+}
+
+func (r *Runner) closeOutput(file *os.File) {
+	if err := file.Close(); err != nil {
+		r.setOutputError(fmt.Errorf("could not close output file '%s': %w", file.Name(), err))
+	}
+}
+
+func writeResultFile(dir, path string, data []byte) error {
+	if err := fileutil.CreateFolder(dir); err != nil {
+		return fmt.Errorf("could not create directory '%s': %w", dir, err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		return fmt.Errorf("could not write file '%s': %w", path, err)
+	}
+	return nil
 }
 
 func (r *Runner) GetScanOpts() ScanOptions {
@@ -1829,10 +1838,17 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
+	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
+		if r.Err() != nil {
+			return
+		}
 		wg.Add()
 		go func() {
 			defer wg.Done()
+			if r.Err() != nil {
+				return
+			}
 			work()
 		}()
 	}, hp, protocol, scanopts, output)
@@ -1851,6 +1867,9 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 		if len(customport.Ports) == 0 {
 			for _, method := range scanopts.Methods {
 				for _, prot := range protocols {
+					if r.Err() != nil {
+						continue
+					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					run(func() {
@@ -1881,6 +1900,9 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 			}
 			for _, wantedProtocol := range wantedProtocols {
 				for _, method := range scanopts.Methods {
+					if r.Err() != nil {
+						continue
+					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					target := target
