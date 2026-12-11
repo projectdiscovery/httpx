@@ -5,7 +5,6 @@ go 1.27.4
 require (
 	github.com/PuerkitoBio/goquery v1.14.0
 	github.com/corona10/goimagehash v1.1.0
-	github.com/dop251/goja v0.0.0-20260311135729-065cd970411c
 	github.com/dustin/go-humanize v1.1.0
 	github.com/go-faker/faker/v4 v4.12.1
 	github.com/go-sql-driver/mysql v1.11.0
@@ -13,7 +12,6 @@ require (
 	github.com/gocarina/gocsv v0.0.0-20240520201108-78e41c74b4b1
 	github.com/happyhackingspace/dit v0.0.36
 	github.com/hbakhtiyor/strsim v0.0.0-20190107154042-4d2bbb273edf
-	github.com/hdm/jarm-go v0.0.8
 	github.com/julienschmidt/httprouter v1.3.0
 	github.com/lib/pq v1.12.3
 	github.com/logrusorgru/aurora v2.0.3+incompatible
@@ -30,9 +28,11 @@ require (
 	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c
 	github.com/projectdiscovery/goconfig v0.0.3
 	github.com/projectdiscovery/goflags v0.2.4
+	github.com/projectdiscovery/goja v0.0.0-20261209214201-1bd432ee394c
 	github.com/projectdiscovery/gologger v1.1.78
 	github.com/projectdiscovery/govaluate v0.0.0-20261208164851-3660bd5ec956
 	github.com/projectdiscovery/hmap v0.0.108
+	github.com/projectdiscovery/jarm-go v0.0.0-20261024230946-287503242a0b
 	github.com/projectdiscovery/mapcidr v1.1.97
 	github.com/projectdiscovery/networkpolicy v0.1.61
 	github.com/projectdiscovery/ratelimit v0.1.2
@@ -129,9 +129,8 @@ require (
 	github.com/projectdiscovery/blackrock v0.0.4 // indirect
 	github.com/projectdiscovery/freeport v0.0.8 // indirect
 	github.com/projectdiscovery/gostruct v0.0.2 // indirect
-	github.com/projectdiscovery/jarm-go v0.0.0-20260910160638-430e2bae86f6 // indirect
 	github.com/projectdiscovery/machineid v0.0.0-20250715113114-c77eb3567582 // indirect
-	github.com/projectdiscovery/retryabledns v1.0.121 // indirect
+	github.com/projectdiscovery/retryabledns v1.0.122 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d // indirect

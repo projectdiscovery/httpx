@@ -9,8 +9,8 @@ import (
 	"unicode"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/dop251/goja/ast"
-	"github.com/dop251/goja/parser"
+	"github.com/projectdiscovery/goja/ast"
+	"github.com/projectdiscovery/goja/parser"
 	mapsutil "github.com/projectdiscovery/utils/maps"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 	"github.com/weppos/publicsuffix-go/publicsuffix"
