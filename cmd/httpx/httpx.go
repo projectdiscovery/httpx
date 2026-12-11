@@ -41,7 +41,10 @@ func main() {
 
 	// validation for local results file upload
 	if options.AssetFileUpload != "" {
-		_ = setupOptionalAssetUpload(options)
+		writer := setupOptionalAssetUpload(options)
+		if writer == nil || options.OnResult == nil {
+			gologger.Fatal().Msgf("Could not setup UI dashboard upload\n")
+		}
 		file, err := os.Open(options.AssetFileUpload)
 		if err != nil {
 			gologger.Fatal().Msgf("Could not open file: %s\n", err)
@@ -56,9 +59,13 @@ func main() {
 			if err != nil {
 				gologger.Fatal().Msgf("Could not decode jsonl file: %s\n", err)
 			}
-			options.OnResult(r)
+			if options.OnResult != nil {
+				options.OnResult(r)
+			}
 		}
-		options.OnClose()
+		if options.OnClose != nil {
+			options.OnClose()
+		}
 		return
 	}
 
@@ -109,7 +116,7 @@ func main() {
 func setupOptionalAssetUpload(opts *runner.Options) *pdcp.UploadWriter {
 	var mustEnable bool
 	// enable on multiple conditions
-	if opts.AssetUpload || opts.AssetID != "" || opts.AssetName != "" || pdcp.EnableCloudUpload {
+	if opts.AssetUpload || opts.AssetID != "" || opts.AssetName != "" || opts.AssetFileUpload != "" || pdcp.EnableCloudUpload {
 		mustEnable = true
 	}
 	a := aurora.NewAurora(!opts.NoColor)
@@ -136,6 +143,7 @@ func setupOptionalAssetUpload(opts *runner.Options) *pdcp.UploadWriter {
 	}
 	if writer == nil {
 		gologger.Error().Msgf("something went wrong, could not setup UI dashboard")
+		return nil
 	}
 	opts.OnResult = writer.GetWriterCallback()
 	opts.OnClose = func() {
