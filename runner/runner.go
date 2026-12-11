@@ -2130,7 +2130,7 @@ retry:
 	// We set content-length even if zero to allow net/http to follow 307/308 redirects (it fails on unknown size)
 	if scanopts.RequestBody != "" {
 		req.ContentLength = int64(len(scanopts.RequestBody))
-		req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
+		req.Body = httpx.StringBody(scanopts.RequestBody)
 	} else {
 		req.ContentLength = 0
 		req.Body = nil
@@ -2171,7 +2171,7 @@ retry:
 		// hp.Do consumed req.Body, so restore it before dumping
 		if scanopts.RequestBody != "" {
 			req.ContentLength = int64(len(scanopts.RequestBody))
-			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
+			req.Body = httpx.StringBody(scanopts.RequestBody)
 		}
 		dumpHeaders, dumpBody, errDump := httpx.FrameUnsafeBody(req.Header, req.Body)
 		if errDump != nil {
