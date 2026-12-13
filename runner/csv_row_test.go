@@ -80,6 +80,11 @@ func csvEquivalenceCases() map[string]Result {
 			BodyPreview:        "preview",
 			WordPress:          &WordPressInfo{Plugins: []string{"akismet", "jetpack"}, Themes: []string{"twentytwentyfour"}},
 			StoredResponsePath: "/tmp/out/response/example.com/abc.txt",
+			// The json-encoded columns: a struct slice, bytes and a non-nil
+			// struct, so those paths are compared with gocsv too.
+			LinkRequest:     []NetworkRequest{{Method: "GET", URL: "https://example.com/next"}},
+			CPE:             []CPEInfo{{CPE: "cpe:/a:nginx:nginx"}},
+			ScreenshotBytes: []byte("png bytes"),
 		},
 		"nil slices and maps": {
 			URL:              "https://example.com/",
@@ -159,15 +164,6 @@ func TestCSVRowMatchesGocsv(t *testing.T) {
 
 func TestCSVHeaderMatchesGocsv(t *testing.T) {
 	require.Equal(t, legacyCSVHeader(), Result{}.CSVHeader())
-}
-
-func BenchmarkCSVRowOnePass(b *testing.B) {
-	result := benchmarkResult()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = result.csvRow()
-	}
 }
 
 func BenchmarkCSVRowLegacy(b *testing.B) {

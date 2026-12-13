@@ -118,7 +118,11 @@ func csvCell(value reflect.Value) (string, error) {
 	}
 
 	switch value.Kind() {
-	case reflect.Slice, reflect.Map:
+	case reflect.Map:
+		// gocsv has no case for a map and writes an empty cell, so a map column
+		// added later keeps the same bytes here.
+		return "", nil
+	case reflect.Slice:
 		// json.Marshal writes "null" for a nil one, and most results leave
 		// most of these empty, so the common case skips the marshalling.
 		if value.IsNil() {
@@ -136,9 +140,9 @@ func csvCell(value reflect.Value) (string, error) {
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return strconv.FormatUint(value.Uint(), 10), nil
 	case reflect.Float32:
-		return strconv.FormatFloat(value.Float(), 'g', -1, 32), nil
+		return strconv.FormatFloat(value.Float(), 'f', -1, 32), nil
 	case reflect.Float64:
-		return strconv.FormatFloat(value.Float(), 'g', -1, 64), nil
+		return strconv.FormatFloat(value.Float(), 'f', -1, 64), nil
 	}
 
 	if !value.CanInterface() {
