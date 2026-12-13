@@ -1838,13 +1838,45 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
+	// A host counts as done when the probes it dispatched have finished, not when
+	// they are handed to the work pool: with a rate limit the pool takes a host's
+	// probes long before they are sent, so the progress line used to read 100%
+	// while most of the scan had not started.
+	var (
+		mu          sync.Mutex
+		outstanding int
+		dispatching = true
+		counted     bool
+	)
+	countHostLocked := func() {
+		if counted {
+			return
+		}
+		counted = true
+		if r.options.ShowStatistics {
+			r.stats.IncrementCounter("hosts", 1)
+		}
+	}
+	finished := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		outstanding--
+		if outstanding == 0 && !dispatching {
+			countHostLocked()
+		}
+	}
+
 	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
 		if r.Err() != nil {
 			return
 		}
+		mu.Lock()
+		outstanding++
+		mu.Unlock()
 		wg.Add()
 		go func() {
+			defer finished()
 			defer wg.Done()
 			if r.Err() != nil {
 				return
@@ -1852,6 +1884,14 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 			work()
 		}()
 	}, hp, protocol, scanopts, output)
+
+	mu.Lock()
+	dispatching = false
+	if outstanding == 0 {
+		// a host that dispatched nothing, such as one a filter skipped, is done
+		countHostLocked()
+	}
+	mu.Unlock()
 }
 
 // processWith probes line, handing each probe to run: the work pool runs it in
@@ -1921,9 +1961,6 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					})
 				}
 			}
-		}
-		if r.options.ShowStatistics {
-			r.stats.IncrementCounter("hosts", 1)
 		}
 	}
 }
