@@ -737,6 +737,16 @@ func (r *Runner) duplicate(result *Result) bool {
 	return false
 }
 
+// isTimeoutError reports whether err is a timeout rather than a refusal or a
+// protocol error: a peer that answered nothing at all is not asked again.
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[string]any {
 	kb := map[string]any{"pHash": pHash}
 	if r.ditClassifier == nil {
@@ -2058,6 +2068,18 @@ func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, 
 		protocol = determineMostLikelySchemeOrder(target.Host)
 	}
 	retried := false
+	// A host whose scheme is unknown is tried first with the scheme that is most
+	// likely for it, and the other one follows when that fails, so the first
+	// attempt is speculative: a connection that accepts and then never answers
+	// would hold the whole -timeout before the fallback even starts. The
+	// speculative attempt gets half of it, and the guessed scheme keeps its full
+	// -timeout for the retry below, so a host that answers late is not lost.
+	guessedProtocol := protocol
+	guessedHost := target.Host
+	probeDeadline := time.Duration(r.options.Timeout) * time.Second / 2
+	probeCut := false
+	guessedRetried := false
+	attempt := 0
 	tlsUpgraded := false
 	// The plaintext attempt is kept until an HTTPS one has actually succeeded.
 	// URL is cloned because the retry rewrites its scheme in place, while the
@@ -2103,7 +2125,19 @@ retry:
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
 	}
 	var req *retryablehttp.Request
+	attempt++
 	ctx := httpx.WithHost(context.Background(), URL.Hostname(), target.CustomIP)
+	var probeCtx context.Context
+	// only the first attempt is speculative: a scheme retry, a 400 upgrade and
+	// the retry of the guessed scheme all get the full -timeout
+	if attempt == 1 && origProtocol == httpx.HTTPorHTTPS && probeDeadline > 0 {
+		var cancelProbe context.CancelFunc
+		probeCtx, cancelProbe = context.WithTimeout(ctx, probeDeadline)
+		// the request is still dumped and re-read after Do returns, so the
+		// attempt's context is released at the end of the probe, not here
+		defer cancelProbe()
+		ctx = probeCtx
+	}
 	req, err = hp.NewRequestWithContext(ctx, method, URL.String())
 	if err != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: err}
@@ -2167,6 +2201,9 @@ retry:
 		req.Header.Add("Connection", "close")
 	}
 	resp, err := hp.Do(req, httpx.UnsafeOptions{})
+	if probeCtx != nil && probeCtx.Err() == context.DeadlineExceeded {
+		probeCut = true
+	}
 	if r.options.ShowStatistics {
 		r.stats.IncrementCounter("requests", 1)
 	}
@@ -2188,6 +2225,44 @@ retry:
 		tlsUpgraded = true
 		goto retry
 	}
+	// A scheme that failed is retried before anything is built from this
+	// attempt: its context is spent by then, and dumping the request fails.
+	if err != nil {
+		if !retried && origProtocol == httpx.HTTPorHTTPS {
+			// switch protocol and adjust port accordingly
+			if protocol == httpx.HTTPS {
+				protocol = httpx.HTTP
+				// if port is 443 (default HTTPS), switch to 80 (default HTTP)
+				if URL.Port() == "443" {
+					URL.UpdatePort("80")
+					target.Host = net.JoinHostPort(URL.Hostname(), "80")
+				}
+			} else {
+				protocol = httpx.HTTPS
+				// if port is 80 (default HTTP), switch to 443 (default HTTPS)
+				if URL.Port() == "80" {
+					URL.UpdatePort("443")
+					target.Host = net.JoinHostPort(URL.Hostname(), "443")
+				}
+			}
+			retried = true
+			goto retry
+		}
+
+		// The speculative attempt was cut at its deadline and the fallback found
+		// nothing listening on that scheme: a host whose handshake is only slower
+		// than the deadline is not a host that does not answer, so the guessed
+		// scheme gets the full -timeout before it is given up. A fallback that
+		// timed out as well means nothing answers, and the guessed scheme is not
+		// asked again.
+		if probeCut && !guessedRetried && !isTimeoutError(err) {
+			protocol = guessedProtocol
+			target.Host = guessedHost
+			guessedRetried = true
+			goto retry
+		}
+	}
+
 	var requestDump []byte
 	if scanopts.Unsafe {
 		// hp.Do consumed req.Body, so restore it before dumping
@@ -2218,7 +2293,14 @@ retry:
 			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
 		}
 		var errDump error
-		requestDump, errDump = httputil.DumpRequestOut(req.Request, true)
+		// The dump is of the request as it was sent, which does not depend on its
+		// context: a speculative attempt's context is spent by the time a later
+		// attempt restores the request it kept.
+		dumpReq := req.Request
+		if dumpReq.Context().Err() != nil {
+			dumpReq = dumpReq.Clone(context.Background())
+		}
+		requestDump, errDump = httputil.DumpRequestOut(dumpReq, true)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
 		}
@@ -2295,27 +2377,6 @@ retry:
 		errString = err.Error()
 		splitErr := strings.Split(errString, ":")
 		errString = strings.TrimSpace(splitErr[len(splitErr)-1])
-
-		if !retried && origProtocol == httpx.HTTPorHTTPS {
-			// switch protocol and adjust port accordingly
-			if protocol == httpx.HTTPS {
-				protocol = httpx.HTTP
-				// if port is 443 (default HTTPS), switch to 80 (default HTTP)
-				if URL.Port() == "443" {
-					URL.UpdatePort("80")
-					target.Host = net.JoinHostPort(URL.Hostname(), "80")
-				}
-			} else {
-				protocol = httpx.HTTPS
-				// if port is 80 (default HTTP), switch to 443 (default HTTPS)
-				if URL.Port() == "80" {
-					URL.UpdatePort("443")
-					target.Host = net.JoinHostPort(URL.Hostname(), "443")
-				}
-			}
-			retried = true
-			goto retry
-		}
 
 		// mark the host:port as failed to avoid further checks
 		if r.options.HostMaxErrors >= 0 {
