@@ -1,11 +1,14 @@
 package httpx
 
 import (
+	"bufio"
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,10 +41,21 @@ func TestRawResponseIsHeadersPlusBody(t *testing.T) {
 			resp := doLocal(t, newLocalHTTPX(t), srv.URL)
 
 			require.Equal(t, body, resp.Data, "the body must be read whole")
-			require.Equal(t, resp.RawHeaders+string(body), resp.Raw,
-				"the raw response must be the headers followed by the body")
 			require.Equal(t, resp.RawHeaders, resp.Raw[:len(resp.RawHeaders)],
 				"the raw response must start with the dumped headers")
+			if test.sized {
+				require.Equal(t, resp.RawHeaders+string(body), resp.Raw,
+					"the raw response must be the headers followed by the body")
+			} else {
+				// a chunked response keeps its framing: the raw response is one a
+				// reader parses back to the same body
+				require.Contains(t, resp.RawHeaders, "Transfer-Encoding: chunked")
+				parsed, err := http.ReadResponse(bufio.NewReader(strings.NewReader(resp.Raw)), nil)
+				require.NoError(t, err, "the raw response must be a parsable response")
+				parsedBody, err := io.ReadAll(parsed.Body)
+				require.NoError(t, err)
+				require.Equal(t, body, parsedBody)
+			}
 		})
 	}
 }
@@ -142,6 +156,36 @@ func TestDoCopiesTheBodyOnce(t *testing.T) {
 	require.Less(t, perByte, float64(3),
 		"each body byte allocated %.1f bytes (%d for %d, %d for %d): the body is copied more than the two times a single read costs",
 		perByte, smallAlloc, small, largeAlloc, large)
+}
+
+// TestHeadResponseReservesNoBody guards a HEAD response from reserving the
+// length it announces: it carries no body, so the reservation is wasted.
+func TestHeadResponseReservesNoBody(t *testing.T) {
+	require.Zero(t, bodySizeHint(http.MethodHead, 8<<20))
+	require.Equal(t, int64(4096), bodySizeHint(http.MethodGet, 4096))
+}
+
+// TestTruncatedChunkedBodyKeepsTheBytes covers a chunked response the server
+// closes before its last chunk: the bytes it did send are still a response, as
+// they were when the whole response was dumped before being read.
+func TestTruncatedChunkedBodyKeepsTheBytes(t *testing.T) {
+	const sent = "hello world"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+		_, _ = buf.WriteString(strconv.FormatInt(int64(len(sent)), 16) + "\r\n" + sent + "\r\n")
+		require.NoError(t, buf.Flush())
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	ht := newLocalHTTPX(t)
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err, "the bytes the server sent are a response")
+	require.Equal(t, sent, string(resp.Data))
 }
 
 func BenchmarkDoResponseBody(b *testing.B) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -419,7 +421,7 @@ get_response:
 	}
 	var respbody []byte
 	if !shouldSkipBodyRead {
-		respbody, err = readResponseBody(httpresp.Body, httpresp.ContentLength, h.Options.MaxResponseBodySizeToRead)
+		respbody, err = readResponseBody(httpresp.Body, bodySizeHint(req.Method, httpresp.ContentLength), h.Options.MaxResponseBodySizeToRead)
 		if err != nil {
 			if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
 				shouldIgnoreErrors = true
@@ -434,13 +436,20 @@ get_response:
 				_ = httpresp.Body.Close()
 				goto get_response
 			}
-			if !shouldIgnoreBodyErrors {
+			// A body that ends before its framing does, such as a chunked one
+			// closed before the last chunk, still carries everything the server
+			// sent. The full dump kept those bytes and the response with them.
+			if len(respbody) > 0 && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				gologger.Debug().Msgf("Read %d bytes of a response that ended early: %s\n", len(respbody), err)
+				err = nil
+			}
+			if err != nil && !shouldIgnoreBodyErrors {
 				return nil, err
 			}
 		}
 	}
 	resp.RawHeaders = string(headers)
-	resp.Raw = buildRawResponse(headers, respbody)
+	resp.Raw = buildRawResponse(headers, respbody, isChunked(httpresp))
 
 	closeErr := httpresp.Body.Close()
 	if closeErr != nil && !shouldIgnoreBodyErrors {
@@ -550,6 +559,16 @@ func dumpResponseHeaders(resp *http.Response) ([]byte, error) {
 	return httputil.DumpResponse(resp, false)
 }
 
+// bodySizeHint returns the length to reserve for the body of a response, which
+// is the advertised one except for a HEAD response: it carries no body, so
+// reserving the announced length would hold it for nothing.
+func bodySizeHint(method string, contentLength int64) int64 {
+	if method == http.MethodHead {
+		return 0
+	}
+	return contentLength
+}
+
 // readResponseBody reads body into a buffer reserved from the advertised length
 // when there is one: bytes.Buffer.ReadFrom doubles the buffer as it grows, so a
 // body of a known length costs up to twice its size without it. maxSize is the
@@ -571,14 +590,45 @@ func readResponseBody(body io.Reader, size, maxSize int64) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
+// isChunked reports whether resp announced chunked framing, which its raw dump
+// has to keep: the headers say chunked, so the body that follows is framed that
+// way rather than appended as plain bytes.
+func isChunked(resp *http.Response) bool {
+	return slices.Contains(resp.TransferEncoding, "chunked")
+}
+
 // buildRawResponse assembles the response as it was received: the dumped headers
 // followed by the body, the bytes the full-response dump wrote.
-func buildRawResponse(headers, body []byte) string {
+func buildRawResponse(headers, body []byte, chunked bool) string {
 	var raw strings.Builder
-	raw.Grow(len(headers) + len(body))
+	raw.Grow(len(headers) + len(body) + chunkOverhead(len(body)))
 	raw.Write(headers)
-	raw.Write(body)
+	if !chunked {
+		raw.Write(body)
+		return raw.String()
+	}
+	// the chunk size of each frame is not part of the framing a reader needs,
+	// so the body is framed in io.Copy sized chunks like the dump did
+	for len(body) > 0 {
+		n := min(len(body), rawChunkSize)
+		raw.WriteString(strconv.FormatInt(int64(n), 16))
+		raw.WriteString("\r\n")
+		raw.Write(body[:n])
+		raw.WriteString("\r\n")
+		body = body[n:]
+	}
+	raw.WriteString("0\r\n\r\n")
 	return raw.String()
+}
+
+// rawChunkSize is the chunk size the full-response dump used, io.Copy's buffer.
+const rawChunkSize = 32 * 1024
+
+// chunkOverhead is an upper bound on the framing chunked adds to a body of size
+// bytes: a size line and a terminator per chunk, plus the last chunk.
+func chunkOverhead(size int) int {
+	chunks := size/rawChunkSize + 1
+	return chunks*10 + 5
 }
 
 // RequestOverride contains the URI path to override the request
