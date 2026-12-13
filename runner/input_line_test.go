@@ -103,3 +103,34 @@ func TestInputLineAtTheLimitIsRead(t *testing.T) {
 	require.NoError(t, err, "a line of exactly the limit must be read")
 	require.Equal(t, 1, numTargets)
 }
+
+// TestStreamedInputErrorReachesTheCaller covers a streamed input that ends at a
+// read error: the targets behind the unreadable line are never scanned, so the
+// run cannot end as a success. The error used to be logged alone, which -silent
+// hides, and the exit status stayed 0.
+func TestStreamedInputErrorReachesTheCaller(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+
+	inputFile := filepath.Join(t.TempDir(), "targets.txt")
+	content := srv.URL + "/first\n" + strings.Repeat("a", 2<<20) + "\n" + srv.URL + "/third\n"
+	require.NoError(t, os.WriteFile(inputFile, []byte(content), 0o600))
+
+	r, err := New(&Options{
+		Threads:   1,
+		RateLimit: 100,
+		Timeout:   5,
+		Methods:   http.MethodGet,
+		Delay:     -1,
+		Stream:    true,
+		InputFile: inputFile,
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	r.RunEnumeration()
+
+	err = r.InputErr()
+	require.Error(t, err, "a streamed input that ended at a read error must be reported")
+	require.Contains(t, err.Error(), inputFile)
+}

@@ -106,6 +106,13 @@ func main() {
 
 	httpxRunner.Close()
 
+	// streamed input is read by a goroutine: an input that ended at a read error
+	// leaves targets unscanned, which -silent would otherwise hide behind a
+	// successful exit
+	if err := httpxRunner.InputErr(); err != nil {
+		gologger.Fatal().Msgf("Could not read input: %s\n", err)
+	}
+
 	if err := httpxRunner.Err(); err != nil {
 		gologger.Fatal().Msgf("Could not save results: %s\n", err)
 	}
