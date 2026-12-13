@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
 	"net/url"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -438,8 +437,10 @@ get_response:
 				goto get_response
 			}
 			// A body that ends before its framing does, such as a chunked one
-			// closed before the last chunk, still carries everything the server
-			// sent. The full dump kept those bytes and the response with them.
+			// closed before the last chunk or one cut by the client timeout,
+			// still carries everything the server sent. The full dump kept those
+			// bytes and the response with them, and a body read that stops at
+			// -timeout is what an SSE stream or a slow download looks like.
 			// A body short of an advertised Content-Length is not that: the dump
 			// failed it with "ContentLength=x with Body length y" and the
 			// response was not reported, and it keeps failing unless the
@@ -448,8 +449,7 @@ get_response:
 				int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead
 			shortOfAdvertisedLength := httpresp.ContentLength > 0 &&
 				int64(len(respbody)) < httpresp.ContentLength && !bodyCapped
-			if len(respbody) > 0 && !shortOfAdvertisedLength &&
-				!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			if len(respbody) > 0 && !shortOfAdvertisedLength {
 				gologger.Debug().Msgf("Read %d bytes of a response that ended early: %s\n", len(respbody), err)
 				err = nil
 			}
@@ -560,9 +560,10 @@ get_response:
 }
 
 // maxPreallocSize bounds the buffer a response body reserves up front from the
-// length the server advertised, so a server that advertises a huge body cannot
-// make the client reserve it before sending a byte.
-const maxPreallocSize = 8 << 20
+// length the server advertised: a server that advertises a huge body can still
+// make the client reserve this much before it sends a byte, so it is kept to a
+// size that covers typical pages. A larger body grows the buffer as it arrives.
+const maxPreallocSize = 1 << 20
 
 // dumpResponseHeaders returns the status line and headers of resp, in the form
 // a raw response dump starts with.
@@ -640,11 +641,7 @@ func buildRawResponse(headers, body []byte, chunked bool, trailer http.Header) s
 	}
 	raw.WriteString("0\r\n")
 	// the trailer values follow the last chunk, where the dump wrote them
-	keys := make([]string, 0, len(trailer))
-	for key := range trailer {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(trailer))
 	for _, key := range keys {
 		for _, value := range trailer[key] {
 			raw.WriteString(key)
@@ -660,7 +657,7 @@ func buildRawResponse(headers, body []byte, chunked bool, trailer http.Header) s
 // chunkOverhead is an upper bound on the framing chunked adds to a body of size
 // bytes: its size line, the terminator around it and the last chunk.
 func chunkOverhead(size int) int {
-	return len(strconv.FormatInt(int64(size), 16)) + 2 + 5
+	return len(strconv.FormatInt(int64(size), 16)) + 2 + 2 + 5
 }
 
 // withTrailerDeclaration returns the dumped headers with the Trailer header
@@ -671,11 +668,7 @@ func withTrailerDeclaration(headers []byte, trailer http.Header) []byte {
 	if len(trailer) == 0 {
 		return headers
 	}
-	keys := make([]string, 0, len(trailer))
-	for key := range trailer {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(trailer))
 	line := "Trailer: " + strings.Join(keys, ",") + "\r\n"
 
 	text := string(headers)

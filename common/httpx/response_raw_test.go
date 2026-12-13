@@ -361,3 +361,37 @@ func TestUndeclaredTrailerIsDeclaredAfterTransferEncoding(t *testing.T) {
 	resp := doLocal(t, newLocalHTTPX(t), srv.URL)
 	require.Contains(t, resp.Raw, "Transfer-Encoding: chunked\r\nTrailer: X-T\r\nContent-Type: text/plain")
 }
+
+// TestBodyCutByTheClientTimeoutKeepsItsBytes covers a body that stops at the
+// client's timeout: an SSE stream or a slow chunked download that runs past
+// -timeout. The bytes the server sent before the deadline are a response, which
+// is what the full dump returned for a chunked or close-delimited body.
+func TestBodyCutByTheClientTimeoutKeepsItsBytes(t *testing.T) {
+	const sent = "data: hello\n\n"
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		_, _ = buf.WriteString(strconv.FormatInt(int64(len(sent)), 16) + "\r\n" + sent + "\r\n")
+		require.NoError(t, buf.Flush())
+		// hold the stream open, so the client's timeout is what ends the read
+		<-release
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 300 * time.Millisecond
+	options.RetryMax = 0
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err, "a body cut by the client timeout is a response, not an error")
+	require.Equal(t, sent, string(resp.Data), "the bytes the server sent before the timeout are kept")
+}
