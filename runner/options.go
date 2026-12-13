@@ -44,6 +44,9 @@ const (
 	// 64 KiB ended the input at a long line without a word, and everything after
 	// it was never scanned.
 	maxInputLineSize = 1 << 20
+	// lineTerminatorRoom keeps a line of exactly maxInputLineSize readable: the
+	// scanner's limit counts the line terminator as well
+	lineTerminatorRoom = 2
 
 	two                    = 2
 	defaultThreads         = 50

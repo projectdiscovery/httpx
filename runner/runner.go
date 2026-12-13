@@ -916,7 +916,7 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 		}
 		if r.readsStdin() {
-			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin), fileutil.WithBufferSize(maxInputLineSize)) {
+			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin), fileutil.WithBufferSize(maxInputLineSize+lineTerminatorRoom)) {
 				if err != nil {
 					gologger.Error().Msgf("Could not read input from stdin: %s\n", err)
 					return
@@ -932,7 +932,7 @@ func (r *Runner) streamInput() (chan string, error) {
 
 func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 	scanner := bufio.NewScanner(decodeInput(finput))
-	scanner.Buffer(make([]byte, 64*1024), maxInputLineSize)
+	scanner.Buffer(make([]byte, 64*1024), maxInputLineSize+lineTerminatorRoom)
 	for scanner.Scan() {
 		target, ok := r.readInputLine(scanner.Text())
 		if !ok {
@@ -977,7 +977,7 @@ func inputFileLines(name string) iter.Seq2[string, error] {
 			return
 		}
 		defer f.Close() //nolint:errcheck
-		for line, err := range fileutil.LinesReader(decodeInput(f), fileutil.WithBufferSize(maxInputLineSize)) {
+		for line, err := range fileutil.LinesReader(decodeInput(f), fileutil.WithBufferSize(maxInputLineSize+lineTerminatorRoom)) {
 			if !yield(line, err) {
 				return
 			}

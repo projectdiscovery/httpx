@@ -79,3 +79,27 @@ func TestInputLineOverTheLimitIsReported(t *testing.T) {
 	_, err = r.loadAndCloseFile(f)
 	require.Error(t, err, "a line over the limit must be reported")
 }
+
+// TestInputLineAtTheLimitIsRead covers the boundary: a line of exactly
+// maxInputLineSize bytes, terminator included in the scanner's limit.
+func TestInputLineAtTheLimitIsRead(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+
+	prefix := srv.URL + "/"
+	target := prefix + strings.Repeat("a", maxInputLineSize-len(prefix))
+	require.Len(t, target, maxInputLineSize)
+
+	path := filepath.Join(t.TempDir(), "targets.txt")
+	require.NoError(t, os.WriteFile(path, []byte(target+"\n"), 0o600))
+	f, err := os.Open(path)
+	require.NoError(t, err)
+
+	r, err := New(&Options{Threads: 1, RateLimit: 10, Timeout: 5, Methods: http.MethodGet, Delay: -1})
+	require.NoError(t, err)
+	defer r.Close()
+
+	numTargets, err := r.loadAndCloseFile(f)
+	require.NoError(t, err, "a line of exactly the limit must be read")
+	require.Equal(t, 1, numTargets)
+}
