@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -439,7 +440,15 @@ get_response:
 			// A body that ends before its framing does, such as a chunked one
 			// closed before the last chunk, still carries everything the server
 			// sent. The full dump kept those bytes and the response with them.
-			if len(respbody) > 0 && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			// A body short of an advertised Content-Length is not that: the dump
+			// failed it with "ContentLength=x with Body length y" and the
+			// response was not reported, and it keeps failing unless the
+			// configured cap is what cut the body.
+			shortOfAdvertisedLength := httpresp.ContentLength > 0 &&
+				int64(len(respbody)) < httpresp.ContentLength &&
+				!(h.Options.MaxResponseBodySizeToRead > 0 && int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead)
+			if len(respbody) > 0 && !shortOfAdvertisedLength &&
+				!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				gologger.Debug().Msgf("Read %d bytes of a response that ended early: %s\n", len(respbody), err)
 				err = nil
 			}
@@ -449,7 +458,11 @@ get_response:
 		}
 	}
 	resp.RawHeaders = string(headers)
-	resp.Raw = buildRawResponse(headers, respbody, isChunked(httpresp))
+	// a response that carries no body section, a HEAD one above all, is its
+	// headers alone: the dump wrote no framing for it, and chunk framing added
+	// to it would be bytes the server never sent
+	noBodySection := shouldSkipBodyRead || req.Method == http.MethodHead
+	resp.Raw = buildRawResponse(headers, respbody, isChunked(httpresp) && !noBodySection, httpresp.Trailer)
 
 	closeErr := httpresp.Body.Close()
 	if closeErr != nil && !shouldIgnoreBodyErrors {
@@ -598,8 +611,9 @@ func isChunked(resp *http.Response) bool {
 }
 
 // buildRawResponse assembles the response as it was received: the dumped headers
-// followed by the body, the bytes the full-response dump wrote.
-func buildRawResponse(headers, body []byte, chunked bool) string {
+// followed by the body, the bytes the full-response dump wrote, the trailer
+// values after the last chunk of a chunked one.
+func buildRawResponse(headers, body []byte, chunked bool, trailer http.Header) string {
 	var raw strings.Builder
 	raw.Grow(len(headers) + len(body) + chunkOverhead(len(body)))
 	raw.Write(headers)
@@ -617,7 +631,22 @@ func buildRawResponse(headers, body []byte, chunked bool) string {
 		raw.WriteString("\r\n")
 		body = body[n:]
 	}
-	raw.WriteString("0\r\n\r\n")
+	raw.WriteString("0\r\n")
+	// the trailer values follow the last chunk, where the dump wrote them
+	keys := make([]string, 0, len(trailer))
+	for key := range trailer {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		for _, value := range trailer[key] {
+			raw.WriteString(key)
+			raw.WriteString(": ")
+			raw.WriteString(value)
+			raw.WriteString("\r\n")
+		}
+	}
+	raw.WriteString("\r\n")
 	return raw.String()
 }
 

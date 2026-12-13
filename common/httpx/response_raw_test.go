@@ -216,3 +216,73 @@ func BenchmarkDoResponseBody(b *testing.B) {
 		}
 	}
 }
+
+// TestShortBodyOfAdvertisedLengthIsAnError covers a response that announces a
+// Content-Length it does not send: the whole-response dump failed it with
+// "ContentLength=x with Body length y", and reading the body once does not make
+// a broken response a good one.
+func TestShortBodyOfAdvertisedLengthIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 20\r\n\r\nhello")
+		require.NoError(t, buf.Flush())
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	ht := newLocalHTTPX(t)
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	_, err = ht.Do(req, UnsafeOptions{})
+	require.Error(t, err, "a body shorter than its Content-Length must not be reported as a response")
+}
+
+// TestHeadChunkedResponseHasNoBodySection covers a HEAD response that announces
+// chunked framing: it carries no body, so its raw form is the headers the server
+// sent, without a terminating chunk the server never wrote.
+func TestHeadChunkedResponseHasNoBodySection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+		require.NoError(t, buf.Flush())
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	ht := newLocalHTTPX(t)
+	req, err := retryablehttp.NewRequest(http.MethodHead, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, resp.RawHeaders, resp.Raw, "a HEAD response is its headers alone")
+}
+
+// TestChunkedTrailerIsKept covers the trailer values a chunked response sends
+// after its last chunk: the dump wrote them, so the assembled raw response
+// keeps them and parses back to the same trailer.
+func TestChunkedTrailerIsKept(t *testing.T) {
+	const sent = "hello"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n")
+		_, _ = buf.WriteString(strconv.FormatInt(int64(len(sent)), 16) + "\r\n" + sent + "\r\n")
+		_, _ = buf.WriteString("0\r\nX-Checksum: done\r\n\r\n")
+		require.NoError(t, buf.Flush())
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	resp := doLocal(t, newLocalHTTPX(t), srv.URL)
+	require.Equal(t, sent, string(resp.Data))
+	require.Contains(t, resp.Raw, "X-Checksum: done", "the trailer values the server sent are part of the raw response")
+
+	parsed, err := http.ReadResponse(bufio.NewReader(strings.NewReader(resp.Raw)), nil)
+	require.NoError(t, err)
+	parsedBody, err := io.ReadAll(parsed.Body)
+	require.NoError(t, err)
+	require.Equal(t, sent, string(parsedBody))
+	require.Equal(t, "done", parsed.Trailer.Get("X-Checksum"))
+}
