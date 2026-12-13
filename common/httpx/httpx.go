@@ -685,9 +685,13 @@ func withTrailerDeclaration(headers []byte, trailer http.Header) []byte {
 			return []byte(text[:idx+len("\r\n")] + line + rest[end+len("\r\n"):])
 		}
 	}
-	// nothing declared: the dump added the line to the header section
-	if idx := strings.Index(text, "\r\n\r\n"); idx >= 0 {
-		return []byte(text[:idx+len("\r\n")] + line + text[idx+len("\r\n"):])
+	// nothing declared: the dump wrote the line right after Transfer-Encoding,
+	// before the headers the server sent
+	if idx := strings.Index(text, "\r\nTransfer-Encoding: "); idx >= 0 {
+		rest := text[idx+len("\r\n"):]
+		if end := strings.Index(rest, "\r\n"); end >= 0 {
+			return []byte(text[:idx+len("\r\n")] + rest[:end+len("\r\n")] + line + rest[end+len("\r\n"):])
+		}
 	}
 	return headers
 }

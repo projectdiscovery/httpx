@@ -343,3 +343,21 @@ func TestTrailerDeclarationNamesEveryTrailer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "b", parsed.Trailer.Get("X-Extra"))
 }
+
+// TestUndeclaredTrailerIsDeclaredAfterTransferEncoding covers where the dump put
+// a trailer the response did not declare: right after Transfer-Encoding, before
+// the headers the server sent, so order-sensitive matches see the same bytes.
+func TestUndeclaredTrailerIsDeclaredAfterTransferEncoding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nX-Z: 1\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+		_, _ = buf.WriteString("2\r\nhi\r\n0\r\nX-T: 9\r\n\r\n")
+		require.NoError(t, buf.Flush())
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	resp := doLocal(t, newLocalHTTPX(t), srv.URL)
+	require.Contains(t, resp.Raw, "Transfer-Encoding: chunked\r\nTrailer: X-T\r\nContent-Type: text/plain")
+}
