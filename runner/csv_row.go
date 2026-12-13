@@ -95,22 +95,25 @@ func csvField(value reflect.Value, index []int) (reflect.Value, bool) {
 // csvCell is the cell gocsv wrote for a field: native kinds as themselves, a
 // type that marshals itself as text as that text, and everything else as its
 // json, which is where a nil slice becomes "null" and a slice becomes an array.
-func csvCell(value reflect.Value) string {
+// A field that cannot be encoded fails the whole row, as it did before.
+func csvCell(value reflect.Value) (string, error) {
 	for value.Kind() == reflect.Pointer || value.Kind() == reflect.Interface {
 		if value.IsNil() {
-			return ""
+			return "", nil
 		}
 		value = value.Elem()
 	}
 	if !value.IsValid() {
-		return ""
+		return "", nil
 	}
 
 	if value.CanInterface() {
 		if marshaler, ok := value.Interface().(encoding.TextMarshaler); ok {
-			if text, err := marshaler.MarshalText(); err == nil {
-				return string(text)
+			text, err := marshaler.MarshalText()
+			if err != nil {
+				return "", err
 			}
+			return string(text), nil
 		}
 	}
 
@@ -119,33 +122,33 @@ func csvCell(value reflect.Value) string {
 		// json.Marshal writes "null" for a nil one, and most results leave
 		// most of these empty, so the common case skips the marshalling.
 		if value.IsNil() {
-			return "null"
+			return "null", nil
 		}
 	case reflect.String:
-		return value.String()
+		return value.String(), nil
 	case reflect.Bool:
 		if value.Bool() {
-			return "true"
+			return "true", nil
 		}
-		return "false"
+		return "false", nil
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return strconv.FormatInt(value.Int(), 10)
+		return strconv.FormatInt(value.Int(), 10), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return strconv.FormatUint(value.Uint(), 10)
+		return strconv.FormatUint(value.Uint(), 10), nil
 	case reflect.Float32:
-		return strconv.FormatFloat(value.Float(), 'g', -1, 32)
+		return strconv.FormatFloat(value.Float(), 'g', -1, 32), nil
 	case reflect.Float64:
-		return strconv.FormatFloat(value.Float(), 'g', -1, 64)
+		return strconv.FormatFloat(value.Float(), 'g', -1, 64), nil
 	}
 
 	if !value.CanInterface() {
-		return ""
+		return "", nil
 	}
 	encoded, err := json.Marshal(value.Interface())
 	if err != nil {
-		return ""
+		return "", err
 	}
-	return string(encoded)
+	return string(encoded), nil
 }
 
 // csvHeader is the header line of the csv output.
@@ -171,9 +174,15 @@ func (r Result) csvRow() string {
 	value := reflect.ValueOf(r)
 	for i, column := range columns {
 		if field, ok := csvField(value, column.index); ok {
+			cell, err := csvCell(field)
+			if err != nil {
+				// gocsv failed the whole row on a field it could not encode and
+				// the caller wrote nothing, so this row prints nothing.
+				return ""
+			}
 			// The csv reader the old path used turned a CRLF inside a quoted
 			// field into LF, so a preview that holds one printed that way.
-			cells[i] = strings.ReplaceAll(csvCell(field), "\r\n", "\n")
+			cells[i] = strings.ReplaceAll(cell, "\r\n", "\n")
 		}
 	}
 

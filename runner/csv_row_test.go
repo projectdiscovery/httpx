@@ -111,6 +111,10 @@ func csvEquivalenceCases() map[string]Result {
 			BodyPreview: "first\rsecond",
 			Title:       "trailing cr\r",
 		},
+		"timestamp that cannot marshal": {
+			URL:       "https://example.com/",
+			Timestamp: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
 		"formula leads": {
 			URL:                "https://example.com/",
 			Title:              "=cmd|' /C calc'!A0",
