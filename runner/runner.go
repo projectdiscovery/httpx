@@ -2851,7 +2851,6 @@ retry:
 			if r.options.OmitBody {
 				resp.Raw = resp.RawHeaders
 			}
-			responsePath = fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
 			// URL.EscapedString returns that can be used as filename
 			respRaw := resp.Raw
 			reqRaw := requestDump
@@ -2865,7 +2864,11 @@ retry:
 			data = append(data, respRaw...)
 			data = append(data, []byte("\n\n\n")...)
 			data = append(data, []byte(fullURL)...)
-			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, responsePath, data)
+			// responsePath stays empty unless the write succeeds: the output loop
+			// reads it to know the response is on disk, and a path for a file that
+			// was never written would hide the failure from it.
+			requestedPath := fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
+			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, requestedPath, data)
 			if storeErr != nil {
 				gologger.Error().Msgf("%s", storeErr)
 			} else {
