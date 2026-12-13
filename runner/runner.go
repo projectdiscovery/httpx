@@ -2127,17 +2127,6 @@ retry:
 	var req *retryablehttp.Request
 	attempt++
 	ctx := httpx.WithHost(context.Background(), URL.Hostname(), target.CustomIP)
-	var probeCtx context.Context
-	// only the first attempt is speculative: a scheme retry, a 400 upgrade and
-	// the retry of the guessed scheme all get the full -timeout
-	if attempt == 1 && origProtocol == httpx.HTTPorHTTPS && probeDeadline > 0 {
-		var cancelProbe context.CancelFunc
-		probeCtx, cancelProbe = context.WithTimeout(ctx, probeDeadline)
-		// the request is still dumped and re-read after Do returns, so the
-		// attempt's context is released at the end of the probe, not here
-		defer cancelProbe()
-		ctx = probeCtx
-	}
 	req, err = hp.NewRequestWithContext(ctx, method, URL.String())
 	if err != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: err}
@@ -2196,6 +2185,19 @@ retry:
 		r.ratelimiter.Take()
 	}
 
+	// The speculative deadline starts here, after rate-limit admission: waiting
+	// for a token is not time the probe had. Only the first attempt is
+	// speculative; a scheme retry, a 400 upgrade and the retry of the guessed
+	// scheme all get the full -timeout. Unsafe mode is left out, as its requests
+	// go through rawhttp with the full timeout and no context.
+	var probeCtx context.Context
+	if attempt == 1 && origProtocol == httpx.HTTPorHTTPS && probeDeadline > 0 && !scanopts.Unsafe {
+		var cancelProbe context.CancelFunc
+		probeCtx, cancelProbe = context.WithTimeout(ctx, probeDeadline)
+		defer cancelProbe()
+		req = req.WithContext(probeCtx)
+	}
+
 	// with rawhttp we should say to the server to close the connection, otherwise it will remain open
 	if scanopts.Unsafe {
 		req.Header.Add("Connection", "close")
@@ -2203,6 +2205,9 @@ retry:
 	resp, err := hp.Do(req, httpx.UnsafeOptions{})
 	if probeCtx != nil && probeCtx.Err() == context.DeadlineExceeded {
 		probeCut = true
+		// the dump and the virtual-host check that follow are not speculative:
+		// the request keeps a context without the deadline
+		req = req.WithContext(ctx)
 	}
 	if r.options.ShowStatistics {
 		r.stats.IncrementCounter("requests", 1)
