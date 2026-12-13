@@ -2203,10 +2203,13 @@ retry:
 		req.Header.Add("Connection", "close")
 	}
 	resp, err := hp.Do(req, httpx.UnsafeOptions{})
-	if probeCtx != nil && probeCtx.Err() == context.DeadlineExceeded {
-		probeCut = true
-		// the dump and the virtual-host check that follow are not speculative:
-		// the request keeps a context without the deadline
+	if probeCtx != nil {
+		if probeCtx.Err() == context.DeadlineExceeded {
+			probeCut = true
+		}
+		// the dump, the virtual-host check and a kept plaintext probe that
+		// follow are not speculative: the request keeps a context without the
+		// deadline, whether the attempt was cut or answered in time
 		req = req.WithContext(ctx)
 	}
 	if r.options.ShowStatistics {
