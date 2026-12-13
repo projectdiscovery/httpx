@@ -1844,6 +1844,11 @@ func writeUniqueResultFile(dir, path string, data []byte) (string, error) {
 		if err == nil {
 			_, writeErr := f.Write(data)
 			closeErr := f.Close()
+			if writeErr != nil || closeErr != nil {
+				// The file is this call's own, and it is not the response: drop it so
+				// a retry does not leave a truncated copy next to the good one.
+				_ = os.Remove(targetPath)
+			}
 			if writeErr != nil {
 				return targetPath, fmt.Errorf("could not write file '%s': %w", targetPath, writeErr)
 			}
