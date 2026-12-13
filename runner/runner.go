@@ -217,10 +217,11 @@ func New(options *Options) (*Runner, error) {
 	// A followed redirect is a request too, so it takes a rate-limit slot like
 	// the probe that led to it. The limiter is built further down, so read it
 	// when the redirect happens.
-	httpxOptions.OnRedirect = func() {
-		if runner.ratelimiter != nil {
-			runner.ratelimiter.Take()
+	httpxOptions.OnRedirect = func(ctx context.Context) error {
+		if runner.ratelimiter == nil {
+			return nil
 		}
+		return runner.ratelimiter.TakeContext(ctx)
 	}
 
 	var np *networkpolicy.NetworkPolicy
@@ -238,6 +239,12 @@ func New(options *Options) (*Runner, error) {
 	// Enables automatically tlsgrab if tlsprobe is requested
 	httpxOptions.TLSGrab = options.TLSGrab || options.TLSProbe
 	httpxOptions.Timeout = time.Duration(options.Timeout) * time.Second
+	// The redirect's slot is taken inside the request, so the client's total
+	// timeout also has to cover one limiter interval of queueing. Without the
+	// headroom a slow limiter spends the destination's timeout on the wait.
+	if options.FollowRedirects || options.FollowHostRedirects {
+		httpxOptions.Timeout += rateLimitInterval(options)
+	}
 	httpxOptions.RetryMax = options.Retries
 	httpxOptions.FollowRedirects = options.FollowRedirects
 	httpxOptions.FollowHostRedirects = options.FollowHostRedirects
@@ -3287,6 +3294,18 @@ func extractPotentialFavIconsURLs(resp []byte) (candidates []string, baseHref st
 	})
 
 	return candidates, baseHref, nil
+}
+
+// rateLimitInterval is the longest a single rate-limit slot can take to be
+// granted, which is what a followed redirect may have to wait.
+func rateLimitInterval(options *Options) time.Duration {
+	if options.RateLimitMinute > 0 {
+		return time.Minute / time.Duration(options.RateLimitMinute)
+	}
+	if options.RateLimit > 0 {
+		return time.Second / time.Duration(options.RateLimit)
+	}
+	return 0
 }
 
 // SaveResumeConfig to file

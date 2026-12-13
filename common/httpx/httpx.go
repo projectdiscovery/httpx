@@ -133,7 +133,9 @@ func New(options *Options) (*HTTPX, error) {
 
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
-				options.OnRedirect()
+				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
+					return err
+				}
 			}
 
 			httpx.keepRedirectResponse(redirectedRequest)
@@ -168,7 +170,9 @@ func New(options *Options) (*HTTPX, error) {
 
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
-				options.OnRedirect()
+				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
+					return err
+				}
 			}
 
 			httpx.keepRedirectResponse(redirectedRequest)
