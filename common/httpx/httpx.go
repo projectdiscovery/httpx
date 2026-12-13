@@ -60,8 +60,16 @@ func New(options *Options) (*HTTPX, error) {
 
 	httpx.Options.parseCustomCookies()
 
+	// The client deadline is the request timeout plus whatever queueing a
+	// followed redirect can see; the plain timeout stays what the pipeline probe
+	// and the unsafe client use.
+	clientTimeout := httpx.Options.Timeout
+	if httpx.Options.ClientTimeout > 0 {
+		clientTimeout = httpx.Options.ClientTimeout
+	}
+
 	var retryablehttpOptions = retryablehttp.DefaultOptionsSpraying
-	retryablehttpOptions.Timeout = httpx.Options.Timeout
+	retryablehttpOptions.Timeout = clientTimeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
 	retryablehttpOptions.Trace = options.Trace
 	handleHSTS := func(req *http.Request) {
@@ -235,7 +243,7 @@ func New(options *Options) (*HTTPX, error) {
 
 	httpx.client = retryablehttp.NewWithHTTPClient(&http.Client{
 		Transport:     transport,
-		Timeout:       httpx.Options.Timeout,
+		Timeout:       clientTimeout,
 		CheckRedirect: redirectFunc,
 	}, retryablehttpOptions)
 
@@ -267,7 +275,7 @@ func New(options *Options) (*HTTPX, error) {
 	}
 	httpx.client2 = &http.Client{
 		Transport: transport2,
-		Timeout:   httpx.Options.Timeout,
+		Timeout:   clientTimeout,
 	}
 
 	httpx.htmlPolicy = bluemonday.NewPolicy()

@@ -197,8 +197,12 @@ func TestRateLimitHeadroomLeavesThePlainTimeoutAlone(t *testing.T) {
 	plain := newRunner(false)
 	defer plain.Close()
 	require.Equal(t, 7*time.Second, plain.hp.Options.Timeout, "a probe without redirects got a longer timeout")
+	require.Zero(t, plain.hp.Options.ClientTimeout, "a probe without redirects got a longer client deadline")
 
 	redirecting := newRunner(true)
 	defer redirecting.Close()
-	require.Equal(t, 17*time.Second, redirecting.hp.Options.Timeout, "the redirect headroom is missing")
+	// The plain timeout is what the pipeline probe and the unsafe client read,
+	// and neither of them follows a redirect.
+	require.Equal(t, 7*time.Second, redirecting.hp.Options.Timeout, "the plain timeout grew with the headroom")
+	require.Equal(t, 17*time.Second, redirecting.hp.Options.ClientTimeout, "the redirect headroom is missing from the client deadline")
 }

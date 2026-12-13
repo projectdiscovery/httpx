@@ -242,9 +242,11 @@ func New(options *Options) (*Runner, error) {
 	// A redirect takes its slot inside the request, and the client's total
 	// timeout covers every hop of the chain, so it also has to cover the queueing
 	// of all the hops the client may follow. Without the headroom a slow limiter
-	// spends the destination's timeout on the wait.
+	// spends the destination's timeout on the wait. Only the client deadline
+	// grows: the plain timeout is what the pipeline probe and the unsafe client
+	// use, and neither follows redirects.
 	if headroom := rateLimitRedirectHeadroom(options); headroom > 0 {
-		httpxOptions.Timeout += headroom
+		httpxOptions.ClientTimeout = httpxOptions.Timeout + headroom
 	}
 	httpxOptions.RetryMax = options.Retries
 	httpxOptions.FollowRedirects = options.FollowRedirects

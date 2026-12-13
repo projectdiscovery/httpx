@@ -47,6 +47,9 @@ type Options struct {
 	ExtractCSP bool
 	// Timeout is the maximum time to wait for the request
 	Timeout time.Duration
+	// ClientTimeout is the total deadline for one request, including the
+	// queueing of every redirect it follows. Zero means Timeout.
+	ClientTimeout time.Duration
 	// RetryMax is the maximum number of retries
 	RetryMax      int
 	CustomHeaders map[string][]string
