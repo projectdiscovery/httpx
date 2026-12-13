@@ -40,6 +40,11 @@ import (
 )
 
 const (
+	// maxInputLineSize is the longest input line httpx reads. bufio's default of
+	// 64 KiB ended the input at a long line without a word, and everything after
+	// it was never scanned.
+	maxInputLineSize = 1 << 20
+
 	two                    = 2
 	defaultThreads         = 50
 	DefaultResumeFile      = "resume.cfg"

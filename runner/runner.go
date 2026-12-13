@@ -889,7 +889,11 @@ func (r *Runner) streamInput() (chan string, error) {
 				}
 			} else {
 				for item, err := range inputFileLines(r.options.InputFile) {
-					if err != nil || !sendLine(item) {
+					if err != nil {
+						gologger.Error().Msgf("Could not read input file '%s': %s\n", r.options.InputFile, err)
+						return
+					}
+					if !sendLine(item) {
 						return
 					}
 				}
@@ -901,15 +905,23 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 			for _, file := range files {
 				for item, err := range inputFileLines(file) {
-					if err != nil || !sendLine(item) {
+					if err != nil {
+						gologger.Error().Msgf("Could not read input file '%s': %s\n", file, err)
+						return
+					}
+					if !sendLine(item) {
 						return
 					}
 				}
 			}
 		}
 		if r.readsStdin() {
-			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin)) {
-				if err != nil || !sendLine(item) {
+			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin), fileutil.WithBufferSize(maxInputLineSize)) {
+				if err != nil {
+					gologger.Error().Msgf("Could not read input from stdin: %s\n", err)
+					return
+				}
+				if !sendLine(item) {
 					return
 				}
 			}
@@ -920,6 +932,7 @@ func (r *Runner) streamInput() (chan string, error) {
 
 func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 	scanner := bufio.NewScanner(decodeInput(finput))
+	scanner.Buffer(make([]byte, 64*1024), maxInputLineSize)
 	for scanner.Scan() {
 		target, ok := r.readInputLine(scanner.Text())
 		if !ok {
@@ -937,6 +950,12 @@ func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 				numTargets += 1
 			}
 		}
+	}
+	// a line longer than the buffer ends the scan: returning it keeps the rest
+	// of the input from being dropped without a word
+	if scanErr := scanner.Err(); scanErr != nil {
+		_ = finput.Close()
+		return numTargets, scanErr
 	}
 	err = finput.Close()
 	return numTargets, err
@@ -958,7 +977,7 @@ func inputFileLines(name string) iter.Seq2[string, error] {
 			return
 		}
 		defer f.Close() //nolint:errcheck
-		for line, err := range fileutil.LinesReader(decodeInput(f)) {
+		for line, err := range fileutil.LinesReader(decodeInput(f), fileutil.WithBufferSize(maxInputLineSize)) {
 			if !yield(line, err) {
 				return
 			}
