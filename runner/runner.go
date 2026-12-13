@@ -1441,7 +1441,6 @@ func (r *Runner) RunEnumeration() {
 				// unsafe results keep the path sent on the wire, which may not be RFC compliant
 				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
-				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
 				domainResponseBaseDir := filepath.Join(r.options.StoreResponseDir, "response")
 				domainScreenshotBaseDir := filepath.Join(r.options.StoreResponseDir, "screenshot")
@@ -1451,7 +1450,7 @@ func (r *Runner) RunEnumeration() {
 				var responsePath, screenshotPath, screenshotPathRel string
 				// store response
 				// A response the analyze step already stored carries its path, and
-				// storing it again wrote the same bytes a second time.
+				// storing it again would write the same bytes a second time.
 				if (r.scanopts.StoreResponse || r.scanopts.StoreChain) && resp.StoredResponsePath == "" {
 					if r.scanopts.OmitBody && resp.Response != nil {
 						resp.Raw = resp.Response.RawHeaders
@@ -1475,10 +1474,15 @@ func (r *Runner) RunEnumeration() {
 						r.setOutputError(err)
 					} else {
 						resp.StoredResponsePath = storedPath
+						// A suffixed name means an earlier response of this target
+						// already took the plain one, so the screenshot has to
+						// follow it instead of overwriting the earlier one.
+						resp.FileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
 					}
 				}
 
 				if r.scanopts.Screenshot {
+					screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 					screenshotPath = fileutilz.AbsPathOrDefault(filepath.Join(screenshotBaseDir, screenshotResponseFile))
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
 					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
@@ -1822,12 +1826,10 @@ func writeResultFile(dir, path string, data []byte) error {
 	return nil
 }
 
-// writeUniqueResultFile writes a stored response to path, or to path_1,
-// path_2 ... when an earlier response of the same target already took the name,
-// and returns the path it wrote. Two responses for one target - the same target
-// listed twice with -sd, or a repeated scan - used to overwrite each other
-// whenever a matcher or filter sent the write through the output loop, and the
-// index then pointed twice at the one file that was left.
+// writeUniqueResultFile writes data to path, or to path_1, path_2 ... when the
+// name is taken, and returns the path it wrote. It never replaces an existing
+// file, so two responses for one target (the same target listed twice with -sd,
+// or a repeated scan into the same directory) each keep their own file.
 func writeUniqueResultFile(dir, path string, data []byte) (string, error) {
 	if err := fileutil.CreateFolder(dir); err != nil {
 		return "", fmt.Errorf("could not create directory '%s': %w", dir, err)
@@ -1850,10 +1852,10 @@ func writeUniqueResultFile(dir, path string, data []byte) (string, error) {
 				_ = os.Remove(targetPath)
 			}
 			if writeErr != nil {
-				return targetPath, fmt.Errorf("could not write file '%s': %w", targetPath, writeErr)
+				return "", fmt.Errorf("could not write file '%s': %w", targetPath, writeErr)
 			}
 			if closeErr != nil {
-				return targetPath, fmt.Errorf("could not close file '%s': %w", targetPath, closeErr)
+				return "", fmt.Errorf("could not close file '%s': %w", targetPath, closeErr)
 			}
 			return targetPath, nil
 		}
