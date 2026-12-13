@@ -286,3 +286,60 @@ func TestChunkedTrailerIsKept(t *testing.T) {
 	require.Equal(t, sent, string(parsedBody))
 	require.Equal(t, "done", parsed.Trailer.Get("X-Checksum"))
 }
+
+// TestChunkedBodyIsOnePayloadChunk covers the framing the dump produced: the
+// body was rewound into a bytes.Reader, which writes itself to the chunked
+// writer in one call, so a match that spans a chunk boundary sees the body
+// whole instead of with framing inside it.
+func TestChunkedBodyIsOnePayloadChunk(t *testing.T) {
+	// one byte past a 32 KiB copy buffer, so a chunk-per-copy split would land
+	// inside the marker
+	body := strings.Repeat("x", 32764) + "BEGIN-END"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+		_, _ = buf.WriteString(strconv.FormatInt(int64(len(body)), 16) + "\r\n" + body + "\r\n0\r\n\r\n")
+		require.NoError(t, buf.Flush())
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	resp := doLocal(t, newLocalHTTPX(t), srv.URL)
+	require.Equal(t, body, string(resp.Data))
+	require.Contains(t, resp.Raw, "BEGIN-END", "the body is one payload chunk, so a match across it still lands")
+
+	parsed, err := http.ReadResponse(bufio.NewReader(strings.NewReader(resp.Raw)), nil)
+	require.NoError(t, err)
+	parsedBody, err := io.ReadAll(parsed.Body)
+	require.NoError(t, err)
+	require.Equal(t, body, string(parsedBody))
+}
+
+// TestTrailerDeclarationNamesEveryTrailer covers the Trailer header the dump
+// wrote: reading the body adds the trailers the response did not declare, and
+// the header section named them all.
+func TestTrailerDeclarationNamesEveryTrailer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		require.NoError(t, err)
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nTrailer: X-Declared\r\n\r\n")
+		_, _ = buf.WriteString("2\r\nhi\r\n0\r\nX-Declared: a\r\nX-Extra: b\r\n\r\n")
+		require.NoError(t, buf.Flush())
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	resp := doLocal(t, newLocalHTTPX(t), srv.URL)
+	require.Contains(t, resp.Raw, "Trailer: X-Declared,X-Extra",
+		"the raw response names every trailer it carries")
+	require.Contains(t, resp.RawHeaders, "Trailer: X-Declared",
+		"the headers alone are the ones the server declared")
+	require.Contains(t, resp.Raw, "X-Extra: b")
+
+	parsed, err := http.ReadResponse(bufio.NewReader(strings.NewReader(resp.Raw)), nil)
+	require.NoError(t, err)
+	_, err = io.ReadAll(parsed.Body)
+	require.NoError(t, err)
+	require.Equal(t, "b", parsed.Trailer.Get("X-Extra"))
+}

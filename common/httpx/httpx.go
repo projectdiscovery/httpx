@@ -463,7 +463,14 @@ get_response:
 	// headers alone: the dump wrote no framing for it, and chunk framing added
 	// to it would be bytes the server never sent
 	noBodySection := shouldSkipBodyRead || req.Method == http.MethodHead
-	resp.Raw = buildRawResponse(headers, respbody, isChunked(httpresp) && !noBodySection, httpresp.Trailer)
+	chunked := isChunked(httpresp) && !noBodySection
+	rawHeaders := headers
+	if chunked {
+		// reading the body adds the trailers it did not declare, and the dump
+		// named all of them in the header section it wrote after the read
+		rawHeaders = withTrailerDeclaration(headers, httpresp.Trailer)
+	}
+	resp.Raw = buildRawResponse(rawHeaders, respbody, chunked, httpresp.Trailer)
 
 	closeErr := httpresp.Body.Close()
 	if closeErr != nil && !shouldIgnoreBodyErrors {
@@ -622,15 +629,14 @@ func buildRawResponse(headers, body []byte, chunked bool, trailer http.Header) s
 		raw.Write(body)
 		return raw.String()
 	}
-	// the chunk size of each frame is not part of the framing a reader needs,
-	// so the body is framed in io.Copy sized chunks like the dump did
-	for len(body) > 0 {
-		n := min(len(body), rawChunkSize)
-		raw.WriteString(strconv.FormatInt(int64(n), 16))
+	// the dump rewound the body into a bytes.Reader, which writes itself to the
+	// chunked writer in one call: the body is a single payload chunk, so a match
+	// that spans a chunk boundary still sees it whole
+	if len(body) > 0 {
+		raw.WriteString(strconv.FormatInt(int64(len(body)), 16))
 		raw.WriteString("\r\n")
-		raw.Write(body[:n])
+		raw.Write(body)
 		raw.WriteString("\r\n")
-		body = body[n:]
 	}
 	raw.WriteString("0\r\n")
 	// the trailer values follow the last chunk, where the dump wrote them
@@ -651,14 +657,39 @@ func buildRawResponse(headers, body []byte, chunked bool, trailer http.Header) s
 	return raw.String()
 }
 
-// rawChunkSize is the chunk size the full-response dump used, io.Copy's buffer.
-const rawChunkSize = 32 * 1024
-
 // chunkOverhead is an upper bound on the framing chunked adds to a body of size
-// bytes: a size line and a terminator per chunk, plus the last chunk.
+// bytes: its size line, the terminator around it and the last chunk.
 func chunkOverhead(size int) int {
-	chunks := size/rawChunkSize + 1
-	return chunks*10 + 5
+	return len(strconv.FormatInt(int64(size), 16)) + 2 + 5
+}
+
+// withTrailerDeclaration returns the dumped headers with the Trailer header
+// naming every trailer the response sent. Reading the body adds the trailers it
+// did not declare, and the dump wrote the header section after the read, so it
+// named them all, sorted and comma-joined without a space.
+func withTrailerDeclaration(headers []byte, trailer http.Header) []byte {
+	if len(trailer) == 0 {
+		return headers
+	}
+	keys := make([]string, 0, len(trailer))
+	for key := range trailer {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	line := "Trailer: " + strings.Join(keys, ",") + "\r\n"
+
+	text := string(headers)
+	if idx := strings.Index(text, "\r\nTrailer: "); idx >= 0 {
+		rest := text[idx+len("\r\n"):]
+		if end := strings.Index(rest, "\r\n"); end >= 0 {
+			return []byte(text[:idx+len("\r\n")] + line + rest[end+len("\r\n"):])
+		}
+	}
+	// nothing declared: the dump added the line to the header section
+	if idx := strings.Index(text, "\r\n\r\n"); idx >= 0 {
+		return []byte(text[:idx+len("\r\n")] + line + text[idx+len("\r\n"):])
+	}
+	return headers
 }
 
 // RequestOverride contains the URI path to override the request
