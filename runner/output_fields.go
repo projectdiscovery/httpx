@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -19,7 +20,12 @@ type fieldExclusions struct {
 	columns   map[string]bool
 	wanted    map[string]bool
 	mdColumns map[int]bool
+	mdNested  map[int]map[string]bool // markdown column -> the keys to drop in its cell
 }
+
+// errNotAnObject says a value is not a json object, so there is nothing inside
+// it to drop.
+var errNotAnObject = errors.New("not a json object")
 
 func newFieldExclusions(fields []string) *fieldExclusions {
 	if len(fields) == 0 {
@@ -99,8 +105,26 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 	// and the rows lose the same cells as the header.
 	headerCells := splitMarkdownCells(strings.SplitN(Result{}.MarkdownHeader(), "\n", 2)[0])
 	for i, cell := range headerCells {
-		if exclusions.columns[strings.TrimSpace(cell)] {
+		name := strings.TrimSpace(cell)
+		if exclusions.columns[name] {
 			exclusions.mdColumns[i] = true
+		}
+		if len(exclusions.nested) == 0 {
+			continue
+		}
+		// A column that prints a whole object gets the nested exclusions in its
+		// cell, the way the json output does.
+		for j := 0; j < resultType.NumField(); j++ {
+			field := resultType.Field(j)
+			if tagName(field.Tag.Get("md")) != name {
+				continue
+			}
+			if nested := exclusions.nested[tagName(field.Tag.Get("json"))]; len(nested) > 0 {
+				if exclusions.mdNested == nil {
+					exclusions.mdNested = map[int]map[string]bool{}
+				}
+				exclusions.mdNested[i] = nested
+			}
 		}
 	}
 
@@ -122,15 +146,24 @@ func tagName(tag string) string {
 // tag has no omitempty still marshals its zero value, which is why -eof did
 // nothing for status_code, failed, timestamp and every other such field.
 func (e *fieldExclusions) dropJSON(data []byte) ([]byte, error) {
-	return dropJSONKeys(data, e.jsonKeys, e.nested)
+	trimmed, err := dropJSONKeys(data, e.jsonKeys, e.nested)
+	if err != nil {
+		return data, nil
+	}
+	return trimmed, nil
 }
 
 // dropJSONKeys is dropJSON for one object, so a nested object can be dropped
-// into the same way its parent is.
+// into the same way its parent is. Anything that is not a json object is left
+// alone: -eof title.foo on a title that is a string must not empty the title.
 func dropJSONKeys(data []byte, drop map[string]bool, nested map[string]map[string]bool) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	if _, err := decoder.Token(); err != nil {
+	token, err := decoder.Token()
+	if err != nil {
 		return nil, err
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return nil, errNotAnObject
 	}
 
 	var out bytes.Buffer
@@ -251,7 +284,7 @@ func dropCSVCells(row string, dropped []int) string {
 // table. The column indexes are the ones the table header gave, so a row loses
 // the same cells as the header.
 func (e *fieldExclusions) dropMarkdownColumns(table string) string {
-	if len(e.mdColumns) == 0 {
+	if len(e.mdColumns) == 0 && len(e.mdNested) == 0 {
 		return table
 	}
 
@@ -262,6 +295,11 @@ func (e *fieldExclusions) dropMarkdownColumns(table string) string {
 		}
 
 		cells := splitMarkdownCells(line)
+		for j := range cells {
+			if nested := e.mdNested[j]; len(nested) > 0 {
+				cells[j] = dropNestedFromMarkdownCell(cells[j], nested)
+			}
+		}
 		kept := make([]string, 0, len(cells))
 		for j, cell := range cells {
 			if e.mdColumns[j] {
@@ -272,6 +310,32 @@ func (e *fieldExclusions) dropMarkdownColumns(table string) string {
 		lines[i] = "|" + strings.Join(kept, "|") + "|"
 	}
 	return strings.Join(lines, "\n")
+}
+
+// dropNestedFromMarkdownCell drops the nested keys from a cell that holds a
+// marshalled object, and leaves a cell that holds anything else alone.
+func dropNestedFromMarkdownCell(cell string, nested map[string]bool) string {
+	trimmed := strings.TrimSpace(cell)
+	dropped, err := dropJSONKeys([]byte(unescapeMarkdown(trimmed)), nested, nil)
+	if err != nil {
+		return cell
+	}
+	return strings.Replace(cell, trimmed, escapeMarkdown(string(dropped)), 1)
+}
+
+// unescapeMarkdown reverses the escapes escapeMarkdown adds to a value.
+func unescapeMarkdown(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '\\' || s[i+1] == '|') {
+			out.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
 }
 
 // splitMarkdownCells splits one table line into its cells. A cell holds an

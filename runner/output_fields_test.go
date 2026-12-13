@@ -232,6 +232,49 @@ func TestExcludeOutputFieldsDropsNestedJSONKey(t *testing.T) {
 	require.NotContains(t, whole, "wordpress")
 }
 
+// A dotted name on a field that is not an object leaves the value alone: it
+// used to come back as an empty object and lose the title.
+func TestExcludeOutputFieldsKeepsNonObjectForDottedName(t *testing.T) {
+	result := Result{URL: "https://example.com/", Title: "Example Domain"}
+	data := []byte(result.JSON(&ScanOptions{}))
+
+	dropped, err := newFieldExclusions([]string{"title.foo"}).dropJSON(data)
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(dropped, &decoded))
+	require.Equal(t, "Example Domain", decoded["title"])
+}
+
+// The markdown cell holds the whole object, so a nested name has to reach it
+// there too, and keep the sibling.
+func TestExcludeOutputFieldsDropsNestedMarkdownKey(t *testing.T) {
+	exclusions := newFieldExclusions([]string{"wordpress.plugins"})
+	require.NotNil(t, exclusions)
+
+	result := Result{
+		URL:       "https://example.com/",
+		WordPress: &WordPressInfo{Plugins: []string{"akismet"}, Themes: []string{"twentytwentyfour"}},
+	}
+	dropped := exclusions.dropMarkdownColumns(result.MarkdownHeader() + result.MarkdownRow(nil))
+
+	lines := strings.Split(strings.TrimSpace(dropped), "\n")
+	require.Len(t, lines, 3)
+
+	header := trimmedCells(splitMarkdownCells(lines[0]))
+	wordpressColumn := -1
+	for i, name := range header {
+		if name == "wordpress" {
+			wordpressColumn = i
+		}
+	}
+	require.NotEqual(t, -1, wordpressColumn, "the wordpress column must stay")
+
+	cell := splitMarkdownCells(lines[2])[wordpressColumn]
+	require.NotContains(t, cell, "plugins")
+	require.Contains(t, cell, "themes")
+}
+
 func TestDropJSONKeepsKeyOrder(t *testing.T) {
 	exclusions := newFieldExclusions([]string{"failed"})
 	require.NotNil(t, exclusions)
