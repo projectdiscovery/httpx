@@ -273,9 +273,11 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.SniName != "" {
 		transport2.TLSClientConfig.ServerName = httpx.Options.SniName
 	}
+	// The HTTP/2 probe never goes through OnRedirect, so it takes no rate-limit
+	// slot and gets no redirect headroom.
 	httpx.client2 = &http.Client{
 		Transport: transport2,
-		Timeout:   clientTimeout,
+		Timeout:   httpx.Options.Timeout,
 	}
 
 	httpx.htmlPolicy = bluemonday.NewPolicy()
