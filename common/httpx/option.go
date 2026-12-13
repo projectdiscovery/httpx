@@ -76,6 +76,9 @@ type Options struct {
 	Protocol                  Proto
 	Trace                     bool
 	AuthProvider              authprovider.AuthProvider
+	// OnRedirect is called before each followed redirect is sent, so a caller
+	// that limits its request rate can count the hop as the request it is.
+	OnRedirect func()
 }
 
 // DefaultOptions contains the default options

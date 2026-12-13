@@ -131,6 +131,11 @@ func New(options *Options) (*HTTPX, error) {
 				handleHSTS(redirectedRequest)
 			}
 
+			// A redirect that is about to be sent is a request like any other.
+			if options.OnRedirect != nil {
+				options.OnRedirect()
+			}
+
 			httpx.keepRedirectResponse(redirectedRequest)
 			return nil
 		}
@@ -159,6 +164,11 @@ func New(options *Options) (*HTTPX, error) {
 
 			if options.RespectHSTS {
 				handleHSTS(redirectedRequest)
+			}
+
+			// A redirect that is about to be sent is a request like any other.
+			if options.OnRedirect != nil {
+				options.OnRedirect()
 			}
 
 			httpx.keepRedirectResponse(redirectedRequest)
