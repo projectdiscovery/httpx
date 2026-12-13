@@ -79,8 +79,6 @@ func writeOK(conn net.Conn) {
 	_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
 }
 
-func (s *probeServer) silent() { <-s.done }
-
 func (s *probeServer) tlsConfig(t *testing.T) *tls.Config {
 	t.Helper()
 	certServer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
