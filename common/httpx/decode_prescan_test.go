@@ -132,3 +132,18 @@ func TestMetaCharsetKeepsAStartTheWindowCut(t *testing.T) {
 	body := []byte("<meta " + strings.Repeat(" ", 1016) + "<meta charset=iso-8859-1 ")
 	require.Equal(t, "iso-8859-1", metaCharset(body))
 }
+
+// TestMetaCharsetReadsAValueAtTheEndOfThePage covers a page that ends with its
+// charset value: the value is complete, so the window edge is not a boundary.
+func TestMetaCharsetReadsAValueAtTheEndOfThePage(t *testing.T) {
+	body := []byte("<meta " + strings.Repeat(" ", 1000) + "charset=iso-8859-15")
+	require.Equal(t, "iso-8859-15", metaCharset(body))
+}
+
+// TestMetaCharsetReadsAValueBeforeACutWindow covers a tag whose ">" lies past
+// the window but whose value is complete inside it: the value is read, not
+// rejected for where the tag ends.
+func TestMetaCharsetReadsAValueBeforeACutWindow(t *testing.T) {
+	body := []byte(`<meta charset="iso-8859-1"` + strings.Repeat(" ", 1100) + `><title>caf` + "\xe9" + `</title>`)
+	require.Equal(t, "iso-8859-1", metaCharset(body))
+}

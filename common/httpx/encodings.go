@@ -193,9 +193,12 @@ func metaCharset(data []byte) string {
 			// bound cut is not taken for a shorter charset that it starts with
 			window = rest[:min(len(rest), len(window)+charsetLabelRoom)]
 			idx = reContentType.FindSubmatchIndex(window)
-			cut = idx != nil && idx[3] == len(window)
+			// the window is only cut when bytes of the page are still unread
+			cut = len(window) < len(rest)
 		}
-		if idx != nil && !cut {
+		if idx != nil && (!cut || idx[3] < len(window)) {
+			// a value that ends before the bound is complete, whether or not the
+			// tag it belongs to runs past it
 			return strings.TrimRight(strings.ToLower(string(window[idx[2]:idx[3]])), ",.")
 		}
 		// the pattern saw everything in the window, a meta tag that starts
