@@ -138,3 +138,54 @@ func TestExtractTitleDeclaredCharset(t *testing.T) {
 
 	require.Equal(t, "café", ExtractTitle(&Response{Data: data, Raw: string(data)}))
 }
+
+func TestDecodeDataCaseInsensitiveHeaderAndExactCharsets(t *testing.T) {
+	gbk, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("<title>中文标题</title>"))
+	require.NoError(t, err)
+
+	t.Run("header with spaces around equals", func(t *testing.T) {
+		headers := http.Header{"Content-Type": []string{"text/html; charset = gbk"}}
+		got, err := DecodeData(gbk, headers)
+		require.NoError(t, err)
+		require.Equal(t, "<title>中文标题</title>", string(got))
+	})
+
+	t.Run("charset with trailing comma or period is decoded", func(t *testing.T) {
+		headers := http.Header{"Content-Type": []string{"text/html; charset=GBK,"}}
+		got, err := DecodeData(gbk, headers)
+		require.NoError(t, err)
+		require.Equal(t, "<title>中文标题</title>", string(got))
+
+		latin1Headers := http.Header{"Content-Type": []string{"text/html; charset=iso-8859-1."}}
+		got, err = DecodeData([]byte("<title>caf\xe9</title>"), latin1Headers)
+		require.NoError(t, err)
+		require.Equal(t, "<title>café</title>", string(got))
+	})
+
+	t.Run("unknown charset sharing gbk prefix is not decoded as gbk", func(t *testing.T) {
+		headers := http.Header{"Content-Type": []string{"text/html; charset=gbk2"}}
+		got, err := DecodeData(gbk, headers)
+		require.NoError(t, err)
+		require.Equal(t, gbk, got)
+	})
+
+	t.Run("euc-kr substring in another parameter does not corrupt utf-8", func(t *testing.T) {
+		utf8Body := []byte("<title>한국어</title>")
+		headers := http.Header{"Content-Type": []string{"text/html; boundary=euc-kr; charset=utf-8"}}
+		got, err := DecodeData(utf8Body, headers)
+		require.NoError(t, err)
+		require.Equal(t, string(utf8Body), string(got))
+	})
+
+	t.Run("unknown meta charset sharing gbk or big5 prefix is left alone", func(t *testing.T) {
+		bodyGBK := append([]byte(`<meta charset="gbk2">`), gbk...)
+		got, err := DecodeData(bodyGBK, http.Header{})
+		require.NoError(t, err)
+		require.Equal(t, bodyGBK, got)
+
+		bodyBig5 := []byte(`<meta charset="big50"><title>` + "\xa4\xa4\xa4\xe5</title>")
+		got, err = DecodeData(bodyBig5, http.Header{})
+		require.NoError(t, err)
+		require.Equal(t, bodyBig5, got)
+	})
+}

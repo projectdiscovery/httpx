@@ -80,7 +80,7 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.FollowRedirects {
 		// Follow redirects up to a maximum number
 		redirectFunc = func(redirectedRequest *http.Request, previousRequests []*http.Request) error {
-			if len(previousRequests) >= options.MaxRedirects {
+			if len(previousRequests) > options.MaxRedirects {
 				// https://github.com/golang/go/issues/10069
 				return http.ErrUseLastResponse
 			}
@@ -148,11 +148,11 @@ func New(options *Options) (*HTTPX, error) {
 			if oldHost == "" {
 				oldHost = previousRequests[0].URL.Host
 			}
-			if newHost != oldHost {
+			if !strings.EqualFold(newHost, oldHost) {
 				// Tell the http client to not follow redirect
 				return http.ErrUseLastResponse
 			}
-			if len(previousRequests) >= options.MaxRedirects {
+			if len(previousRequests) > options.MaxRedirects {
 				// https://github.com/golang/go/issues/10069
 				return http.ErrUseLastResponse
 			}
@@ -236,12 +236,16 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
 		DialContext: httpx.Dialer.Dial,
+		// The client only probes a target once, an idle connection kept open
+		// for it would hold a file descriptor for the rest of the scan.
+		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
 		},
 		Protocols: &protocols,
 	}
+	transport2.Proxy = transport.Proxy
 	transport2.DialTLSContext = httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone())
 	transport2.TLSClientConfig.NextProtos = []string{"h2"}
 	if httpx.Options.SniName != "" {
@@ -572,12 +576,103 @@ func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 // doUnsafe does an unsafe http request
 func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*http.Response, error) {
 	method := req.Method
-	headers := req.Header
 	targetURL := req.String()
-	body := req.Body
+	headers, body, err := FrameUnsafeBody(req.Header, req.Body)
+	if err != nil {
+		return nil, err
+	}
 	options := rawhttp.DefaultOptions
 	options.Timeout = h.Options.Timeout
 	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
+}
+
+// FrameUnsafeBody returns a copy of headers with the body's Content-Length and a
+// body that replays itself, because rawhttp sizes only *bytes.Buffer and
+// *strings.Reader bodies and re-sends the same reader on redirects. A caller that
+// frames the body itself keeps headers and body as they are.
+func FrameUnsafeBody(headers http.Header, body io.Reader) (http.Header, io.Reader, error) {
+	if body == nil || HasHeader(headers, "Content-Length") || HasHeader(headers, "Transfer-Encoding") {
+		return headers, body, nil
+	}
+	replay, size, err := replayableBody(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if size == 0 {
+		return headers, nil, nil
+	}
+	framed := headers.Clone()
+	if framed == nil {
+		framed = http.Header{}
+	}
+	framed.Set("Content-Length", strconv.FormatInt(size, 10))
+	return framed, replay, nil
+}
+
+// inMemoryBody is a body whose Len is the exact number of unread bytes, such as
+// strings.Reader and bytes.Reader.
+type inMemoryBody interface {
+	io.ReadSeeker
+	Len() int
+}
+
+// replayableBody replays an inMemoryBody in place; any other reader has to be
+// buffered, since only reading it gives its length: seek offsets and Size can
+// disagree with the bytes read (pipes, procfs, a section past its source's end).
+func replayableBody(body io.Reader) (*replayReader, int64, error) {
+	mem, ok := body.(inMemoryBody)
+	if !ok {
+		data, err := io.ReadAll(body)
+		if err != nil {
+			return nil, 0, err
+		}
+		return &replayReader{ReadSeeker: bytes.NewReader(data)}, int64(len(data)), nil
+	}
+	start, err := mem.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, 0, err
+	}
+	return &replayReader{ReadSeeker: mem, start: start}, int64(mem.Len()), nil
+}
+
+type replayReader struct {
+	io.ReadSeeker
+	start int64
+}
+
+func (r *replayReader) Read(p []byte) (int, error) {
+	n, err := r.ReadSeeker.Read(p)
+	if err != io.EOF {
+		return n, err
+	}
+	if _, seekErr := r.Seek(r.start, io.SeekStart); seekErr != nil {
+		return n, seekErr
+	}
+	return n, err
+}
+
+type stringBody struct {
+	*strings.Reader
+}
+
+func (stringBody) Close() error { return nil }
+
+// StringBody returns s as a request body that FrameUnsafeBody sizes and replays
+// without copying it.
+func StringBody(s string) io.ReadCloser {
+	return stringBody{strings.NewReader(s)}
+}
+
+// HasHeader reports whether headers set name. In -unsafe mode a -H line is kept
+// whole as the key ("Name: value"), so only the part before the colon is compared.
+func HasHeader(headers map[string][]string, name string) bool {
+	for key := range headers {
+		key, _, _ = strings.Cut(key, ":")
+		if strings.EqualFold(strings.TrimSpace(key), name) {
+			return true
+		}
+	}
+	return false
 }
 
 // Verify the http calls and apply-cascade all the filters, as soon as one matches it returns true
@@ -706,7 +801,6 @@ func (httpx *HTTPX) Sanitize(respStr string, trimLine, normalizeSpaces bool) str
 	}
 	return respStr
 }
-
 
 type readCloser struct {
 	io.Reader

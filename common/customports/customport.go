@@ -51,6 +51,9 @@ func (c *CustomPorts) Set(value string) error {
 		}
 
 		potentialRange := strings.Split(potentialPort, "-")
+		if len(potentialRange) > portRangeParts {
+			return fmt.Errorf("invalid port range %q, expected start-end", potentialPort)
+		}
 		// it's a single port?
 		if len(potentialRange) < portRangeParts {
 			p, err := strconv.Atoi(potentialPort)
@@ -93,6 +96,9 @@ func (c *CustomPorts) Set(value string) error {
 }
 
 func checkPortValue(port int) error {
+	if port < 1 {
+		return errors.New("port value is smaller than 1")
+	}
 	if port > 65535 {
 		return errors.New("port value is bigger than 65535")
 	}

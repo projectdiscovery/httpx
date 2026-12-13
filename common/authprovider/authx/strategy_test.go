@@ -214,4 +214,17 @@ func TestQueryAuthStrategy(t *testing.T) {
 			t.Errorf("existing = %v, want value", got)
 		}
 	})
+
+	t.Run("ApplyOnRR keeps params in req.String", func(t *testing.T) {
+		req, _ := retryablehttp.NewRequest("GET", "http://example.com/path?existing=value", nil)
+		strategy.ApplyOnRR(req)
+
+		want := "http://example.com/path?existing=value&api_key=secret123&token=abc"
+		if got := req.String(); got != want {
+			t.Errorf("req.String() = %v, want %v", got, want)
+		}
+		if got := req.Request.URL.String(); got != want {
+			t.Errorf("req.Request.URL = %v, want %v", got, want)
+		}
+	})
 }

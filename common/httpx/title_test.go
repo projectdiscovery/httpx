@@ -133,3 +133,26 @@ func TestDecodeDataBig5HeaderCharsetIsExact(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, big5, got)
 }
+
+func TestExtractTitleCollapsesWhitespace(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"line break between words", "<html><head><title>Foo\nBar</title></head></html>", "Foo Bar"},
+		{"crlf and indentation", "<html><head><title>\r\n   Welcome to\r\n   Example Site\r\n</title></head></html>", "Welcome to Example Site"},
+		{"tab between words", "<html><head><title>Home\tPage</title></head></html>", "Home Page"},
+		{"runs of spaces", "<html><head><title>a    b</title></head></html>", "a b"},
+		{"plain title unchanged", "<html><head><title>Example Domain</title></head></html>", "Example Domain"},
+		{"no-break space at the ends is trimmed", "<html><head><title>&nbsp; Example Domain&nbsp;</title></head></html>", "Example Domain"},
+		{"no-break space inside is kept", "<html><head><title>a&nbsp;b</title></head></html>", "a\u00a0b"},
+		{"empty title", "<html><head><title>  \n </title></head></html>", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &Response{Raw: tt.body, Data: []byte(tt.body)}
+			require.Equal(t, tt.want, ExtractTitle(r))
+		})
+	}
+}

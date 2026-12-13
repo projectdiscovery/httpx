@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 
-	stringsutil "github.com/projectdiscovery/utils/strings"
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -59,7 +58,7 @@ func DecodeKorean(s []byte) ([]byte, error) {
 func charsetParamIs(contentType, charset string) bool {
 	for _, param := range strings.Split(contentType, ";") {
 		name, value, found := strings.Cut(strings.TrimSpace(param), "=")
-		if found && strings.TrimSpace(name) == "charset" && strings.TrimSpace(value) == charset {
+		if found && strings.TrimSpace(name) == "charset" && strings.TrimRight(strings.TrimSpace(value), ",.") == charset {
 			return true
 		}
 	}
@@ -72,7 +71,7 @@ func charsetParam(contentType string) string {
 	for _, param := range strings.Split(contentType, ";") {
 		name, value, found := strings.Cut(strings.TrimSpace(param), "=")
 		if found && strings.TrimSpace(name) == "charset" {
-			return strings.TrimSpace(value)
+			return strings.TrimRight(strings.TrimSpace(value), ",.")
 		}
 	}
 	return ""
@@ -103,9 +102,9 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 		contentType = strings.NewReplacer(`"`, "", `'`, "").Replace(contentType)
 
 		switch {
-		case stringsutil.ContainsAny(contentType, "charset=gb2312", "charset=gbk"):
-			return Decodegbk([]byte(data))
-		case stringsutil.ContainsAny(contentType, "euc-kr"):
+		case charsetParamIs(contentType, "gb2312"), charsetParamIs(contentType, "gbk"):
+			return Decodegbk(data)
+		case charsetParamIs(contentType, "euc-kr"):
 			return DecodeKorean(data)
 		case charsetParamIs(contentType, "big5"):
 			return Decodebig5(data)
@@ -135,12 +134,12 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 				mcontentType = string(v)
 			}
 		}
-		mcontentType = strings.ToLower(mcontentType)
+		mcontentType = strings.TrimRight(strings.ToLower(mcontentType), ",.")
 	}
-	switch {
-	case stringsutil.ContainsAny(mcontentType, "gb2312", "gbk"):
+	switch mcontentType {
+	case "gb2312", "gbk":
 		return Decodegbk(data)
-	case stringsutil.ContainsAny(mcontentType, "big5", "Big5"):
+	case "big5":
 		return Decodebig5(data)
 	}
 	return decodeCharset(data, mcontentType)

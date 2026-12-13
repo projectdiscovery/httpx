@@ -17,8 +17,10 @@ func (h *HTTPX) IsVirtualHost(req *retryablehttp.Request, unsafeOptions UnsafeOp
 		return false, err
 	}
 
-	// request a non-existing endpoint
+	// request a non-existing endpoint, restoring the caller's request afterwards
+	originalHost := req.Host
 	req.Host = fmt.Sprintf("%s.%s", xid.New().String(), req.Host)
+	defer func() { req.Host = originalHost }()
 
 	httpresp2, err := h.Do(req, unsafeOptions)
 	if err != nil {

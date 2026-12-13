@@ -1,11 +1,13 @@
 package authprovider
 
 import (
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/projectdiscovery/retryablehttp-go"
 	urlutil "github.com/projectdiscovery/utils/url"
 )
 
@@ -252,5 +254,51 @@ static:
 				t.Errorf("NewFileAuthProvider() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestFileAuthProviderStaticRawCookie(t *testing.T) {
+	content := `id: test
+info:
+  name: test
+static:
+  - type: Cookie
+    domains:
+      - example.com
+    cookies:
+      - raw: "session=abc123"
+`
+	filePath := createTestSecretsFile(t, content)
+	provider, err := NewFileAuthProvider(filePath)
+	if err != nil {
+		t.Fatalf("NewFileAuthProvider() error = %v", err)
+	}
+
+	strategies := provider.LookupAddr("example.com")
+	if len(strategies) != 1 {
+		t.Fatalf("LookupAddr() returned %d strategies, want 1", len(strategies))
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest() error = %v", err)
+	}
+	strategies[0].Apply(req)
+	if got := req.Header.Get("Cookie"); got != "session=abc123" {
+		t.Fatalf("Apply() Cookie header = %q, want %q", got, "session=abc123")
+	}
+
+	rrReq, err := retryablehttp.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		t.Fatalf("retryablehttp.NewRequest() error = %v", err)
+	}
+	strategies[0].ApplyOnRR(rrReq)
+	if got := rrReq.Header.Get("Cookie"); got != "session=abc123" {
+		t.Fatalf("ApplyOnRR() Cookie header = %q, want %q", got, "session=abc123")
+	}
+
+	strategies[0].Remove(req)
+	if got := req.Header.Get("Cookie"); got != "" {
+		t.Fatalf("Remove() Cookie header = %q, want empty", got)
 	}
 }

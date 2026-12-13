@@ -1,20 +1,27 @@
-name: 🔨 Build Test
+name: 🔨 Tests
 
 on:
   pull_request:
     paths:
       - '**.go'
       - '**.mod'
+      - '.github/workflows/tests.yml'
+  push:
+    branches:
+      - dev
+    paths:
+      - '**.go'
+      - '**.mod'
+      - '.github/workflows/tests.yml'
   workflow_dispatch:
 
 jobs:
   lint:
     name: Lint Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: projectdiscovery/actions/setup/go@v1
-      - uses: projectdiscovery/actions/golangci-lint/v2@v1
+    uses: projectdiscovery/workflows/.github/workflows/golangci-lint.yaml@v1
+    permissions:
+      contents: read
+      pull-requests: read
 
   build:
     name: Test Builds

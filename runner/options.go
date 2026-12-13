@@ -13,11 +13,13 @@ import (
 
 	"github.com/projectdiscovery/cdncheck"
 	"github.com/projectdiscovery/clistats"
+	"github.com/projectdiscovery/dsl"
 	"github.com/projectdiscovery/goconfig"
 	"github.com/projectdiscovery/goflags"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/gologger/formatter"
 	"github.com/projectdiscovery/gologger/levels"
+	"github.com/projectdiscovery/govaluate"
 	"github.com/projectdiscovery/httpx/common/customextract"
 	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/common/customlist"
@@ -107,6 +109,7 @@ type ScanOptions struct {
 	NoFallback                bool
 	NoFallbackScheme          bool
 	TechDetect                bool
+	TechDetectRuntime         bool
 	CPEDetect                 bool
 	WordPress                 bool
 	StoreChain                bool
@@ -172,6 +175,7 @@ func (s *ScanOptions) Clone() *ScanOptions {
 		NoFallback:                s.NoFallback,
 		NoFallbackScheme:          s.NoFallbackScheme,
 		TechDetect:                s.TechDetect,
+		TechDetectRuntime:         s.TechDetectRuntime,
 		CPEDetect:                 s.CPEDetect,
 		WordPress:                 s.WordPress,
 		StoreChain:                s.StoreChain,
@@ -292,6 +296,7 @@ type Options struct {
 	NoFallback                bool
 	NoFallbackScheme          bool
 	TechDetect                bool
+	TechDetectRuntime         bool
 	CPEDetect                 bool
 	WordPress                 bool
 	CustomFingerprintFile     string
@@ -461,6 +466,7 @@ func ParseOptions() *Options {
 		flagSet.DurationVarP(&options.ScreenshotTimeout, "screenshot-timeout", "st", 10*time.Second, "set timeout for screenshot in seconds"),
 		flagSet.DurationVarP(&options.ScreenshotIdle, "screenshot-idle", "sid", 1*time.Second, "set idle time before taking screenshot in seconds"),
 		flagSet.StringSliceVarP(&options.JavascriptCodes, "javascript-code", "jsc", nil, "execute JavaScript code after navigation", goflags.StringSliceOptions),
+		flagSet.BoolVarP(&options.TechDetectRuntime, "tech-detect-runtime", "tdr", false, "enable browser-based runtime technology detection using a headless browser (requires -tech-detect)"),
 	)
 
 	flagSet.CreateGroup("matchers", "Matchers",
@@ -745,6 +751,7 @@ func (options *Options) HasMatcherOrFilter() bool {
 		len(options.OutputMatchCdn) > 0 ||
 		len(options.OutputFilterCdn) > 0 ||
 		len(options.OutputFilterPageType) > 0 ||
+		options.FilterOutDuplicates ||
 		options.OutputMatchCondition != "" ||
 		options.OutputFilterCondition != "" ||
 		options.OutputMatchResponseTime != "" ||
@@ -765,6 +772,9 @@ func (options *Options) classificationEnabled() bool {
 }
 
 func (options *Options) ValidateOptions() error {
+	if options.TechDetectRuntime && !options.TechDetect {
+		return errors.New("-tdr/-tech-detect-runtime requires -td/-tech-detect")
+	}
 	if options.InputFile != "" && !fileutilz.FileNameIsGlob(options.InputFile) && !fileutil.FileExists(options.InputFile) {
 		return fmt.Errorf("file '%s' does not exist", options.InputFile)
 	}
@@ -801,6 +811,36 @@ func (options *Options) ValidateOptions() error {
 			}
 			msg += " incompatible with silent flag"
 			return errors.New(msg)
+		}
+	}
+
+	for _, responseTime := range []struct {
+		flag       string
+		expression string
+	}{
+		{"-mrt, -match-response-time", options.OutputMatchResponseTime},
+		{"-frt, -filter-response-time", options.OutputFilterResponseTime},
+	} {
+		if responseTime.expression == "" {
+			continue
+		}
+		if _, _, err := (FilterOperator{flag: responseTime.flag}).Parse(responseTime.expression); err != nil {
+			return err
+		}
+	}
+
+	for _, condition := range []struct {
+		flag       string
+		expression string
+	}{
+		{"-mdc, -match-condition", options.OutputMatchCondition},
+		{"-fdc, -filter-condition", options.OutputFilterCondition},
+	} {
+		if condition.expression == "" {
+			continue
+		}
+		if _, err := govaluate.NewEvaluableExpressionWithFunctions(condition.expression, dsl.DefaultHelperFunctions); err != nil {
+			return errors.Wrapf(err, "invalid expression for %s", condition.flag)
 		}
 	}
 
@@ -892,11 +932,18 @@ func (options *Options) ValidateOptions() error {
 	}
 
 	if options.Hashes != "" {
+		var hashTypes []string
 		for _, hashType := range strings.Split(options.Hashes, ",") {
-			if !sliceutil.Contains([]string{"md5", "sha1", "sha256", "sha512", "mmh3", "simhash"}, strings.ToLower(hashType)) {
-				gologger.Error().Msgf("Unsupported hash type: %s\n", hashType)
+			hashType = strings.ToLower(strings.TrimSpace(hashType))
+			if hashType == "" {
+				continue
 			}
+			if !sliceutil.Contains([]string{"md5", "sha1", "sha256", "sha512", "mmh3", "simhash"}, hashType) {
+				return fmt.Errorf("unsupported hash type '%s', supported: md5, sha1, sha256, sha512, mmh3, simhash", hashType)
+			}
+			hashTypes = append(hashTypes, hashType)
 		}
+		options.Hashes = strings.Join(hashTypes, ",")
 	}
 	if len(options.OutputMatchCdn) > 0 || len(options.OutputFilterCdn) > 0 {
 		options.OutputCDN = "true"
@@ -906,6 +953,9 @@ func (options *Options) ValidateOptions() error {
 		return fmt.Errorf("invalid protocol: %s", options.Protocol)
 	}
 
+	if options.Threads < 0 {
+		return fmt.Errorf("invalid threads %d, must be 0 or greater", options.Threads)
+	}
 	if options.Threads == 0 {
 		gologger.Info().Msgf("Threads automatically set to %d", defaultThreads)
 		options.Threads = defaultThreads
@@ -1000,14 +1050,17 @@ func (options *Options) ShouldSaveResume() bool {
 
 func flagsIncompatibleWithSilent(options *Options) []string {
 	var incompatibleFlagsList []string
-	for k, v := range map[string]bool{
-		"debug":          options.Debug,
-		"debug-request":  options.DebugRequests,
-		"debug-response": options.DebugResponse,
-		"verbose":        options.Verbose,
+	for _, flag := range []struct {
+		name string
+		set  bool
+	}{
+		{"debug", options.Debug},
+		{"debug-request", options.DebugRequests},
+		{"debug-response", options.DebugResponse},
+		{"verbose", options.Verbose},
 	} {
-		if v {
-			incompatibleFlagsList = append(incompatibleFlagsList, k)
+		if flag.set {
+			incompatibleFlagsList = append(incompatibleFlagsList, flag.name)
 		}
 	}
 	return incompatibleFlagsList

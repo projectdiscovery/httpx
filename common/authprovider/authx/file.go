@@ -120,7 +120,8 @@ func (s *Secret) Validate() error {
 		if len(s.Cookies) == 0 {
 			return fmt.Errorf("cookies cannot be empty in cookies auth")
 		}
-		for _, cookie := range s.Cookies {
+		for i := range s.Cookies {
+			cookie := &s.Cookies[i]
 			if cookie.Raw != "" {
 				if err := cookie.Parse(); err != nil {
 					return fmt.Errorf("invalid raw cookie in cookiesAuth: %s", err)

@@ -31,9 +31,9 @@ type CSPData struct {
 func (h *HTTPX) CSPGrab(r *Response) *CSPData {
 	domains := make(map[string]struct{})
 	fqdns := make(map[string]struct{})
-	// extract from headers
-	for _, cspHeader := range CSPHeaders {
-		if cspValues, ok := r.Headers[cspHeader]; ok {
+	// extract from headers (case-insensitive to handle non-canonical header maps)
+	for headerName, cspValues := range r.Headers {
+		if isCSPHeader(headerName) {
 			for _, cspValue := range cspValues {
 				parsePotentialDomains(fqdns, domains, cspValue)
 			}
@@ -74,7 +74,13 @@ func isCSPHeader(name string) bool {
 
 func parsePotentialDomains(fqdns, domains map[string]struct{}, data string) {
 	// rule is like aa bb domain1 domain2 domain3
-	tokens := stringsutil.SplitAny(data, " ", ";", ",")
+	tokens := strings.FieldsFunc(data, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', '\f', ';', ',':
+			return true
+		}
+		return false
+	})
 	// we extracts only potential domains
 	for _, t := range tokens {
 		if isPotentialDomain(t) {
@@ -130,6 +136,10 @@ var urlInvalidCharRegex = regexp.MustCompile(`[^\w-./:~]`)
 func sanitizeURL(u string) string {
 	// Replace invalid characters with percent-encoded equivalents
 	return urlInvalidCharRegex.ReplaceAllStringFunc(u, func(match string) string {
-		return fmt.Sprintf("%%%02X", match[0])
+		var b strings.Builder
+		for i := 0; i < len(match); i++ {
+			fmt.Fprintf(&b, "%%%02X", match[i])
+		}
+		return b.String()
 	})
 }

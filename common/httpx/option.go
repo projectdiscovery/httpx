@@ -100,13 +100,19 @@ var DefaultOptions = Options{
 }
 
 func (options *Options) parseCustomCookies() {
-	// parse and fill the custom field
+	// parse and fill the custom field across all case-variant Cookie headers
+	var rawCookies []string
 	for k, v := range options.CustomHeaders {
 		if strings.EqualFold(k, "cookie") {
-			req := http.Request{Header: http.Header{"Cookie": v}}
-			options.customCookies = req.Cookies()
+			rawCookies = append(rawCookies, v...)
 		}
 	}
+	if len(rawCookies) == 0 {
+		options.customCookies = nil
+		return
+	}
+	req := http.Request{Header: http.Header{"Cookie": rawCookies}}
+	options.customCookies = req.Cookies()
 }
 
 func (options *Options) hasCustomCookies() bool {

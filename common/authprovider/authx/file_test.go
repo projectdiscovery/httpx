@@ -1,9 +1,12 @@
 package authx
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/projectdiscovery/retryablehttp-go"
 )
 
 func TestCookieParse(t *testing.T) {
@@ -404,5 +407,53 @@ func TestSecretGetStrategy(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSecretValidatePersistsParsedRawCookies(t *testing.T) {
+	secret := Secret{
+		Type:    string(CookiesAuth),
+		Domains: []string{"example.com"},
+		Cookies: []Cookie{
+			{Raw: "session=abc123"},
+			{Raw: "Set-Cookie: token=a==; Path=/; HttpOnly"},
+		},
+	}
+
+	if err := secret.Validate(); err != nil {
+		t.Fatalf("Secret.Validate() error = %v", err)
+	}
+
+	if secret.Cookies[0].Key != "session" || secret.Cookies[0].Value != "abc123" {
+		t.Fatalf("cookie[0] = {%q, %q}, want {session, abc123}", secret.Cookies[0].Key, secret.Cookies[0].Value)
+	}
+	if secret.Cookies[1].Key != "token" || secret.Cookies[1].Value != "a==" {
+		t.Fatalf("cookie[1] = {%q, %q}, want {token, a==}", secret.Cookies[1].Key, secret.Cookies[1].Value)
+	}
+
+	strategy := secret.GetStrategy()
+	req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		t.Fatalf("http.NewRequest() error = %v", err)
+	}
+	strategy.Apply(req)
+	if got := req.Header.Get("Cookie"); got != "session=abc123; token=a==" {
+		t.Fatalf("Apply() Cookie header = %q, want %q", got, "session=abc123; token=a==")
+	}
+
+	// Remove must strip the parsed cookie names on cross-domain redirects.
+	req.AddCookie(&http.Cookie{Name: "other", Value: "keep"})
+	strategy.Remove(req)
+	if got := req.Header.Get("Cookie"); got != "other=keep" {
+		t.Fatalf("Remove() Cookie header = %q, want %q", got, "other=keep")
+	}
+
+	rrReq, err := retryablehttp.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if err != nil {
+		t.Fatalf("retryablehttp.NewRequest() error = %v", err)
+	}
+	strategy.ApplyOnRR(rrReq)
+	if got := rrReq.Header.Get("Cookie"); got != "session=abc123; token=a==" {
+		t.Fatalf("ApplyOnRR() Cookie header = %q, want %q", got, "session=abc123; token=a==")
 	}
 }

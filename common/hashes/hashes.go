@@ -24,7 +24,10 @@ func stdBase64(braw []byte) []byte {
 			buffer.WriteByte('\n')
 		}
 	}
-	buffer.WriteByte('\n')
+	// a text that is an exact multiple of 76 characters already ends in a newline
+	if len(bckd)%76 != 0 || len(bckd) == 0 {
+		buffer.WriteByte('\n')
+	}
 	return buffer.Bytes()
 }
 

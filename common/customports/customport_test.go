@@ -44,3 +44,15 @@ func TestSetRangeReportsLastPort(t *testing.T) {
 	err := ports.Set("8080-70000")
 	require.ErrorContains(t, err, "last port of your range(70000)")
 }
+
+func TestSetRejectsInvalidPorts(t *testing.T) {
+	for _, value := range []string{"0", "0-10", "80,0", "80-90-100", "http:1-2-3"} {
+		t.Run(value, func(t *testing.T) {
+			Ports = make(map[int]string)
+			t.Cleanup(func() { Ports = make(map[int]string) })
+
+			var ports CustomPorts
+			require.Error(t, ports.Set(value))
+		})
+	}
+}
