@@ -48,21 +48,22 @@ func TestStoreResponseFailureIsReported(t *testing.T) {
 	first.RunEnumeration()
 	require.NoError(t, first.Err())
 
-	// The first scan created the per-host directory. Taking write permission
-	// away makes every later store fail without touching the rest of the tree.
+	// The first scan created the per-host directory. Put a regular file in its
+	// place: creating the directory for the next store fails on every platform,
+	// where permission bits only stop writes on the Unix ones.
 	entries, err := os.ReadDir(filepath.Join(dir, "response"))
 	require.NoError(t, err)
-	locked := 0
+	blocked := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		hostDir := filepath.Join(dir, "response", entry.Name())
-		require.NoError(t, os.Chmod(hostDir, 0o500))
-		locked++
-		t.Cleanup(func() { _ = os.Chmod(hostDir, 0o755) })
+		hostPath := filepath.Join(dir, "response", entry.Name())
+		require.NoError(t, os.RemoveAll(hostPath))
+		require.NoError(t, os.WriteFile(hostPath, []byte("not a directory"), 0o600))
+		blocked++
 	}
-	require.NotZero(t, locked, "no per-host response directory to lock")
+	require.NotZero(t, blocked, "no per-host response directory to block")
 
 	second := newRunner()
 	defer second.Close()
