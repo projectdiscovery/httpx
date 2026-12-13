@@ -444,9 +444,10 @@ get_response:
 			// failed it with "ContentLength=x with Body length y" and the
 			// response was not reported, and it keeps failing unless the
 			// configured cap is what cut the body.
+			bodyCapped := h.Options.MaxResponseBodySizeToRead > 0 &&
+				int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead
 			shortOfAdvertisedLength := httpresp.ContentLength > 0 &&
-				int64(len(respbody)) < httpresp.ContentLength &&
-				!(h.Options.MaxResponseBodySizeToRead > 0 && int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead)
+				int64(len(respbody)) < httpresp.ContentLength && !bodyCapped
 			if len(respbody) > 0 && !shortOfAdvertisedLength &&
 				!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				gologger.Debug().Msgf("Read %d bytes of a response that ended early: %s\n", len(respbody), err)
