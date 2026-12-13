@@ -213,8 +213,7 @@ func TestExcludeOutputFieldsDropsNestedJSONKey(t *testing.T) {
 	}
 	data := []byte(result.JSON(&ScanOptions{}))
 
-	dropped, err := newFieldExclusions([]string{"wordpress.plugins"}).dropJSON(data)
-	require.NoError(t, err)
+	dropped := newFieldExclusions([]string{"wordpress.plugins"}).dropJSON(data)
 
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(dropped, &decoded))
@@ -224,8 +223,7 @@ func TestExcludeOutputFieldsDropsNestedJSONKey(t *testing.T) {
 	require.Contains(t, wordpress, "themes")
 
 	// Naming the parent still drops the whole object.
-	dropped, err = newFieldExclusions([]string{"wordpress"}).dropJSON(data)
-	require.NoError(t, err)
+	dropped = newFieldExclusions([]string{"wordpress"}).dropJSON(data)
 
 	var whole map[string]any
 	require.NoError(t, json.Unmarshal(dropped, &whole))
@@ -238,8 +236,7 @@ func TestExcludeOutputFieldsKeepsNonObjectForDottedName(t *testing.T) {
 	result := Result{URL: "https://example.com/", Title: "Example Domain"}
 	data := []byte(result.JSON(&ScanOptions{}))
 
-	dropped, err := newFieldExclusions([]string{"title.foo"}).dropJSON(data)
-	require.NoError(t, err)
+	dropped := newFieldExclusions([]string{"title.foo"}).dropJSON(data)
 
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(dropped, &decoded))
@@ -294,8 +291,7 @@ func TestDropJSONKeepsKeyOrder(t *testing.T) {
 	exclusions := newFieldExclusions([]string{"failed"})
 	require.NotNil(t, exclusions)
 
-	dropped, err := exclusions.dropJSON([]byte(`{"timestamp":"t","failed":false,"url":"u","status_code":200}`))
-	require.NoError(t, err)
+	dropped := exclusions.dropJSON([]byte(`{"timestamp":"t","failed":false,"url":"u","status_code":200}`))
 	require.Equal(t, `{"timestamp":"t","url":"u","status_code":200}`, string(dropped))
 }
 
@@ -316,4 +312,24 @@ func TestDropMarkdownColumnsKeepsEscapedPipes(t *testing.T) {
 	require.Len(t, splitMarkdownCells(lines[1]), len(header))
 	require.Len(t, splitMarkdownCells(lines[2]), len(header))
 	require.Contains(t, lines[2], `a\|b`, "the escaped pipe in the title was split")
+}
+
+// The knowledge base keys are Go names with capitals (PageType, GotConn), and a
+// dotted -eof name is lowercased, so the child lookup has to compare the
+// lowercased key as well.
+func TestExcludeOutputFieldsDropsNestedKeyWithCapitals(t *testing.T) {
+	result := Result{
+		URL:           "https://example.com/",
+		KnowledgeBase: map[string]any{"PageType": "login", "CPE": "cpe:/a:x"},
+	}
+	data := []byte(result.JSON(&ScanOptions{}))
+
+	dropped := newFieldExclusions([]string{"knowledgebase.PageType"}).dropJSON(data)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(dropped, &decoded))
+	kb, ok := decoded["knowledgebase"].(map[string]any)
+	require.True(t, ok, "the knowledge base object must stay: %s", string(dropped))
+	require.NotContains(t, kb, "PageType")
+	require.Contains(t, kb, "CPE")
 }

@@ -1544,9 +1544,7 @@ func (r *Runner) RunEnumeration() {
 			if r.options.JSONOutput {
 				row := resp.JSON(&r.scanopts)
 				if exclusions != nil {
-					if dropped, err := exclusions.dropJSON([]byte(row)); err == nil {
-						row = string(dropped)
-					}
+					row = string(exclusions.dropJSON([]byte(row)))
 				}
 
 				if !r.options.OutputAll && !jsonAndCsvAndMD {

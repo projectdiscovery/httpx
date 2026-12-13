@@ -155,15 +155,14 @@ func tagName(tag string) string {
 }
 
 // dropJSON removes the excluded keys from a marshalled result and keeps the
-// order of the keys that stay. Zeroing the struct is not enough: a field whose
-// tag has no omitempty still marshals its zero value, which is why -eof did
-// nothing for status_code, failed, timestamp and every other such field.
-func (e *fieldExclusions) dropJSON(data []byte) ([]byte, error) {
+// order of the keys that stay. A value that cannot be rewritten is returned
+// unchanged.
+func (e *fieldExclusions) dropJSON(data []byte) []byte {
 	trimmed, err := dropJSONKeys(data, e.jsonKeys, e.nested)
 	if err != nil {
-		return data, nil
+		return data
 	}
-	return trimmed, nil
+	return trimmed
 }
 
 // dropJSONKeys is dropJSON for one object, so a nested object can be dropped
@@ -195,7 +194,7 @@ func dropJSONKeys(data []byte, drop map[string]bool, nested map[string]map[strin
 		if err := decoder.Decode(&value); err != nil {
 			return nil, err
 		}
-		if drop[key] {
+		if drop[key] || drop[strings.ToLower(key)] {
 			continue
 		}
 
