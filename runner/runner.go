@@ -1838,71 +1838,99 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
-	// A host counts as done when the probes it dispatched have finished, not when
-	// they are handed to the work pool: with a rate limit the pool takes a host's
-	// probes long before they are sent, so the progress line used to read 100%
-	// while most of the scan had not started.
-	var (
-		mu          sync.Mutex
-		outstanding int
-		dispatching = true
-		counted     bool
-	)
-	countHostLocked := func() {
-		if counted {
-			return
-		}
-		counted = true
-		if r.options.ShowStatistics {
-			r.stats.IncrementCounter("hosts", 1)
-		}
-	}
-	finished := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		outstanding--
-		if outstanding == 0 && !dispatching {
-			countHostLocked()
-		}
-	}
-
 	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
 		if r.Err() != nil {
 			return
 		}
-		mu.Lock()
-		outstanding++
-		mu.Unlock()
 		wg.Add()
 		go func() {
-			defer finished()
 			defer wg.Done()
 			if r.Err() != nil {
 				return
 			}
 			work()
 		}()
-	}, hp, protocol, scanopts, output)
+	}, hp, protocol, scanopts, output, func() {
+		if r.options.ShowStatistics {
+			r.stats.IncrementCounter("hosts", 1)
+		}
+	})
+}
 
-	mu.Lock()
-	dispatching = false
-	if outstanding == 0 {
-		// a host that dispatched nothing, such as one a filter skipped, is done
-		countHostLocked()
+// hostCounter reports a host once the probes it dispatched have finished: the
+// work pool takes them long before they are sent, so a count taken when they are
+// handed over says 100% while most of the scan has not started. report is nil
+// for the probes derived from a host, which are not hosts of their own.
+type hostCounter struct {
+	mu          sync.Mutex
+	outstanding int
+	dispatching bool
+	counted     bool
+	report      func()
+}
+
+func newHostCounter(report func()) *hostCounter {
+	return &hostCounter{dispatching: true, report: report}
+}
+
+// dispatched records one probe handed to the work pool.
+func (c *hostCounter) dispatched() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.outstanding++
+}
+
+// finished records one probe that has run.
+func (c *hostCounter) finished() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.outstanding--
+	if c.outstanding == 0 && !c.dispatching {
+		c.countLocked()
 	}
-	mu.Unlock()
+}
+
+// dispatchDone records that every probe of the host has been handed over.
+func (c *hostCounter) dispatchDone() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dispatching = false
+	if c.outstanding == 0 {
+		// a host that dispatched nothing, such as one a filter skipped, is done
+		c.countLocked()
+	}
+}
+
+func (c *hostCounter) countLocked() {
+	if c.counted {
+		return
+	}
+	c.counted = true
+	if c.report != nil {
+		c.report()
+	}
 }
 
 // processWith probes line, handing each probe to run: the work pool runs it in
 // a goroutine of its own, a probe found in a response runs it inline.
-func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result, countHost func()) {
 	protocols := []string{protocol}
 	if scanopts.NoFallback || protocol == httpx.HTTPandHTTPS {
 		protocols = []string{httpx.HTTPS, httpx.HTTP}
 	}
 
 	for target := range r.targetsOf(hp, line) {
+		// the probes of this target are counted as one host, whether it is an
+		// input line, one of the addresses of a range or one path of a line
+		counter := newHostCounter(countHost)
+		runTarget := func(work func()) {
+			counter.dispatched()
+			run(func() {
+				defer counter.finished()
+				work()
+			})
+		}
 		// if no custom ports specified then test the default ones
 		if len(customport.Ports) == 0 {
 			for _, method := range scanopts.Methods {
@@ -1912,7 +1940,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					run(func() {
+					runTarget(func() {
 						result := r.analyze(hp, prot, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
@@ -1946,7 +1974,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					target := target
-					run(func() {
+					runTarget(func() {
 						if urlx, err := r.parseURL(target.Host); err != nil {
 							gologger.Warning().Msgf("failed to update port of %v got %v", target.Host, err)
 						} else {
@@ -1962,6 +1990,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 				}
 			}
 		}
+		counter.dispatchDone()
 	}
 }
 
@@ -1976,7 +2005,7 @@ func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, 
 			return
 		}
 		if r.testAndSet(name) {
-			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output)
+			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output, nil)
 		}
 	}
 }
@@ -1995,7 +2024,7 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 			return
 		}
 		if r.testAndSet(domain) {
-			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output)
+			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
 	}
 }

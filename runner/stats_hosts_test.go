@@ -67,3 +67,32 @@ func TestHostsAreCountedWhenTheirProbesFinish(t *testing.T) {
 	hosts, _ = r.stats.GetCounter("hosts")
 	require.EqualValues(t, len(targets), hosts, "every host is done once its probes have finished")
 }
+
+// TestHostsCountEveryAddressOfARange covers the unit the counter and the total
+// share: a range line is one input line but several hosts, and totalHosts counts
+// every address of it.
+func TestHostsCountEveryAddressOfARange(t *testing.T) {
+	options := &Options{
+		Threads:         4,
+		RateLimit:       100,
+		Retries:         0,
+		Timeout:         1,
+		Methods:         http.MethodGet,
+		Delay:           -1,
+		ShowStatistics:  true,
+		InputTargetHost: []string{"127.0.0.0/30"},
+		OnResult:        func(Result) {},
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	r.RunEnumeration()
+
+	hosts, ok := r.stats.GetCounter("hosts")
+	require.True(t, ok)
+	total, ok := r.stats.GetStatic("totalHosts")
+	require.True(t, ok)
+	require.EqualValues(t, 4, total, "the four addresses of the range are four hosts")
+	require.EqualValues(t, total, hosts, "every address of the range is counted once it is probed")
+}
