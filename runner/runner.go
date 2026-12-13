@@ -3321,13 +3321,15 @@ func rateLimitRedirectHeadroom(options *Options) time.Duration {
 }
 
 // rateLimitInterval is the longest a single rate-limit slot can take to be
-// granted, which is what a followed redirect may have to wait.
+// granted, which is what a followed redirect may have to wait. The limiter
+// hands out its whole burst at once and refills it once per period, so a take
+// on an empty bucket waits for the next tick, not for one slot's share of it.
 func rateLimitInterval(options *Options) time.Duration {
 	if options.RateLimitMinute > 0 {
-		return time.Minute / time.Duration(options.RateLimitMinute)
+		return time.Minute
 	}
 	if options.RateLimit > 0 {
-		return time.Second / time.Duration(options.RateLimit)
+		return time.Second
 	}
 	return 0
 }

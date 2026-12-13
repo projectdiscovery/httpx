@@ -155,7 +155,7 @@ func TestRateLimitRedirectHeadroom(t *testing.T) {
 		{name: "unlimited limiter", options: Options{FollowRedirects: true, MaxRedirects: 10}},
 		{name: "no redirects followed", options: Options{RateLimit: 1, MaxRedirects: 10}},
 		{name: "one hop per second", options: Options{RateLimit: 1, FollowRedirects: true, MaxRedirects: 10}, want: 10 * time.Second},
-		{name: "host redirects per minute", options: Options{RateLimitMinute: 30, FollowHostRedirects: true, MaxRedirects: 3}, want: 6 * time.Second},
+		{name: "host redirects per minute", options: Options{RateLimitMinute: 30, FollowHostRedirects: true, MaxRedirects: 3}, want: 3 * time.Minute},
 		{name: "unset max redirects keeps the client default", options: Options{RateLimit: 1, FollowRedirects: true}, want: 10 * time.Second},
 	}
 
@@ -205,4 +205,45 @@ func TestRateLimitHeadroomLeavesThePlainTimeoutAlone(t *testing.T) {
 	// and neither of them follows a redirect.
 	require.Equal(t, 7*time.Second, redirecting.hp.Options.Timeout, "the plain timeout grew with the headroom")
 	require.Equal(t, 17*time.Second, redirecting.hp.Options.ClientTimeout, "the redirect headroom is missing from the client deadline")
+}
+
+// The real limiter hands out its burst and then refills once per period, so a
+// redirect whose probe took the last token waits for the next tick. This runs
+// the shape -rl builds instead of a stub.
+func TestRateLimitRedirectSurvivesBurstRefill(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var hop int
+		_, _ = fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/"), "%d", &hop)
+		if hop < 2 {
+			http.Redirect(w, r, fmt.Sprintf("/%d", hop+1), http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("done"))
+	}))
+	t.Cleanup(srv.Close)
+
+	options := &Options{
+		Threads:          1,
+		RateLimit:        1, // one slot per second, handed out one at a time
+		Timeout:          1,
+		Retries:          0,
+		Delay:            -1,
+		Methods:          http.MethodGet,
+		FollowRedirects:  true,
+		MaxRedirects:     10,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		InputTargetHost:  []string{srv.URL + "/0"},
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	r.RunEnumeration()
+	require.NoError(t, r.Err())
+	require.EqualValues(t, 3, hits.Load(), "a redirect timed out waiting for the refill")
 }
