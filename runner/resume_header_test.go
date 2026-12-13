@@ -75,9 +75,12 @@ func TestResumeDoesNotWriteHeaderTwice(t *testing.T) {
 			content, err := os.ReadFile(outputPath)
 			require.NoError(t, err)
 
-			lines := strings.Split(string(content), "\n")
+			require.True(t, strings.HasPrefix(string(content), tt.prefill),
+				"the resumed run changed what the earlier run wrote: %q", string(content))
+			appended := string(content)[len(tt.prefill):]
+
 			var headerLines, rowLines int
-			for _, line := range lines {
+			for _, line := range strings.Split(appended, "\n") {
 				switch {
 				case strings.HasPrefix(line, tt.header):
 					headerLines++
@@ -85,7 +88,7 @@ func TestResumeDoesNotWriteHeaderTwice(t *testing.T) {
 					rowLines++
 				}
 			}
-			require.Equal(t, 1, headerLines, "the resumed run wrote the header again: %q", string(content))
+			require.Zero(t, headerLines, "the resumed run wrote the header again: %q", string(content))
 			require.NotZero(t, rowLines, "the resumed run wrote no row: %q", string(content))
 		})
 	}
@@ -102,7 +105,7 @@ func runResumeHeaderChild() {
 		Delay:            -1,
 		NoFallbackScheme: true,
 		Resume:           true,
-		DisableStdout:    true,
+		DisableStdout:    os.Getenv("HTTPX_RESUME_HEADER_STDOUT") != "1",
 	}
 	switch os.Getenv("HTTPX_RESUME_HEADER_MODE") {
 	case "csv":

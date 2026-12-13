@@ -1154,6 +1154,9 @@ func (r *Runner) RunEnumeration() {
 
 		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *os.File
 		markdownHeaderWritten := false // guard to prevent writing the header multiple times
+		// The output file can already hold a header from the run this one resumes;
+		// that says nothing about what this run printed to stdout.
+		markdownFileHeaderWritten := false
 		// A resumed scan appends to the files of the earlier run, so a header
 		// written unconditionally lands in the middle of them as data.
 		var csvFileHasContent, mdFileHasContent bool
@@ -1206,7 +1209,7 @@ func (r *Runner) RunEnumeration() {
 			defer r.closeOutput(mdFile)
 			mdFileHasContent = r.options.Resume && hasContent(r.options.Output+ext)
 		}
-		markdownHeaderWritten = mdFileHasContent
+		markdownFileHeaderWritten = mdFileHasContent
 
 		if r.options.CSVOutput {
 			outEncoding := strings.ToLower(r.options.CSVOutputEncoding)
@@ -1569,13 +1572,18 @@ func (r *Runner) RunEnumeration() {
 			}
 
 			if r.options.MarkDownOutput || r.options.OutputAll {
-				if !markdownHeaderWritten {
+				if !markdownHeaderWritten || !markdownFileHeaderWritten {
 					header := resp.MarkdownHeader()
-					if !r.options.OutputAll {
-						gologger.Silent().Msgf("%s", header)
+					if !markdownHeaderWritten {
+						if !r.options.OutputAll {
+							gologger.Silent().Msgf("%s", header)
+						}
+						markdownHeaderWritten = true
 					}
-					r.writeOutput(&mdFile, header)
-					markdownHeaderWritten = true
+					if !markdownFileHeaderWritten {
+						r.writeOutput(&mdFile, header)
+						markdownFileHeaderWritten = true
+					}
 				}
 
 				row := resp.MarkdownRow(&r.scanopts)
