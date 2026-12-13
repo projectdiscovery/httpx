@@ -2,8 +2,10 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,4 +104,101 @@ func TestRateLimitRedirectIsNotChargedToTheTimeout(t *testing.T) {
 	r.RunEnumeration()
 	require.NoError(t, r.Err())
 	require.EqualValues(t, 2, hits.Load(), "the redirect timed out while waiting for its rate-limit slot")
+}
+
+// A chain spends one limiter interval per hop inside the same request, so the
+// slack has to cover every hop the client may follow, not just one.
+func TestRateLimitRedirectChainIsNotChargedToTheTimeout(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var hop int
+		_, _ = fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/"), "%d", &hop)
+		if hop < 3 {
+			http.Redirect(w, r, fmt.Sprintf("/%d", hop+1), http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("done"))
+	}))
+	t.Cleanup(srv.Close)
+
+	options := &Options{
+		Threads:          1,
+		RateLimit:        1,
+		Timeout:          1,
+		Retries:          0,
+		Delay:            -1,
+		Methods:          http.MethodGet,
+		FollowRedirects:  true,
+		MaxRedirects:     10,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		InputTargetHost:  []string{srv.URL + "/0"},
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	r.RunEnumeration()
+	require.NoError(t, r.Err())
+	require.EqualValues(t, 4, hits.Load(), "the chain timed out while waiting for a rate-limit slot")
+}
+
+func TestRateLimitRedirectHeadroom(t *testing.T) {
+	tests := []struct {
+		name    string
+		options Options
+		want    time.Duration
+	}{
+		{name: "unlimited limiter", options: Options{FollowRedirects: true, MaxRedirects: 10}},
+		{name: "no redirects followed", options: Options{RateLimit: 1, MaxRedirects: 10}},
+		{name: "one hop per second", options: Options{RateLimit: 1, FollowRedirects: true, MaxRedirects: 10}, want: 10 * time.Second},
+		{name: "host redirects per minute", options: Options{RateLimitMinute: 30, FollowHostRedirects: true, MaxRedirects: 3}, want: 6 * time.Second},
+		{name: "no hops allowed", options: Options{RateLimit: 1, FollowRedirects: true}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, rateLimitRedirectHeadroom(&tt.options))
+		})
+	}
+}
+
+// The headroom is only added where it can be spent: a probe that cannot
+// redirect keeps exactly the timeout the user asked for.
+func TestRateLimitHeadroomLeavesThePlainTimeoutAlone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+
+	newRunner := func(followRedirects bool) *Runner {
+		options := &Options{
+			Threads:          1,
+			RateLimit:        1,
+			Timeout:          7,
+			Retries:          0,
+			Delay:            -1,
+			Methods:          http.MethodGet,
+			FollowRedirects:  followRedirects,
+			MaxRedirects:     10,
+			NoFallbackScheme: true,
+			DisableStdout:    true,
+			InputTargetHost:  []string{srv.URL},
+		}
+		require.NoError(t, options.ValidateOptions())
+		r, err := New(options)
+		require.NoError(t, err)
+		return r
+	}
+
+	plain := newRunner(false)
+	defer plain.Close()
+	require.Equal(t, 7*time.Second, plain.hp.Options.Timeout, "a probe without redirects got a longer timeout")
+
+	redirecting := newRunner(true)
+	defer redirecting.Close()
+	require.Equal(t, 17*time.Second, redirecting.hp.Options.Timeout, "the redirect headroom is missing")
 }

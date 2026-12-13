@@ -239,11 +239,12 @@ func New(options *Options) (*Runner, error) {
 	// Enables automatically tlsgrab if tlsprobe is requested
 	httpxOptions.TLSGrab = options.TLSGrab || options.TLSProbe
 	httpxOptions.Timeout = time.Duration(options.Timeout) * time.Second
-	// The redirect's slot is taken inside the request, so the client's total
-	// timeout also has to cover one limiter interval of queueing. Without the
-	// headroom a slow limiter spends the destination's timeout on the wait.
-	if options.FollowRedirects || options.FollowHostRedirects {
-		httpxOptions.Timeout += rateLimitInterval(options)
+	// A redirect takes its slot inside the request, and the client's total
+	// timeout covers every hop of the chain, so it also has to cover the queueing
+	// of all the hops the client may follow. Without the headroom a slow limiter
+	// spends the destination's timeout on the wait.
+	if headroom := rateLimitRedirectHeadroom(options); headroom > 0 {
+		httpxOptions.Timeout += headroom
 	}
 	httpxOptions.RetryMax = options.Retries
 	httpxOptions.FollowRedirects = options.FollowRedirects
@@ -3294,6 +3295,26 @@ func extractPotentialFavIconsURLs(resp []byte) (candidates []string, baseHref st
 	})
 
 	return candidates, baseHref, nil
+}
+
+// rateLimitRedirectHeadroom is the queueing one request can see before its last
+// redirect is sent: every hop the client may follow waits for its own slot, so
+// the slack has to scale with the number of hops. It is zero when the limiter is
+// unlimited or redirects are not followed, so a plain probe keeps the timeout
+// the user asked for.
+func rateLimitRedirectHeadroom(options *Options) time.Duration {
+	if !options.FollowRedirects && !options.FollowHostRedirects {
+		return 0
+	}
+	interval := rateLimitInterval(options)
+	if interval == 0 {
+		return 0
+	}
+	hops := options.MaxRedirects
+	if hops < 0 {
+		hops = 0
+	}
+	return interval * time.Duration(hops)
 }
 
 // rateLimitInterval is the longest a single rate-limit slot can take to be
