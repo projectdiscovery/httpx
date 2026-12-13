@@ -1840,15 +1840,9 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 
 	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
-		if r.Err() != nil {
-			return
-		}
 		wg.Add()
 		go func() {
 			defer wg.Done()
-			if r.Err() != nil {
-				return
-			}
 			work()
 		}()
 	}, hp, protocol, scanopts, output, func() {
@@ -1927,7 +1921,12 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 		runTarget := func(work func()) {
 			counter.dispatched()
 			run(func() {
+				// a probe skipped after an output failure still completes the
+				// host it belongs to
 				defer counter.finished()
+				if r.Err() != nil {
+					return
+				}
 				work()
 			})
 		}
