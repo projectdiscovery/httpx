@@ -3310,9 +3310,10 @@ func rateLimitRedirectHeadroom(options *Options) time.Duration {
 	if interval == 0 {
 		return 0
 	}
+	// runner.New keeps the client default when this option is not positive.
 	hops := options.MaxRedirects
-	if hops < 0 {
-		hops = 0
+	if hops <= 0 {
+		hops = httpx.DefaultOptions.MaxRedirects
 	}
 	return interval * time.Duration(hops)
 }

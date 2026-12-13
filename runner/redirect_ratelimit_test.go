@@ -156,7 +156,7 @@ func TestRateLimitRedirectHeadroom(t *testing.T) {
 		{name: "no redirects followed", options: Options{RateLimit: 1, MaxRedirects: 10}},
 		{name: "one hop per second", options: Options{RateLimit: 1, FollowRedirects: true, MaxRedirects: 10}, want: 10 * time.Second},
 		{name: "host redirects per minute", options: Options{RateLimitMinute: 30, FollowHostRedirects: true, MaxRedirects: 3}, want: 6 * time.Second},
-		{name: "no hops allowed", options: Options{RateLimit: 1, FollowRedirects: true}},
+		{name: "unset max redirects keeps the client default", options: Options{RateLimit: 1, FollowRedirects: true}, want: 10 * time.Second},
 	}
 
 	for _, tt := range tests {
