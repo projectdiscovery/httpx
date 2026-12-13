@@ -153,6 +153,58 @@ func TestNoExcludeOutputFieldsKeepsEveryKey(t *testing.T) {
 	}
 }
 
+// gocsv flattens a nested struct into dotted columns, so -eof has to reach the
+// columns a field prints as well as the field itself.
+func TestExcludeOutputFieldsDropsFlattenedCSVColumns(t *testing.T) {
+	tests := []struct {
+		name    string
+		exclude string
+		gone    []string
+		kept    []string
+	}{
+		{
+			name:    "parent field",
+			exclude: "wordpress",
+			gone:    []string{"wordpress.Plugins", "wordpress.Themes"},
+		},
+		{
+			name:    "one flattened column",
+			exclude: "wordpress.Plugins",
+			gone:    []string{"wordpress.Plugins"},
+			kept:    []string{"wordpress.Themes"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outputPath := filepath.Join(t.TempDir(), "out.csv")
+			options := Options{
+				CSVOutput:           true,
+				Output:              outputPath,
+				ExcludeOutputFields: []string{tt.exclude},
+			}
+			runExclusionScan(t, &options)
+
+			content, err := os.ReadFile(outputPath)
+			require.NoError(t, err)
+			records, err := csv.NewReader(strings.NewReader(strings.TrimSpace(string(content)))).ReadAll()
+			require.NoError(t, err)
+			require.NotEmpty(t, records)
+
+			header := records[0]
+			for _, column := range tt.gone {
+				require.NotContains(t, header, column)
+			}
+			for _, column := range tt.kept {
+				require.Contains(t, header, column)
+			}
+			for _, record := range records[1:] {
+				require.Len(t, record, len(header), "row cells do not line up with the header")
+			}
+		})
+	}
+}
+
 func TestDropJSONKeepsKeyOrder(t *testing.T) {
 	exclusions := newFieldExclusions([]string{"failed"})
 	require.NotNil(t, exclusions)

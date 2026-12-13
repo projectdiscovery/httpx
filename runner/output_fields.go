@@ -16,6 +16,7 @@ import (
 type fieldExclusions struct {
 	jsonKeys  map[string]bool
 	columns   map[string]bool
+	wanted    map[string]bool
 	mdColumns map[int]bool
 }
 
@@ -34,7 +35,7 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 		return nil
 	}
 
-	exclusions := &fieldExclusions{jsonKeys: map[string]bool{}, columns: map[string]bool{}, mdColumns: map[int]bool{}}
+	exclusions := &fieldExclusions{jsonKeys: map[string]bool{}, columns: map[string]bool{}, wanted: wanted, mdColumns: map[int]bool{}}
 	resultType := reflect.TypeOf(Result{})
 	for i := 0; i < resultType.NumField(); i++ {
 		field := resultType.Field(i)
@@ -64,9 +65,8 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 		}
 	}
 
-	if len(exclusions.jsonKeys) == 0 && len(exclusions.columns) == 0 {
-		return nil
-	}
+	// A name can also match nothing but the flattened column it prints as, so
+	// the exclusions stay even when no field name or tag matched.
 
 	// The markdown indexes come from the table header, so the separator line
 	// and the rows lose the same cells as the header.
@@ -137,19 +137,38 @@ func (e *fieldExclusions) dropJSON(data []byte) ([]byte, error) {
 }
 
 // dropCSVHeader is the header without the excluded columns, plus the indexes a
-// row has to drop to match it.
+// row has to drop to match it. gocsv flattens a nested struct into dotted
+// columns (a WordPressInfo under csv:"wordpress" prints wordpress.Plugins and
+// wordpress.Themes), so a name also takes the columns below it.
 func (e *fieldExclusions) dropCSVHeader(header string) (string, []int) {
 	columns := strings.Split(header, ",")
 	kept := make([]string, 0, len(columns))
 	dropped := make([]int, 0, len(columns))
 	for i, column := range columns {
-		if e.columns[column] {
+		if e.columnExcluded(column) {
 			dropped = append(dropped, i)
 			continue
 		}
 		kept = append(kept, column)
 	}
 	return strings.Join(kept, ","), dropped
+}
+
+func (e *fieldExclusions) columnExcluded(column string) bool {
+	if e.columns[column] {
+		return true
+	}
+
+	lowered := strings.ToLower(column)
+	if e.wanted[lowered] {
+		return true
+	}
+	for name := range e.wanted {
+		if strings.HasPrefix(lowered, name+".") {
+			return true
+		}
+	}
+	return false
 }
 
 // dropCSVCells removes the given cells from one csv row and quotes what is
