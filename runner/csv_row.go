@@ -50,7 +50,7 @@ func collectCSVColumns(t reflect.Type, prefix string, index []int, out *[]csvCol
 		}
 
 		fieldType := field.Type
-		if fieldType.Kind() == reflect.Ptr {
+		if fieldType.Kind() == reflect.Pointer {
 			fieldType = fieldType.Elem()
 		}
 
@@ -80,7 +80,7 @@ func marshalsAsText(t reflect.Type) bool {
 func csvField(value reflect.Value, index []int) (reflect.Value, bool) {
 	for i, x := range index {
 		if i > 0 {
-			for value.Kind() == reflect.Ptr {
+			for value.Kind() == reflect.Pointer {
 				if value.IsNil() {
 					return reflect.Value{}, false
 				}
@@ -96,7 +96,7 @@ func csvField(value reflect.Value, index []int) (reflect.Value, bool) {
 // type that marshals itself as text as that text, and everything else as its
 // json, which is where a nil slice becomes "null" and a slice becomes an array.
 func csvCell(value reflect.Value) string {
-	for value.Kind() == reflect.Ptr || value.Kind() == reflect.Interface {
+	for value.Kind() == reflect.Pointer || value.Kind() == reflect.Interface {
 		if value.IsNil() {
 			return ""
 		}
