@@ -1154,6 +1154,9 @@ func (r *Runner) RunEnumeration() {
 
 		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *os.File
 		markdownHeaderWritten := false // guard to prevent writing the header multiple times
+		// A resumed scan appends to the files of the earlier run, so a header
+		// written unconditionally lands in the middle of them as data.
+		var csvFileHasContent, mdFileHasContent bool
 
 		if r.options.Output != "" && r.options.OutputAll {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
@@ -1162,8 +1165,10 @@ func (r *Runner) RunEnumeration() {
 			defer r.closeOutput(jsonFile)
 			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+".csv")
 			defer r.closeOutput(csvFile)
+			csvFileHasContent = r.options.Resume && hasContent(r.options.Output+".csv")
 			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+".md")
 			defer r.closeOutput(mdFile)
+			mdFileHasContent = r.options.Resume && hasContent(r.options.Output+".md")
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
@@ -1189,6 +1194,7 @@ func (r *Runner) RunEnumeration() {
 			}
 			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
 			defer r.closeOutput(csvFile)
+			csvFileHasContent = r.options.Resume && hasContent(r.options.Output+ext)
 		}
 
 		if r.options.Output != "" && r.options.MarkDownOutput && mdFile == nil {
@@ -1198,14 +1204,18 @@ func (r *Runner) RunEnumeration() {
 			}
 			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
 			defer r.closeOutput(mdFile)
+			mdFileHasContent = r.options.Resume && hasContent(r.options.Output+ext)
 		}
+		markdownHeaderWritten = mdFileHasContent
 
 		if r.options.CSVOutput {
 			outEncoding := strings.ToLower(r.options.CSVOutputEncoding)
 			switch outEncoding {
 			case "": // no encoding do nothing
 			case "utf-8", "utf8":
-				r.writeOutput(&csvFile, "\xEF\xBB\xBF")
+				if !csvFileHasContent {
+					r.writeOutput(&csvFile, "\xEF\xBB\xBF")
+				}
 			default: // unknown encoding
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
@@ -1214,7 +1224,9 @@ func (r *Runner) RunEnumeration() {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
 
-			r.writeOutput(&csvFile, headers+"\n")
+			if !csvFileHasContent {
+				r.writeOutput(&csvFile, headers+"\n")
+			}
 		}
 		if r.options.StoreResponseDir != "" {
 			var err error
@@ -1791,6 +1803,14 @@ func openOrCreateFile(resume bool, filename string) *os.File {
 		gologger.Fatal().Msgf("Could not open/create output file '%s': %s\n", filename, err)
 	}
 	return f
+}
+
+// hasContent reports whether a file that was opened for appending already held
+// bytes from an earlier run. A header written into such a file lands in the
+// middle of it as data, so the writers only write a header into an empty file.
+func hasContent(filename string) bool {
+	info, err := os.Stat(filename)
+	return err == nil && info.Size() > 0
 }
 
 func (r *Runner) writeOutput(file **os.File, data string) {
