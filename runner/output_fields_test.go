@@ -1,0 +1,182 @@
+package runner
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func runExclusionScan(t *testing.T, options *Options) {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("excluded fields"))
+	}))
+	t.Cleanup(srv.Close)
+
+	options.Threads = 1
+	options.RateLimit = 10
+	options.Timeout = 5
+	options.Methods = http.MethodGet
+	options.Delay = -1
+	options.NoFallbackScheme = true
+	options.DisableStdout = true
+	options.InputTargetHost = []string{srv.URL}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+	require.NoError(t, r.Err())
+}
+
+// -eof zeroed the struct field, but a field whose json tag has no omitempty
+// still marshals its zero value, so -eof status_code, failed and timestamp
+// changed nothing in the output.
+func TestExcludeOutputFieldsDropsJSONKeys(t *testing.T) {
+	outputPath := filepath.Join(t.TempDir(), "out.json")
+	options := Options{
+		JSONOutput:          true,
+		Output:              outputPath,
+		ExcludeOutputFields: []string{"status_code", "failed", "timestamp"},
+	}
+	runExclusionScan(t, &options)
+
+	content, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(content))), &decoded))
+	for _, key := range []string{"status_code", "failed", "timestamp"} {
+		require.NotContains(t, decoded, key)
+	}
+	require.Contains(t, decoded, "url")
+	require.Contains(t, decoded, "host")
+}
+
+// The csv column stays in the header when the field is only zeroed, and the
+// row keeps a cell for it, so the two disagree with what -eof asked for.
+func TestExcludeOutputFieldsDropsCSVColumns(t *testing.T) {
+	outputPath := filepath.Join(t.TempDir(), "out.csv")
+	options := Options{
+		CSVOutput:           true,
+		Output:              outputPath,
+		ExcludeOutputFields: []string{"status_code", "tech"},
+	}
+	runExclusionScan(t, &options)
+
+	content, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+
+	records, err := csv.NewReader(strings.NewReader(strings.TrimSpace(string(content)))).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, records, 2, "expected a header and one row: %q", string(content))
+
+	header := records[0]
+	require.NotContains(t, header, "status_code")
+	require.NotContains(t, header, "tech")
+	require.Contains(t, header, "url")
+	require.Len(t, records[1], len(header), "row cells do not line up with the header")
+}
+
+func TestExcludeOutputFieldsDropsMarkdownColumns(t *testing.T) {
+	outputPath := filepath.Join(t.TempDir(), "out.md")
+	options := Options{
+		MarkDownOutput:      true,
+		Output:              outputPath,
+		ExcludeOutputFields: []string{"status_code", "words"},
+	}
+	runExclusionScan(t, &options)
+
+	content, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+
+	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
+	require.Len(t, lines, 3, "expected a header, a separator and one row: %q", string(content))
+
+	header := trimmedCells(splitMarkdownCells(lines[0]))
+	require.NotContains(t, header, "status_code")
+	require.NotContains(t, header, "words")
+	require.Contains(t, header, "url")
+	require.Len(t, splitMarkdownCells(lines[1]), len(header), "the separator does not match the header")
+	require.Len(t, splitMarkdownCells(lines[2]), len(header), "the row does not match the header")
+}
+
+func trimmedCells(cells []string) []string {
+	trimmed := make([]string, len(cells))
+	for i, cell := range cells {
+		trimmed[i] = strings.TrimSpace(cell)
+	}
+	return trimmed
+}
+
+// A field named by its Go name, which is what -eof accepted before, still goes.
+func TestExcludeOutputFieldsAcceptsGoFieldName(t *testing.T) {
+	outputPath := filepath.Join(t.TempDir(), "out.json")
+	options := Options{
+		JSONOutput:          true,
+		Output:              outputPath,
+		ExcludeOutputFields: []string{"URL"},
+	}
+	runExclusionScan(t, &options)
+
+	content, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(content))), &decoded))
+	require.NotContains(t, decoded, "url")
+	require.Contains(t, decoded, "host")
+}
+
+// Without -eof the output keeps every key it had.
+func TestNoExcludeOutputFieldsKeepsEveryKey(t *testing.T) {
+	outputPath := filepath.Join(t.TempDir(), "out.json")
+	options := Options{JSONOutput: true, Output: outputPath}
+	runExclusionScan(t, &options)
+
+	content, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(string(content))), &decoded))
+	for _, key := range []string{"status_code", "failed", "timestamp", "url"} {
+		require.Contains(t, decoded, key)
+	}
+}
+
+func TestDropJSONKeepsKeyOrder(t *testing.T) {
+	exclusions := newFieldExclusions([]string{"failed"})
+	require.NotNil(t, exclusions)
+
+	dropped, err := exclusions.dropJSON([]byte(`{"timestamp":"t","failed":false,"url":"u","status_code":200}`))
+	require.NoError(t, err)
+	require.Equal(t, `{"timestamp":"t","url":"u","status_code":200}`, string(dropped))
+}
+
+// An escaped pipe inside a cell is not a column separator, so dropping a
+// column must not split that cell.
+func TestDropMarkdownColumnsKeepsEscapedPipes(t *testing.T) {
+	exclusions := newFieldExclusions([]string{"failed"})
+	require.NotNil(t, exclusions)
+
+	result := Result{Title: "a|b", URL: "http://x"}
+	dropped := exclusions.dropMarkdownColumns(result.MarkdownHeader() + result.MarkdownRow(nil))
+
+	lines := strings.Split(strings.TrimSpace(dropped), "\n")
+	require.Len(t, lines, 3)
+
+	header := trimmedCells(splitMarkdownCells(lines[0]))
+	require.NotContains(t, header, "failed")
+	require.Len(t, splitMarkdownCells(lines[1]), len(header))
+	require.Len(t, splitMarkdownCells(lines[2]), len(header))
+	require.Contains(t, lines[2], `a\|b`, "the escaped pipe in the title was split")
+}

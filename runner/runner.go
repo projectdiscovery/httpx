@@ -1154,6 +1154,8 @@ func (r *Runner) RunEnumeration() {
 
 		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *os.File
 		markdownHeaderWritten := false // guard to prevent writing the header multiple times
+		exclusions := newFieldExclusions(r.options.ExcludeOutputFields)
+		var droppedCSVColumns []int
 
 		if r.options.Output != "" && r.options.OutputAll {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
@@ -1210,6 +1212,9 @@ func (r *Runner) RunEnumeration() {
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
 			headers := Result{}.CSVHeader()
+			if exclusions != nil {
+				headers, droppedCSVColumns = exclusions.dropCSVHeader(headers)
+			}
 			if !r.options.OutputAll && !jsonAndCsvAndMD {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
@@ -1538,6 +1543,11 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.JSONOutput {
 				row := resp.JSON(&r.scanopts)
+				if exclusions != nil {
+					if dropped, err := exclusions.dropJSON([]byte(row)); err == nil {
+						row = string(dropped)
+					}
+				}
 
 				if !r.options.OutputAll && !jsonAndCsvAndMD {
 					gologger.Silent().Msgf("%s\n", row)
@@ -1548,6 +1558,9 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.CSVOutput {
 				row := resp.CSVRow(&r.scanopts)
+				if exclusions != nil {
+					row = dropCSVCells(row, droppedCSVColumns)
+				}
 
 				if !r.options.OutputAll && !jsonAndCsvAndMD {
 					gologger.Silent().Msgf("%s\n", row)
@@ -1559,6 +1572,9 @@ func (r *Runner) RunEnumeration() {
 			if r.options.MarkDownOutput || r.options.OutputAll {
 				if !markdownHeaderWritten {
 					header := resp.MarkdownHeader()
+					if exclusions != nil {
+						header = exclusions.dropMarkdownColumns(header)
+					}
 					if !r.options.OutputAll {
 						gologger.Silent().Msgf("%s", header)
 					}
@@ -1567,6 +1583,9 @@ func (r *Runner) RunEnumeration() {
 				}
 
 				row := resp.MarkdownRow(&r.scanopts)
+				if exclusions != nil {
+					row = exclusions.dropMarkdownColumns(row)
+				}
 
 				if !r.options.OutputAll {
 					gologger.Silent().Msgf("%s", row)
