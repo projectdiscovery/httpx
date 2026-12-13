@@ -99,7 +99,9 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 	if contentTypes, ok := headers["Content-Type"]; ok {
 		contentType := strings.ToLower(strings.Join(contentTypes, ";"))
 		// the charset parameter value can be a quoted string (charset="gbk")
-		contentType = strings.NewReplacer(`"`, "", `'`, "").Replace(contentType)
+		if strings.ContainsAny(contentType, `"'`) {
+			contentType = strings.Map(dropQuotes, contentType)
+		}
 
 		switch {
 		case charsetParamIs(contentType, "gb2312"), charsetParamIs(contentType, "gbk"):
@@ -126,16 +128,7 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 	}
 
 	// Charset declared in a meta tag. This runs when the header is missing too.
-	var match = reContentType.FindSubmatch(data)
-	var mcontentType = ""
-	if len(match) != 0 {
-		for i, v := range match {
-			if string(v) != "" && i != 0 {
-				mcontentType = string(v)
-			}
-		}
-		mcontentType = strings.TrimRight(strings.ToLower(mcontentType), ",.")
-	}
+	mcontentType := metaCharset(data)
 	switch mcontentType {
 	case "gb2312", "gbk":
 		return Decodegbk(data)
@@ -143,4 +136,79 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 		return Decodebig5(data)
 	}
 	return decodeCharset(data, mcontentType)
+}
+
+// dropQuotes removes the quotes around a charset parameter value.
+func dropQuotes(r rune) rune {
+	if r == '"' || r == '\'' {
+		return -1
+	}
+	return r
+}
+
+// metaTagWindow bounds how much of the page is read from a "<" that starts a
+// meta tag. The pattern cannot cross a ">", so a window that holds the tag is
+// enough; this only leaves out an unterminated tag whose charset sits more than
+// this far from its start.
+const metaTagWindow = 1024
+
+// metaCharset returns the charset declared by the first meta tag of the page
+// that declares one, lowercased and stripped of the trailing separators, or ""
+// when the page declares none.
+//
+// It walks the "<" of the page and runs the pattern only on one that starts a
+// meta tag: the pattern is case-insensitive, so searching the whole page with
+// it walks every byte through the regexp engine, which on a large page costs
+// more than reading the body does.
+func metaCharset(data []byte) string {
+	rest := data
+	for len(rest) > 0 {
+		start := bytes.IndexByte(rest, '<')
+		if start < 0 {
+			return ""
+		}
+		rest = rest[start:]
+		if isMetaTagStart(rest) {
+			window := rest
+			if end := bytes.IndexByte(window, '>'); end >= 0 {
+				window = window[:end+1]
+			} else if len(window) > metaTagWindow {
+				window = window[:metaTagWindow]
+			}
+			if match := reContentType.FindSubmatch(window); len(match) != 0 {
+				charset := ""
+				for i, v := range match {
+					if len(v) != 0 && i != 0 {
+						charset = string(v)
+					}
+				}
+				return strings.TrimRight(strings.ToLower(charset), ",.")
+			}
+		}
+		rest = rest[1:]
+	}
+	return ""
+}
+
+// isMetaTagStart reports whether tag begins a meta tag: "<meta" in any case,
+// followed by what the pattern's word boundary needs.
+func isMetaTagStart(tag []byte) bool {
+	const name = "meta"
+	if len(tag) < 1+len(name) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := tag[1+i] | 0x20
+		if c != name[i] {
+			return false
+		}
+	}
+	if len(tag) > 1+len(name) {
+		c := tag[1+len(name)]
+		// a word character after the name makes it a longer word
+		if c == '_' || ('0' <= c && c <= '9') || ('a' <= c|0x20 && c|0x20 <= 'z') {
+			return false
+		}
+	}
+	return true
 }
