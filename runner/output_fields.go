@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,10 @@ type fieldExclusions struct {
 // errNotAnObject says a value is not a json object, so there is nothing inside
 // it to drop.
 var errNotAnObject = errors.New("not a json object")
+
+// textMarshalerType marks a struct that prints as text, such as time.Time, and
+// so is one column rather than an object of keys.
+var textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
 
 func newFieldExclusions(fields []string) *fieldExclusions {
 	if len(fields) == 0 {
@@ -113,10 +118,18 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 			continue
 		}
 		// A column that prints a whole object gets the nested exclusions in its
-		// cell, the way the json output does.
+		// cell, the way the json output does. A column that prints a scalar does
+		// not: a title whose text happens to look like json is still a string.
 		for j := 0; j < resultType.NumField(); j++ {
 			field := resultType.Field(j)
 			if tagName(field.Tag.Get("md")) != name {
+				continue
+			}
+			fieldType := field.Type
+			if fieldType.Kind() == reflect.Pointer {
+				fieldType = fieldType.Elem()
+			}
+			if fieldType.Kind() != reflect.Struct || reflect.PointerTo(fieldType).Implements(textMarshalerType) {
 				continue
 			}
 			if nested := exclusions.nested[tagName(field.Tag.Get("json"))]; len(nested) > 0 {

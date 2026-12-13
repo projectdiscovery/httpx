@@ -275,6 +275,21 @@ func TestExcludeOutputFieldsDropsNestedMarkdownKey(t *testing.T) {
 	require.Contains(t, cell, "themes")
 }
 
+// A column that prints a scalar is never treated as an object, even when the
+// text it holds looks like json.
+func TestExcludeOutputFieldsKeepsJSONLookingMarkdownScalar(t *testing.T) {
+	exclusions := newFieldExclusions([]string{"title.foo"})
+	require.NotNil(t, exclusions)
+
+	title := `{"foo":"secret","bar":"keep"}`
+	result := Result{URL: "https://example.com/", Title: title}
+	dropped := exclusions.dropMarkdownColumns(result.MarkdownHeader() + result.MarkdownRow(nil))
+
+	lines := strings.Split(strings.TrimSpace(dropped), "\n")
+	require.Len(t, lines, 3)
+	require.Contains(t, lines[2], `{"foo":"secret","bar":"keep"}`, "the title text must be untouched: %s", lines[2])
+}
+
 func TestDropJSONKeepsKeyOrder(t *testing.T) {
 	exclusions := newFieldExclusions([]string{"failed"})
 	require.NotNil(t, exclusions)
