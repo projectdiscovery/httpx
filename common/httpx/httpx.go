@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/textproto"
 	"net/url"
 	"strconv"
@@ -377,9 +378,8 @@ get_response:
 	// 304 - Not Modified => no body the response terminates with latest header newline
 	shouldSkipBodyRead := generic.EqualsAny(httpresp.StatusCode, http.StatusSwitchingProtocols, http.StatusNotModified)
 
-	// the body is capped before dumping the response to avoid loading unbounded
-	// bodies (or infinite streams) in memory
-	bodyTruncated := h.Options.MaxResponseBodySizeToRead > 0 && httpresp.ContentLength > h.Options.MaxResponseBodySizeToRead
+	// the body is capped before reading it to avoid loading unbounded bodies
+	// (or infinite streams) in memory
 	if h.Options.MaxResponseBodySizeToRead > 0 {
 		origBody := httpresp.Body
 		httpresp.Body = &readCloser{
@@ -402,42 +402,45 @@ get_response:
 		}()
 	}
 
-	// httputil.DumpResponse does not handle websockets
-	headers, rawResp, err := pdhttputil.DumpResponseHeadersAndRaw(httpresp)
+	// The headers are dumped on their own and the raw response is assembled
+	// from them and the body read below: that is the form the full-response
+	// dump produced anyway, as it wrote the headers and then the body. Reading
+	// the body once instead of once per dump keeps a response to a single copy
+	// of it, where the full dump made two more.
+	headers, err := dumpResponseHeaders(httpresp)
 	if err != nil {
 		if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
 			shouldIgnoreErrors = true
 			shouldIgnoreBodyErrors = true
 		}
-
-		// Serializing a response whose body was capped fails with "ContentLength=x with
-		// Body length y", although headers and the truncated body are dumped correctly.
-		// An intentional truncation must not turn a valid response into a failed one.
-		if bodyTruncated && stringsutil.ContainsAny(err.Error(), "with Body length") {
-			shouldIgnoreErrors = true
-		}
-
-		// Edge case - some servers respond with gzip encoding header but uncompressed body, in this case the standard library configures the reader as gzip, triggering an error when read.
-		// The bytes slice is not accessible because of abstraction, therefore we need to perform the request again tampering the Accept-Encoding header
-		if !gzipRetry && strings.Contains(err.Error(), "gzip: invalid header") {
-			gzipRetry = true
-			req.Header.Set("Accept-Encoding", "identity")
-			goto get_response
-		}
 		if !shouldIgnoreErrors {
 			return nil, err
 		}
 	}
-	resp.Raw = string(rawResp)
-	resp.RawHeaders = string(headers)
 	var respbody []byte
 	if !shouldSkipBodyRead {
-		var err error
-		respbody, err = io.ReadAll(io.LimitReader(httpresp.Body, h.Options.MaxResponseBodySizeToRead))
-		if err != nil && !shouldIgnoreBodyErrors {
-			return nil, err
+		respbody, err = readResponseBody(httpresp.Body, httpresp.ContentLength, h.Options.MaxResponseBodySizeToRead)
+		if err != nil {
+			if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
+				shouldIgnoreErrors = true
+				shouldIgnoreBodyErrors = true
+			}
+
+			// Edge case - some servers respond with gzip encoding header but uncompressed body, in this case the standard library configures the reader as gzip, triggering an error when read.
+			// The bytes slice is not accessible because of abstraction, therefore we need to perform the request again tampering the Accept-Encoding header
+			if !gzipRetry && strings.Contains(err.Error(), "gzip: invalid header") {
+				gzipRetry = true
+				req.Header.Set("Accept-Encoding", "identity")
+				_ = httpresp.Body.Close()
+				goto get_response
+			}
+			if !shouldIgnoreBodyErrors {
+				return nil, err
+			}
 		}
 	}
+	resp.RawHeaders = string(headers)
+	resp.Raw = buildRawResponse(headers, respbody)
 
 	closeErr := httpresp.Body.Close()
 	if closeErr != nil && !shouldIgnoreBodyErrors {
@@ -524,6 +527,58 @@ get_response:
 	resp.Duration = time.Since(timeStart)
 
 	return &resp, nil
+}
+
+// maxPreallocSize bounds the buffer a response body reserves up front from the
+// length the server advertised, so a server that advertises a huge body cannot
+// make the client reserve it before sending a byte.
+const maxPreallocSize = 8 << 20
+
+// dumpResponseHeaders returns the status line and headers of resp, in the form
+// a raw response dump starts with.
+func dumpResponseHeaders(resp *http.Response) ([]byte, error) {
+	// httputil.DumpResponse does not handle websockets and informational
+	// responses, which keep the plain form the full-response dump gave them.
+	if resp.StatusCode >= http.StatusContinue && resp.StatusCode <= http.StatusEarlyHints {
+		var raw strings.Builder
+		raw.WriteString(resp.Status + "\n")
+		for h, v := range resp.Header {
+			fmt.Fprintf(&raw, "%s: %s\n", h, v)
+		}
+		return []byte(raw.String()), nil
+	}
+	return httputil.DumpResponse(resp, false)
+}
+
+// readResponseBody reads body into a buffer reserved from the advertised length
+// when there is one: bytes.Buffer.ReadFrom doubles the buffer as it grows, so a
+// body of a known length costs up to twice its size without it. maxSize is the
+// cap the caller applies to the reader, and only limits what is reserved here.
+func readResponseBody(body io.Reader, size, maxSize int64) ([]byte, error) {
+	if maxSize > 0 && size > maxSize {
+		size = maxSize
+	}
+	if size > maxPreallocSize {
+		size = maxPreallocSize
+	}
+	var buf bytes.Buffer
+	if size > 0 {
+		// the extra MinRead keeps ReadFrom from growing the buffer again for
+		// the first read it does
+		buf.Grow(int(size) + bytes.MinRead)
+	}
+	_, err := buf.ReadFrom(body)
+	return buf.Bytes(), err
+}
+
+// buildRawResponse assembles the response as it was received: the dumped headers
+// followed by the body, the bytes the full-response dump wrote.
+func buildRawResponse(headers, body []byte) string {
+	var raw strings.Builder
+	raw.Grow(len(headers) + len(body))
+	raw.Write(headers)
+	raw.Write(body)
+	return raw.String()
 }
 
 // RequestOverride contains the URI path to override the request
