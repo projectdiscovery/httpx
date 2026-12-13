@@ -110,7 +110,8 @@ func TestSingleFormatKeepsExactOutputPath(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "-json alone must not add an extension")
 }
 
-// -oa keeps writing every format next to the -o path. The cli sets the three
+// -oa keeps writing every format next to the -o path. ParseOptions turns on
+// -json and -csv for -oa, so this is the options shape a -oa scan runs with. The cli sets the three
 // format flags for -oa, so this is the options shape a -oa scan runs with.
 func TestOutputAllWritesEveryFormat(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "out")
@@ -122,16 +123,4 @@ func TestOutputAllWritesEveryFormat(t *testing.T) {
 		require.NoErrorf(t, err, "missing %q output file", name)
 		require.NotZero(t, info.Size(), "%q output file is empty", name)
 	}
-}
-
-// The buffered writer is flushed when the scan ends: the last line of a scan
-// belongs in the file, not in a buffer that is dropped on close.
-func TestOutputFileFlushesOnClose(t *testing.T) {
-	base := filepath.Join(t.TempDir(), "out")
-	options := Options{JSONOutput: true, Output: base}
-	runOutputScan(t, &options)
-
-	content, err := os.ReadFile(base)
-	require.NoError(t, err)
-	require.True(t, strings.HasSuffix(string(content), "\n"), "the last line was left in the buffer: %q", string(content))
 }

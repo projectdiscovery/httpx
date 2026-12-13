@@ -1152,26 +1152,25 @@ func (r *Runner) RunEnumeration() {
 			}
 		}()
 
-		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *outputFile
+		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *os.File
 		markdownHeaderWritten := false // guard to prevent writing the header multiple times
 
 		if r.options.Output != "" && r.options.OutputAll {
-			plainFile = openOutputFile(r.options.Resume, r.options.Output)
+			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
 			defer r.closeOutput(plainFile)
-			jsonFile = openOutputFile(r.options.Resume, r.options.Output+".json")
+			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+".json")
 			defer r.closeOutput(jsonFile)
-			csvFile = openOutputFile(r.options.Resume, r.options.Output+".csv")
+			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+".csv")
 			defer r.closeOutput(csvFile)
-			mdFile = openOutputFile(r.options.Resume, r.options.Output+".md")
+			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+".md")
 			defer r.closeOutput(mdFile)
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
 		jsonAndCsvAndMD := (r.options.JSONOutput && r.options.CSVOutput && r.options.MarkDownOutput)
-		// One structured format keeps the exact -o path. Two of them used to
-		// share it: the second open truncated the first writer's file and then
-		// both appended, so a csv header and row ended up inside a json line.
-		// Every format that writes alongside another one gets its own file.
+		// One structured format keeps the exact -o path. When several write,
+		// each gets its own extension, because two writers on one path
+		// truncate and interleave each other's lines.
 		structuredFormats := 0
 		for _, enabled := range []bool{r.options.JSONOutput, r.options.CSVOutput, r.options.MarkDownOutput} {
 			if enabled {
@@ -1184,24 +1183,23 @@ func (r *Runner) RunEnumeration() {
 			}
 			return ""
 		}
-
 		if r.options.Output != "" && plainFile == nil && !jsonOrCsvOrMD {
-			plainFile = openOutputFile(r.options.Resume, r.options.Output)
+			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
 			defer r.closeOutput(plainFile)
 		}
 
 		if r.options.Output != "" && r.options.JSONOutput && jsonFile == nil {
-			jsonFile = openOutputFile(r.options.Resume, r.options.Output+formatExt(".json"))
+			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+formatExt(".json"))
 			defer r.closeOutput(jsonFile)
 		}
 
 		if r.options.Output != "" && r.options.CSVOutput && csvFile == nil {
-			csvFile = openOutputFile(r.options.Resume, r.options.Output+formatExt(".csv"))
+			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+formatExt(".csv"))
 			defer r.closeOutput(csvFile)
 		}
 
 		if r.options.Output != "" && r.options.MarkDownOutput && mdFile == nil {
-			mdFile = openOutputFile(r.options.Resume, r.options.Output+formatExt(".md"))
+			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+formatExt(".md"))
 			defer r.closeOutput(mdFile)
 		}
 
@@ -1222,20 +1220,36 @@ func (r *Runner) RunEnumeration() {
 			r.writeOutput(&csvFile, headers+"\n")
 		}
 		if r.options.StoreResponseDir != "" {
+			var err error
 			responseDirPath := filepath.Join(r.options.StoreResponseDir, "response")
 			if err := os.MkdirAll(responseDirPath, 0755); err != nil {
 				gologger.Fatal().Msgf("Could not create response directory '%s': %s\n", responseDirPath, err)
 			}
 			indexPath := filepath.Join(responseDirPath, "index.txt")
 			// Append if resume is enabled or skip-dedupe is enabled (never truncate with -sd)
-			indexFile = openOutputFile(r.options.Resume || r.options.SkipDedupe, indexPath)
+			if r.options.Resume || r.options.SkipDedupe {
+				indexFile, err = os.OpenFile(indexPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+			} else {
+				indexFile, err = os.Create(indexPath)
+			}
+			if err != nil {
+				gologger.Fatal().Msgf("Could not open/create index file '%s': %s\n", indexPath, err)
+			}
 			defer r.closeOutput(indexFile)
 		}
 
 		if r.options.Screenshot {
+			var err error
 			indexScreenshotPath := filepath.Join(r.options.StoreResponseDir, "screenshot", "index_screenshot.txt")
 			// Append if resume is enabled or skip-dedupe is enabled (never truncate with -sd)
-			indexScreenshotFile = openOutputFile(r.options.Resume || r.options.SkipDedupe, indexScreenshotPath)
+			if r.options.Resume || r.options.SkipDedupe {
+				indexScreenshotFile, err = os.OpenFile(indexScreenshotPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+			} else {
+				indexScreenshotFile, err = os.Create(indexScreenshotPath)
+			}
+			if err != nil {
+				gologger.Fatal().Msgf("Could not open/create index screenshot file '%s': %s\n", indexScreenshotPath, err)
+			}
 			defer r.closeOutput(indexScreenshotFile)
 		}
 
@@ -1768,17 +1782,7 @@ func logFilteredErrorPage(fileName, url string) (err error) {
 	return nil
 }
 
-// outputFile is an output file with a buffered writer in front of it. A scan
-// writes one line per result per format, so writing straight to the file costs
-// a write syscall for every line; the buffer pays one per 64 KiB instead.
-type outputFile struct {
-	file *os.File
-	buf  *bufio.Writer
-}
-
-const outputFileBufferSize = 64 * 1024
-
-func openOutputFile(resume bool, filename string) *outputFile {
+func openOrCreateFile(resume bool, filename string) *os.File {
 	var err error
 	var f *os.File
 	if resume {
@@ -1789,31 +1793,21 @@ func openOutputFile(resume bool, filename string) *outputFile {
 	if err != nil {
 		gologger.Fatal().Msgf("Could not open/create output file '%s': %s\n", filename, err)
 	}
-	return &outputFile{file: f, buf: bufio.NewWriterSize(f, outputFileBufferSize)}
+	return f
 }
 
-func (f *outputFile) Name() string { return f.file.Name() }
-
-func (r *Runner) writeOutput(file **outputFile, data string) {
+func (r *Runner) writeOutput(file **os.File, data string) {
 	if *file == nil {
 		return
 	}
-	if _, err := (*file).buf.WriteString(data); err != nil {
+	if _, err := (*file).WriteString(data); err != nil {
 		r.setOutputError(fmt.Errorf("could not write output file '%s': %w", (*file).Name(), err))
 		*file = nil
 	}
 }
 
-// closeOutput flushes what the buffer still holds before closing the file, so
-// the last lines of a scan reach the file and a failed flush is not silent.
-func (r *Runner) closeOutput(file *outputFile) {
-	if file == nil {
-		return
-	}
-	if err := file.buf.Flush(); err != nil {
-		r.setOutputError(fmt.Errorf("could not write output file '%s': %w", file.Name(), err))
-	}
-	if err := file.file.Close(); err != nil {
+func (r *Runner) closeOutput(file *os.File) {
+	if err := file.Close(); err != nil {
 		r.setOutputError(fmt.Errorf("could not close output file '%s': %w", file.Name(), err))
 	}
 }
