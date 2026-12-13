@@ -29,6 +29,10 @@ func TestResumeDoesNotWriteHeaderTwice(t *testing.T) {
 		mode    string
 		prefill string
 		header  string
+		// The header the resumed run has to write itself: none into a file the
+		// earlier run already filled, one into an empty or missing file.
+		wantHeaderLines int
+		noPrefillFile   bool
 	}{
 		{
 			name:    "csv header",
@@ -48,13 +52,28 @@ func TestResumeDoesNotWriteHeaderTwice(t *testing.T) {
 			prefill: "| timestamp | url |\n|---|---|\n| 2026-01-01T00:00:00Z | http://127.0.0.1 |\n",
 			header:  "| timestamp |",
 		},
+		{
+			name:            "csv into an empty file",
+			mode:            "csv",
+			header:          csvHeader,
+			wantHeaderLines: 1,
+		},
+		{
+			name:            "markdown into a missing file",
+			mode:            "md",
+			header:          "| timestamp |",
+			wantHeaderLines: 1,
+			noPrefillFile:   true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			outputPath := filepath.Join(dir, "out")
-			require.NoError(t, os.WriteFile(outputPath, []byte(tt.prefill), 0600))
+			if !tt.noPrefillFile {
+				require.NoError(t, os.WriteFile(outputPath, []byte(tt.prefill), 0600))
+			}
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte("resume header"))
@@ -88,7 +107,7 @@ func TestResumeDoesNotWriteHeaderTwice(t *testing.T) {
 					rowLines++
 				}
 			}
-			require.Zero(t, headerLines, "the resumed run wrote the header again: %q", string(content))
+			require.Equal(t, tt.wantHeaderLines, headerLines, "wrong number of headers written by the resumed run: %q", string(content))
 			require.NotZero(t, rowLines, "the resumed run wrote no row: %q", string(content))
 		})
 	}
