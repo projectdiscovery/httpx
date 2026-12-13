@@ -1450,7 +1450,9 @@ func (r *Runner) RunEnumeration() {
 
 				var responsePath, screenshotPath, screenshotPathRel string
 				// store response
-				if r.scanopts.StoreResponse || r.scanopts.StoreChain {
+				// A response the analyze step already stored carries its path, and
+				// storing it again wrote the same bytes a second time.
+				if (r.scanopts.StoreResponse || r.scanopts.StoreChain) && resp.StoredResponsePath == "" {
 					if r.scanopts.OmitBody && resp.Response != nil {
 						resp.Raw = resp.Response.RawHeaders
 					}
@@ -1469,10 +1471,11 @@ func (r *Runner) RunEnumeration() {
 					data = append(data, respRaw...)
 					data = append(data, []byte("\n\n\n")...)
 					data = append(data, []byte(resp.URL)...)
-					if err := writeResultFile(responseBaseDir, responsePath, data); err != nil {
+					if storedPath, err := writeUniqueResultFile(responseBaseDir, responsePath, data); err != nil {
 						r.setOutputError(err)
+					} else {
+						resp.StoredResponsePath = storedPath
 					}
-					resp.StoredResponsePath = responsePath
 				}
 
 				if r.scanopts.Screenshot {
@@ -1817,6 +1820,42 @@ func writeResultFile(dir, path string, data []byte) error {
 		return fmt.Errorf("could not write file '%s': %w", path, err)
 	}
 	return nil
+}
+
+// writeUniqueResultFile writes a stored response to path, or to path_1,
+// path_2 ... when an earlier response of the same target already took the name,
+// and returns the path it wrote. Two responses for one target - the same target
+// listed twice with -sd, or a repeated scan - used to overwrite each other
+// whenever a matcher or filter sent the write through the output loop, and the
+// index then pointed twice at the one file that was left.
+func writeUniqueResultFile(dir, path string, data []byte) (string, error) {
+	if err := fileutil.CreateFolder(dir); err != nil {
+		return "", fmt.Errorf("could not create directory '%s': %w", dir, err)
+	}
+
+	basePath := strings.TrimSuffix(path, ".txt")
+	for idx := 0; ; idx++ {
+		targetPath := path
+		if idx > 0 {
+			targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
+		}
+
+		f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if err == nil {
+			_, writeErr := f.Write(data)
+			closeErr := f.Close()
+			if writeErr != nil {
+				return targetPath, fmt.Errorf("could not write file '%s': %w", targetPath, writeErr)
+			}
+			if closeErr != nil {
+				return targetPath, fmt.Errorf("could not close file '%s': %w", targetPath, closeErr)
+			}
+			return targetPath, nil
+		}
+		if !os.IsExist(err) {
+			return "", fmt.Errorf("could not create file '%s': %w", targetPath, err)
+		}
+	}
 }
 
 func (r *Runner) GetScanOpts() ScanOptions {
@@ -2826,32 +2865,12 @@ retry:
 			data = append(data, respRaw...)
 			data = append(data, []byte("\n\n\n")...)
 			data = append(data, []byte(fullURL)...)
-			_ = fileutil.CreateFolder(responseBaseDir)
-
-			basePath := strings.TrimSuffix(responsePath, ".txt")
-			var idx int
-			for idx = 0; ; idx++ {
-				targetPath := responsePath
-				if idx > 0 {
-					targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
-				}
-				f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-				if err == nil {
-					_, writeErr := f.Write(data)
-					_ = f.Close()
-					if writeErr != nil {
-						gologger.Error().Msgf("Could not write to '%s': %s", targetPath, writeErr)
-					}
-					break
-				}
-				if !os.IsExist(err) {
-					gologger.Error().Msgf("Failed to create file '%s': %s", targetPath, err)
-					break
-				}
-			}
-
-			if idx > 0 {
-				fileNameHash = fmt.Sprintf("%s_%d", hash, idx)
+			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, responsePath, data)
+			if storeErr != nil {
+				gologger.Error().Msgf("%s", storeErr)
+			} else {
+				fileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
+				responsePath = storedPath
 			}
 		}
 	}
@@ -3050,6 +3069,9 @@ retry:
 		result.Fqdns = resp.BodyDomains.Fqdns
 		result.Domains = resp.BodyDomains.Domains
 	}
+	// The analyze step stored the response itself when no matcher or filter was
+	// active; the output loop reads this to know it must not store it again.
+	result.StoredResponsePath = responsePath
 	if r.options.Trace {
 		result.Trace = req.TraceInfo
 	}
