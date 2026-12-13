@@ -149,7 +149,8 @@ func dropQuotes(r rune) rune {
 // metaTagWindow bounds how much of the page is read from a "<" that starts a
 // meta tag. The pattern cannot cross a ">", so a window that holds the tag is
 // enough; this only leaves out an unterminated tag whose charset sits more than
-// this far from its start.
+// this far from its start. It also bounds the work: each window is examined
+// once and the walk moves past it.
 const metaTagWindow = 1024
 
 // metaCharset returns the charset declared by the first meta tag of the page
@@ -161,31 +162,39 @@ const metaTagWindow = 1024
 // it walks every byte through the regexp engine, which on a large page costs
 // more than reading the body does.
 func metaCharset(data []byte) string {
-	rest := data
-	for len(rest) > 0 {
+	for rest := data; len(rest) > 0; {
 		start := bytes.IndexByte(rest, '<')
 		if start < 0 {
 			return ""
 		}
 		rest = rest[start:]
-		if isMetaTagStart(rest) {
-			window := rest
-			if end := bytes.IndexByte(window, '>'); end >= 0 {
-				window = window[:end+1]
-			} else if len(window) > metaTagWindow {
-				window = window[:metaTagWindow]
-			}
-			if match := reContentType.FindSubmatch(window); len(match) != 0 {
-				charset := ""
-				for i, v := range match {
-					if len(v) != 0 && i != 0 {
-						charset = string(v)
-					}
-				}
-				return strings.TrimRight(strings.ToLower(charset), ",.")
-			}
+		if !isMetaTagStart(rest) {
+			rest = rest[1:]
+			continue
 		}
-		rest = rest[1:]
+		// the window ends at the tag's ">", and at the bound when the tag is not
+		// terminated within it: the pattern cannot cross a ">" anyway
+		window := rest
+		if len(window) > metaTagWindow {
+			window = window[:metaTagWindow]
+		}
+		if end := bytes.IndexByte(window, '>'); end >= 0 {
+			window = window[:end+1]
+		}
+		if match := reContentType.FindSubmatch(window); len(match) != 0 {
+			charset := ""
+			for i, v := range match {
+				if len(v) != 0 && i != 0 {
+					charset = string(v)
+				}
+			}
+			return strings.TrimRight(strings.ToLower(charset), ",.")
+		}
+		// the pattern saw everything in the window, a meta tag that starts
+		// inside it included: move past what was examined instead of rescanning
+		// it from the next "<", which would make a body of unclosed tags
+		// quadratic
+		rest = rest[len(window):]
 	}
 	return ""
 }

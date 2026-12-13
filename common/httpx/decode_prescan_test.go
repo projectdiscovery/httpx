@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -96,4 +97,21 @@ func BenchmarkDecodeDataSmallPage(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// TestMetaCharsetStaysLinearOnUnclosedTags covers a page that is a run of
+// unclosed meta tags: every one of them starts a window, and the walk has to
+// move past what it examined instead of rescanning the rest of the page from
+// the next "<", which is quadratic.
+func TestMetaCharsetStaysLinearOnUnclosedTags(t *testing.T) {
+	body := bytes.Repeat([]byte("<meta "), (1<<20)/6)
+	headers := http.Header{"Content-Type": []string{"text/html"}}
+
+	started := time.Now()
+	decoded, err := DecodeData(body, headers)
+	elapsed := time.Since(started)
+	require.NoError(t, err)
+	require.Equal(t, body, decoded, "no charset is declared, so the page is returned as it is")
+	require.Less(t, elapsed, 2*time.Second,
+		"a page of unclosed meta tags took %s, which is the quadratic walk", elapsed)
 }
