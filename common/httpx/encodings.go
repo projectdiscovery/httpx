@@ -153,6 +153,10 @@ func dropQuotes(r rune) rune {
 // once and the walk moves past it.
 const metaTagWindow = 1024
 
+// charsetLabelRoom is how much more of the page is read when a charset value
+// runs into the edge of the window: no charset name is longer than this.
+const charsetLabelRoom = 64
+
 // metaCharset returns the charset declared by the first meta tag of the page
 // that declares one, lowercased and stripped of the trailing separators, or ""
 // when the page declares none.
@@ -178,23 +182,36 @@ func metaCharset(data []byte) string {
 		if len(window) > metaTagWindow {
 			window = window[:metaTagWindow]
 		}
+		cut := len(rest) > len(window)
 		if end := bytes.IndexByte(window, '>'); end >= 0 {
 			window = window[:end+1]
+			cut = false
 		}
-		if match := reContentType.FindSubmatch(window); len(match) != 0 {
-			charset := ""
-			for i, v := range match {
-				if len(v) != 0 && i != 0 {
-					charset = string(v)
-				}
-			}
-			return strings.TrimRight(strings.ToLower(charset), ",.")
+		idx := reContentType.FindSubmatchIndex(window)
+		if idx != nil && cut && idx[3] == len(window) && len(rest) > len(window) {
+			// the value runs into the bound: read a little more, so a value the
+			// bound cut is not taken for a shorter charset that it starts with
+			window = rest[:min(len(rest), len(window)+charsetLabelRoom)]
+			idx = reContentType.FindSubmatchIndex(window)
+			cut = idx != nil && idx[3] == len(window)
+		}
+		if idx != nil && !cut {
+			return strings.TrimRight(strings.ToLower(string(window[idx[2]:idx[3]])), ",.")
 		}
 		// the pattern saw everything in the window, a meta tag that starts
 		// inside it included: move past what was examined instead of rescanning
 		// it from the next "<", which would make a body of unclosed tags
-		// quadratic
-		rest = rest[len(window):]
+		// quadratic. A "<" the bound cut is kept, as it can start a tag of its
+		// own whose declaration sits within the bound.
+		advance := len(window)
+		if cut {
+			if last := bytes.LastIndexByte(window, '<'); last > 0 {
+				advance = last
+			} else {
+				advance = 1
+			}
+		}
+		rest = rest[advance:]
 	}
 	return ""
 }

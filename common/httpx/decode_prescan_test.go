@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,4 +115,20 @@ func TestMetaCharsetStaysLinearOnUnclosedTags(t *testing.T) {
 	require.Equal(t, body, decoded, "no charset is declared, so the page is returned as it is")
 	require.Less(t, elapsed, 2*time.Second,
 		"a page of unclosed meta tags took %s, which is the quadratic walk", elapsed)
+}
+
+// TestMetaCharsetIsNotTruncatedByTheWindow covers a charset value that runs into
+// the edge of the window: the bound must not hand the decoder the shorter
+// charset that the value starts with.
+func TestMetaCharsetIsNotTruncatedByTheWindow(t *testing.T) {
+	body := []byte("<meta " + strings.Repeat(" ", 1000) + "charset=iso-8859-15 ")
+	require.Equal(t, "iso-8859-15", metaCharset(body))
+}
+
+// TestMetaCharsetKeepsAStartTheWindowCut covers a meta tag that begins near the
+// edge of the previous window: the walk must not step over its "<", as its
+// charset sits within the bound of its own start.
+func TestMetaCharsetKeepsAStartTheWindowCut(t *testing.T) {
+	body := []byte("<meta " + strings.Repeat(" ", 1016) + "<meta charset=iso-8859-1 ")
+	require.Equal(t, "iso-8859-1", metaCharset(body))
 }
