@@ -101,6 +101,16 @@ func csvEquivalenceCases() map[string]Result {
 			WebServer:   " spaced ",
 			ContentType: "text/html; charset=utf-8",
 		},
+		"crlf in a cell": {
+			URL:         "https://example.com/",
+			BodyPreview: "first\r\nsecond",
+			Title:       "crlf\r\nonly",
+		},
+		"lone cr in a cell": {
+			URL:         "https://example.com/",
+			BodyPreview: "first\rsecond",
+			Title:       "trailing cr\r",
+		},
 		"formula leads": {
 			URL:                "https://example.com/",
 			Title:              "=cmd|' /C calc'!A0",

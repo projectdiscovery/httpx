@@ -171,7 +171,9 @@ func (r Result) csvRow() string {
 	value := reflect.ValueOf(r)
 	for i, column := range columns {
 		if field, ok := csvField(value, column.index); ok {
-			cells[i] = csvCell(field)
+			// The csv reader the old path used turned a CRLF inside a quoted
+			// field into LF, so a preview that holds one printed that way.
+			cells[i] = strings.ReplaceAll(csvCell(field), "\r\n", "\n")
 		}
 	}
 
