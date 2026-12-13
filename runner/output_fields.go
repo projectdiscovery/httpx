@@ -15,6 +15,7 @@ import (
 // works in the others too.
 type fieldExclusions struct {
 	jsonKeys  map[string]bool
+	nested    map[string]map[string]bool // json key -> the keys to drop inside it
 	columns   map[string]bool
 	wanted    map[string]bool
 	mdColumns map[int]bool
@@ -35,7 +36,7 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 		return nil
 	}
 
-	exclusions := &fieldExclusions{jsonKeys: map[string]bool{}, columns: map[string]bool{}, wanted: wanted, mdColumns: map[int]bool{}}
+	exclusions := &fieldExclusions{jsonKeys: map[string]bool{}, nested: map[string]map[string]bool{}, columns: map[string]bool{}, wanted: wanted, mdColumns: map[int]bool{}}
 	resultType := reflect.TypeOf(Result{})
 	for i := 0; i < resultType.NumField(); i++ {
 		field := resultType.Field(i)
@@ -62,6 +63,32 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 		}
 		if mdColumn != "" {
 			exclusions.columns[mdColumn] = true
+		}
+	}
+
+	// A dotted name such as wordpress.plugins drops that key of the object, not
+	// the whole object. The parent is named by its json key, its csv column or
+	// its Go name.
+	for i := 0; i < resultType.NumField(); i++ {
+		field := resultType.Field(i)
+		jsonKey := tagName(field.Tag.Get("json"))
+		if jsonKey == "" {
+			continue
+		}
+		for _, parent := range []string{field.Name, jsonKey, tagName(field.Tag.Get("csv")), tagName(field.Tag.Get("md"))} {
+			if parent == "" {
+				continue
+			}
+			for name := range wanted {
+				child, ok := strings.CutPrefix(name, strings.ToLower(parent)+".")
+				if !ok || child == "" {
+					continue
+				}
+				if exclusions.nested[jsonKey] == nil {
+					exclusions.nested[jsonKey] = map[string]bool{}
+				}
+				exclusions.nested[jsonKey][child] = true
+			}
 		}
 	}
 
@@ -95,6 +122,12 @@ func tagName(tag string) string {
 // tag has no omitempty still marshals its zero value, which is why -eof did
 // nothing for status_code, failed, timestamp and every other such field.
 func (e *fieldExclusions) dropJSON(data []byte) ([]byte, error) {
+	return dropJSONKeys(data, e.jsonKeys, e.nested)
+}
+
+// dropJSONKeys is dropJSON for one object, so a nested object can be dropped
+// into the same way its parent is.
+func dropJSONKeys(data []byte, drop map[string]bool, nested map[string]map[string]bool) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	if _, err := decoder.Token(); err != nil {
 		return nil, err
@@ -116,8 +149,14 @@ func (e *fieldExclusions) dropJSON(data []byte) ([]byte, error) {
 		if err := decoder.Decode(&value); err != nil {
 			return nil, err
 		}
-		if e.jsonKeys[key] {
+		if drop[key] {
 			continue
+		}
+
+		if inner := nested[key]; len(inner) > 0 {
+			if trimmed, err := dropJSONKeys(value, inner, nil); err == nil {
+				value = trimmed
+			}
 		}
 
 		if !first {

@@ -205,6 +205,33 @@ func TestExcludeOutputFieldsDropsFlattenedCSVColumns(t *testing.T) {
 	}
 }
 
+// A dotted name drops that key of the object, not the object.
+func TestExcludeOutputFieldsDropsNestedJSONKey(t *testing.T) {
+	result := Result{
+		URL:       "https://example.com/",
+		WordPress: &WordPressInfo{Plugins: []string{"akismet"}, Themes: []string{"twentytwentyfour"}},
+	}
+	data := []byte(result.JSON(&ScanOptions{}))
+
+	dropped, err := newFieldExclusions([]string{"wordpress.plugins"}).dropJSON(data)
+	require.NoError(t, err)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(dropped, &decoded))
+	wordpress, ok := decoded["wordpress"].(map[string]any)
+	require.True(t, ok, "the wordpress object must stay: %s", string(dropped))
+	require.NotContains(t, wordpress, "plugins")
+	require.Contains(t, wordpress, "themes")
+
+	// Naming the parent still drops the whole object.
+	dropped, err = newFieldExclusions([]string{"wordpress"}).dropJSON(data)
+	require.NoError(t, err)
+
+	var whole map[string]any
+	require.NoError(t, json.Unmarshal(dropped, &whole))
+	require.NotContains(t, whole, "wordpress")
+}
+
 func TestDropJSONKeepsKeyOrder(t *testing.T) {
 	exclusions := newFieldExclusions([]string{"failed"})
 	require.NotNil(t, exclusions)
