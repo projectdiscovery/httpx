@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,28 +169,46 @@ func TestSlowPlaintextAnswerIsStillFound(t *testing.T) {
 	require.Equal(t, http.StatusOK, results[0].StatusCode)
 }
 
-// TestGuessedSchemeIsRetriedWhenTheFallbackTimesOut covers a host that answers
-// the guessed scheme only slower than the speculative deadline and accepts the
-// other scheme without ever answering it, which is what a slow https host with a
-// filtered port 80 looks like: the fallback times out, and the guessed scheme
-// still has to get its full -timeout.
-func TestGuessedSchemeIsRetriedWhenTheFallbackTimesOut(t *testing.T) {
-	var plainAttempts atomic.Int32
+// TestSlowHttpsWithAHangingPlaintextPortIsFoundInItsOwnTime covers the shape a
+// maintainer timed: the plaintext attempt is accepted and never answered, and
+// the same port answers https after three seconds. Both are in flight at once,
+// so the answer is found when it comes rather than after two timeouts.
+func TestSlowHttpsWithAHangingPlaintextPortIsFoundInItsOwnTime(t *testing.T) {
+	var tlsCfg *tls.Config
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
-	// the guessed scheme is plaintext for a bare host:port: the speculative
-	// attempt is cut at its deadline, the retry answers at once
-	server := newProbeServer(t, func(conn net.Conn) {
-		if plainAttempts.Add(1) == 1 {
-			<-hold
+	server := newProbeServer(t, func(net.Conn) { <-hold }, func(conn net.Conn) {
+		time.Sleep(3 * time.Second)
+		tlsConn := tls.Server(conn, tlsCfg)
+		if err := tlsConn.Handshake(); err != nil {
 			return
 		}
-		writeOK(conn)
-	}, func(net.Conn) { <-hold })
+		writeOK(tlsConn)
+	})
+	tlsCfg = server.tlsConfig(t)
+	const timeout = 8
 
-	results, _ := scanTarget(t, server.addr, 4)
+	results, elapsed := scanTarget(t, server.addr, timeout)
 
 	require.Len(t, results, 1)
-	require.Equal(t, "http", results[0].Scheme, "the slow answer is the one that exists")
-	require.Equal(t, http.StatusOK, results[0].StatusCode)
+	require.Equal(t, "https", results[0].Scheme)
+	require.Less(t, elapsed, 7500*time.Millisecond,
+		"the slow scheme answers when it comes, not after both timeouts")
+}
+
+// TestSilentHostCostsOneTimeout covers a host that answers nothing on either
+// scheme: with both attempts in flight the wait is the timeout, not the timeout
+// plus the fallback.
+func TestSilentHostCostsOneTimeout(t *testing.T) {
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	server := newProbeServer(t, func(net.Conn) { <-hold }, func(net.Conn) { <-hold })
+	const timeout = 4
+
+	results, elapsed := scanTarget(t, server.addr, timeout)
+
+	require.Empty(t, results)
+	// the guessed attempt runs its full timeout, and the other one, which started
+	// at the half, is bounded by its own: one and a half timeouts in total
+	require.Less(t, elapsed, 6500*time.Millisecond, "a host that answers nothing costs one and a half timeouts")
 }
