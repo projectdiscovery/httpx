@@ -40,13 +40,13 @@ import (
 )
 
 const (
-	// maxInputLineSize is the longest input line httpx reads. bufio's default of
-	// 64 KiB ended the input at a long line without a word, and everything after
-	// it was never scanned.
+	// maxInputLineSize is the longest input line httpx reads; bufio's 64 KiB
+	// default is too short for long URLs and JSON targets.
 	maxInputLineSize = 1 << 20
-	// lineTerminatorRoom keeps a line of exactly maxInputLineSize readable: the
-	// scanner's limit counts the line terminator as well
-	lineTerminatorRoom = 2
+	// inputScanBufferSize is the buffer every reader of input lines is given: the
+	// scanner's limit counts the line terminator as well, so a line of exactly
+	// maxInputLineSize needs two more bytes to be read.
+	inputScanBufferSize = maxInputLineSize + 2
 
 	two                    = 2
 	defaultThreads         = 50

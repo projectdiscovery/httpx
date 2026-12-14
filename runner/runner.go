@@ -939,7 +939,7 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 		}
 		if r.readsStdin() {
-			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin), fileutil.WithBufferSize(maxInputLineSize+lineTerminatorRoom)) {
+			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin), fileutil.WithBufferSize(inputScanBufferSize)) {
 				if err != nil {
 					r.setInputError(fmt.Errorf("could not read input from stdin: %w", err))
 					return
@@ -955,7 +955,7 @@ func (r *Runner) streamInput() (chan string, error) {
 
 func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 	scanner := bufio.NewScanner(decodeInput(finput))
-	scanner.Buffer(make([]byte, 64*1024), maxInputLineSize+lineTerminatorRoom)
+	scanner.Buffer(make([]byte, 64*1024), inputScanBufferSize)
 	for scanner.Scan() {
 		target, ok := r.readInputLine(scanner.Text())
 		if !ok {
@@ -1000,7 +1000,7 @@ func inputFileLines(name string) iter.Seq2[string, error] {
 			return
 		}
 		defer f.Close() //nolint:errcheck
-		for line, err := range fileutil.LinesReader(decodeInput(f), fileutil.WithBufferSize(maxInputLineSize+lineTerminatorRoom)) {
+		for line, err := range fileutil.LinesReader(decodeInput(f), fileutil.WithBufferSize(inputScanBufferSize)) {
 			if !yield(line, err) {
 				return
 			}
