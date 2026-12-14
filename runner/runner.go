@@ -2065,6 +2065,17 @@ type probeSend struct {
 	protocol string
 }
 
+// probeTargetHost names the host:port a retry has to re-parse once a scheme race
+// is over. The other scheme is tried on the other default port, so when that
+// attempt is the one kept, a retry has to reach the port that was actually
+// tried: the sequential scheme retry rewrote target.Host the same way.
+func probeTargetHost(host string, tried *urlutil.URL) string {
+	if tried == nil || tried.Port() == "" {
+		return host
+	}
+	return net.JoinHostPort(tried.Hostname(), tried.Port())
+}
+
 // probeSchemes tries the guessed scheme and, when it has not answered by half the
 // timeout, the other one as well, without cancelling the first. The guessed
 // scheme's answer is the one kept when it comes: on a real host the other scheme
@@ -2257,6 +2268,14 @@ retry:
 			other = httpx.HTTPS
 		}
 		send = r.probeSchemes(target, scanopts, hp, method, URL, protocol, other, time.Duration(r.options.Timeout)*time.Second)
+		// The other scheme is tried on the other default port. When it is the
+		// attempt that answered, target.Host has to name the port that was tried,
+		// because a retry below re-parses it: the 400 upgrade of a plaintext answer
+		// goes back through the retry, and it has to reach the TLS service on the
+		// port that answered rather than the one the input named.
+		if send.protocol != protocol {
+			target.Host = probeTargetHost(target.Host, send.url)
+		}
 		// Both schemes have had their own timeout by the time the race returns,
 		// answered or not, so the sequential scheme retry has nothing left to do.
 		retried = true
