@@ -2083,6 +2083,13 @@ func probeTargetHost(host string, tried *urlutil.URL) string {
 // redirect instead of the page. A host that answers nothing still costs one and a
 // half timeouts rather than two.
 func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, guessed, other string, timeout time.Duration) probeSend {
+	// The guessed attempt takes its token before it starts and before the timer
+	// runs: the wait for a token is not time the probe had, so it must not bring
+	// the other scheme forward. With the wait counted, a scan whose threads queue
+	// for tokens sends the other scheme for a host that is about to answer.
+	if r.ratelimiter != nil {
+		r.ratelimiter.Take()
+	}
 	guessedCh := make(chan probeSend, 1)
 	go func() { guessedCh <- r.buildAndSend(target, scanopts, hp, method, url, guessed) }()
 
@@ -2093,9 +2100,20 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 	} else if other == httpx.HTTPS && otherURL.Port() == "80" {
 		otherURL.UpdatePort("443")
 	}
+	// The other attempt takes its token against a context that ends when this
+	// race does: an attempt still queued for a token then stops instead of
+	// firing without one once Close stops the limiter.
+	otherCtx, stopOther := context.WithCancel(context.Background())
+	defer stopOther()
 	otherCh := make(chan probeSend, 1)
 	startOther := func() {
-		go func() { otherCh <- r.buildAndSend(target, scanopts, hp, method, otherURL, other) }()
+		go func() {
+			if r.ratelimiter != nil && r.ratelimiter.TakeContext(otherCtx) != nil {
+				otherCh <- probeSend{err: errNoSchemeToken}
+				return
+			}
+			otherCh <- r.buildAndSend(target, scanopts, hp, method, otherURL, other)
+		}()
 	}
 
 	timer := time.NewTimer(timeout / 2)
@@ -2122,8 +2140,18 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 	}
 	// The guessed scheme did not answer, so the other one's answer is the one to
 	// report, whatever it is.
-	return <-otherCh
+	otherSend := <-otherCh
+	if errors.Is(otherSend.err, errNoSchemeToken) {
+		// the race was over before the other attempt had a token, so it was never
+		// sent: the guessed attempt's failure is what the target reports
+		return guessedSend
+	}
+	return otherSend
 }
+
+// errNoSchemeToken reports an attempt that was never sent because the race it
+// belonged to ended while it was still queued for a rate-limit token.
+var errNoSchemeToken = errors.New("no rate-limit token for the other scheme")
 
 // buildAndSend builds the request for protocol on url and sends it. The attempt
 // is bounded by the client timeout alone, as it is for a host whose scheme is
@@ -2181,10 +2209,6 @@ func (r *Runner) buildAndSend(target httpx.Target, scanopts *ScanOptions, hp *ht
 	} else {
 		out.req.ContentLength = 0
 		out.req.Body = nil
-	}
-
-	if r.ratelimiter != nil {
-		r.ratelimiter.Take()
 	}
 
 	// with rawhttp we should say to the server to close the connection, otherwise it will remain open
@@ -2280,6 +2304,9 @@ retry:
 		// answered or not, so the sequential scheme retry has nothing left to do.
 		retried = true
 	} else {
+		if r.ratelimiter != nil {
+			r.ratelimiter.Take()
+		}
 		send = r.buildAndSend(target, scanopts, hp, method, URL, protocol)
 	}
 	URL, protocol = send.url, send.protocol
@@ -2306,31 +2333,6 @@ retry:
 		tlsUpgraded = true
 		goto retry
 	}
-	// A scheme that failed is retried before anything is built from this
-	// attempt: its context is spent by then, and dumping the request fails.
-	if err != nil {
-		if !retried && origProtocol == httpx.HTTPorHTTPS {
-			// switch protocol and adjust port accordingly
-			if protocol == httpx.HTTPS {
-				protocol = httpx.HTTP
-				// if port is 443 (default HTTPS), switch to 80 (default HTTP)
-				if URL.Port() == "443" {
-					URL.UpdatePort("80")
-					target.Host = net.JoinHostPort(URL.Hostname(), "80")
-				}
-			} else {
-				protocol = httpx.HTTPS
-				// if port is 80 (default HTTP), switch to 443 (default HTTPS)
-				if URL.Port() == "80" {
-					URL.UpdatePort("443")
-					target.Host = net.JoinHostPort(URL.Hostname(), "443")
-				}
-			}
-			retried = true
-			goto retry
-		}
-	}
-
 	var requestDump []byte
 	if scanopts.Unsafe {
 		// hp.Do consumed req.Body, so restore it before dumping
@@ -2438,6 +2440,27 @@ retry:
 		errString = err.Error()
 		splitErr := strings.Split(errString, ":")
 		errString = strings.TrimSpace(splitErr[len(splitErr)-1])
+
+		if !retried && origProtocol == httpx.HTTPorHTTPS {
+			// switch protocol and adjust port accordingly
+			if protocol == httpx.HTTPS {
+				protocol = httpx.HTTP
+				// if port is 443 (default HTTPS), switch to 80 (default HTTP)
+				if URL.Port() == "443" {
+					URL.UpdatePort("80")
+					target.Host = net.JoinHostPort(URL.Hostname(), "80")
+				}
+			} else {
+				protocol = httpx.HTTPS
+				// if port is 80 (default HTTP), switch to 443 (default HTTPS)
+				if URL.Port() == "80" {
+					URL.UpdatePort("443")
+					target.Host = net.JoinHostPort(URL.Hostname(), "443")
+				}
+			}
+			retried = true
+			goto retry
+		}
 
 		// mark the host:port as failed to avoid further checks
 		if r.options.HostMaxErrors >= 0 {
