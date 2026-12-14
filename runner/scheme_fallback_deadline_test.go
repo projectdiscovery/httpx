@@ -3,11 +3,11 @@ package runner
 import (
 	"bufio"
 	"crypto/tls"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,13 +170,28 @@ func TestSlowPlaintextAnswerIsStillFound(t *testing.T) {
 	require.Equal(t, http.StatusOK, results[0].StatusCode)
 }
 
-type timeoutError struct{}
+// TestGuessedSchemeIsRetriedWhenTheFallbackTimesOut covers a host that answers
+// the guessed scheme only slower than the speculative deadline and accepts the
+// other scheme without ever answering it, which is what a slow https host with a
+// filtered port 80 looks like: the fallback times out, and the guessed scheme
+// still has to get its full -timeout.
+func TestGuessedSchemeIsRetriedWhenTheFallbackTimesOut(t *testing.T) {
+	var plainAttempts atomic.Int32
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	// the guessed scheme is plaintext for a bare host:port: the speculative
+	// attempt is cut at its deadline, the retry answers at once
+	server := newProbeServer(t, func(conn net.Conn) {
+		if plainAttempts.Add(1) == 1 {
+			<-hold
+			return
+		}
+		writeOK(conn)
+	}, func(net.Conn) { <-hold })
 
-func (timeoutError) Error() string   { return "timeout" }
-func (timeoutError) Timeout() bool   { return true }
-func (timeoutError) Temporary() bool { return true }
+	results, _ := scanTarget(t, server.addr, 4)
 
-func TestIsTimeoutError(t *testing.T) {
-	require.True(t, isTimeoutError(timeoutError{}))
-	require.False(t, isTimeoutError(io.EOF))
+	require.Len(t, results, 1)
+	require.Equal(t, "http", results[0].Scheme, "the slow answer is the one that exists")
+	require.Equal(t, http.StatusOK, results[0].StatusCode)
 }
