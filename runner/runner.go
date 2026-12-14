@@ -2052,46 +2052,29 @@ func pinnedKey(key, ip string) string {
 }
 
 // probeSend is one attempt's request and answer, built and sent in one place so
-// that two schemes can later be in flight at once.
+// that two schemes can be in flight at once.
 type probeSend struct {
 	req       *retryablehttp.Request
 	resp      *httpx.Response
 	err       error
 	queryAuth []authx.KV
 	authHdrs  []string
-	cut       bool
-	// url and protocol are the ones this attempt used, so the winning attempt of
-	// a race can be the one the rest of analyze works from.
+	// url and protocol are the ones this attempt used, so the attempt the rest of
+	// analyze works from is the one it sends.
 	url      *urlutil.URL
 	protocol string
 }
 
 // probeSchemes tries the guessed scheme and, when it has not answered by half the
-// timeout, the other one as well, without cancelling the first. The first answer
-// wins, so a host that answers slowly is found in its own time and a host that
-// answers nothing costs one and a half timeouts rather than two.
+// timeout, the other one as well, without cancelling the first. The guessed
+// scheme's answer is the one kept when it comes: on a real host the other scheme
+// is usually a redirect to it, so an answer that arrives first would report that
+// redirect instead of the page. A host that answers nothing still costs one and a
+// half timeouts rather than two.
 func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, guessed, other string, timeout time.Duration) probeSend {
 	guessedCh := make(chan probeSend, 1)
-	go func() { guessedCh <- r.buildAndSend(target, scanopts, hp, method, url, guessed, timeout) }()
+	go func() { guessedCh <- r.buildAndSend(target, scanopts, hp, method, url, guessed) }()
 
-	// A failed attempt is not an answer: a guessed scheme that refuses instantly
-	// says nothing about the other one, so the other one starts at once instead
-	// of waiting out the half timeout.
-	var guessedSend probeSend
-	guessedFailed := false
-	timer := time.NewTimer(timeout / 2)
-	defer timer.Stop()
-	select {
-	case guessedSend = <-guessedCh:
-		if guessedSend.err == nil {
-			return guessedSend
-		}
-		guessedFailed = true
-	case <-timer.C:
-	}
-
-	// The guessed attempt keeps running with its full timeout: a handshake that
-	// is only slower than the half is still an answer.
 	otherURL := url.Clone()
 	otherURL.Scheme = other
 	if other == httpx.HTTP && otherURL.Port() == "443" {
@@ -2100,41 +2083,41 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		otherURL.UpdatePort("443")
 	}
 	otherCh := make(chan probeSend, 1)
-	go func() { otherCh <- r.buildAndSend(target, scanopts, hp, method, otherURL, other, timeout) }()
-
-	if guessedFailed {
-		// nothing is left to wait for but the other one
-		return <-otherCh
+	startOther := func() {
+		go func() { otherCh <- r.buildAndSend(target, scanopts, hp, method, otherURL, other) }()
 	}
 
-	// Take whichever answers, and keep waiting while the other one is still in
-	// flight: a scheme that is slower than the half timeout is still an answer,
-	// and its own deadline is what bounds it.
-	guessedDone, otherDone := false, false
-	var lastErr probeSend
-	for !guessedDone || !otherDone {
-		select {
-		case send := <-guessedCh:
-			guessedDone = true
-			if send.err == nil {
-				return send
-			}
-			lastErr = send
-		case send := <-otherCh:
-			otherDone = true
-			if send.err == nil {
-				return send
-			}
-			lastErr = send
+	timer := time.NewTimer(timeout / 2)
+	defer timer.Stop()
+	var guessedSend probeSend
+	select {
+	case guessedSend = <-guessedCh:
+		// A failed attempt is not an answer: a guessed scheme that refuses
+		// instantly says nothing about the other one, so the other one starts at
+		// once instead of waiting out the half timeout.
+		if guessedSend.err == nil {
+			return guessedSend
+		}
+		startOther()
+	case <-timer.C:
+		startOther()
+		// The guessed attempt keeps running with its own timeout, and its answer
+		// is the one kept when it comes: a handshake that is only slower than the
+		// half is still an answer, and it is the answer the target is reported on.
+		guessedSend = <-guessedCh
+		if guessedSend.err == nil {
+			return guessedSend
 		}
 	}
-	return lastErr
+	// The guessed scheme did not answer, so the other one's answer is the one to
+	// report, whatever it is.
+	return <-otherCh
 }
 
-// buildAndSend builds the request for protocol on url and sends it. A positive
-// deadline bounds this attempt alone, which is what a speculative scheme probe
-// gets; cut reports that the deadline, not the host, ended it.
-func (r *Runner) buildAndSend(target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, protocol string, deadline time.Duration) probeSend {
+// buildAndSend builds the request for protocol on url and sends it. The attempt
+// is bounded by the client timeout alone, as it is for a host whose scheme is
+// already known, so a response the client timeout cut is still the answer.
+func (r *Runner) buildAndSend(target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, protocol string) probeSend {
 	out := probeSend{url: url, protocol: protocol}
 	ctx := httpx.WithHost(context.Background(), url.Hostname(), target.CustomIP)
 	out.req, out.err = hp.NewRequestWithContext(ctx, method, url.String())
@@ -2193,32 +2176,11 @@ func (r *Runner) buildAndSend(target httpx.Target, scanopts *ScanOptions, hp *ht
 		r.ratelimiter.Take()
 	}
 
-	// A positive deadline bounds this attempt alone: the caller sets one for a
-	// speculative scheme probe and none for a retry, which keeps its full
-	// -timeout. It starts here, after rate-limit admission, because waiting for
-	// a token is not time the probe had.
-	var probeCtx context.Context
-	if deadline > 0 {
-		var cancelProbe context.CancelFunc
-		probeCtx, cancelProbe = context.WithTimeout(ctx, deadline)
-		defer cancelProbe()
-		out.req = out.req.WithContext(probeCtx)
-	}
-
 	// with rawhttp we should say to the server to close the connection, otherwise it will remain open
 	if scanopts.Unsafe {
 		out.req.Header.Add("Connection", "close")
 	}
 	out.resp, out.err = hp.Do(out.req, httpx.UnsafeOptions{})
-	if probeCtx != nil {
-		if probeCtx.Err() == context.DeadlineExceeded {
-			out.cut = true
-		}
-		// the dump, the virtual-host check and a kept plaintext probe that
-		// follow are not speculative: the request keeps a context without the
-		// deadline, whether the attempt was cut or answered in time
-		out.req = out.req.WithContext(ctx)
-	}
 	if r.options.ShowStatistics {
 		r.stats.IncrementCounter("requests", 1)
 	}
@@ -2232,18 +2194,13 @@ func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, 
 		protocol = determineMostLikelySchemeOrder(target.Host)
 	}
 	retried := false
-	// A host whose scheme is unknown is tried first with the scheme that is most
-	// likely for it, and the other one follows when that fails, so the first
-	// attempt is speculative: a connection that accepts and then never answers
-	// would hold the whole -timeout before the fallback even starts. The
-	// speculative attempt gets half of it, and the guessed scheme keeps its full
-	// -timeout for the retry below, so a host that answers late is not lost.
-	guessedProtocol := protocol
-	guessedHost := target.Host
-	probeDeadline := time.Duration(r.options.Timeout) * time.Second / 2
-	probeCut := false
-	guessedRetried := false
-	attempt := 0
+	// A host whose scheme is unknown is tried with the scheme that is most likely
+	// for it, and the other one starts when that one has not answered by half the
+	// -timeout: a connection that accepts and then never answers would hold the
+	// whole -timeout before the fallback even started. Both attempts are in
+	// flight from then on, and the guessed scheme's answer is the one kept when
+	// it comes, so a host that answers late is reported on its own scheme.
+	schemeRaced := false
 	tlsUpgraded := false
 	// The plaintext attempt is kept until an HTTPS one has actually succeeded.
 	// URL is cloned because the retry rewrites its scheme in place, while the
@@ -2288,37 +2245,27 @@ retry:
 	if err := URL.MergePath(scanopts.RequestURI, scanopts.Unsafe); err != nil {
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
 	}
-	attempt++
-	// Only the first attempt of a host whose scheme is unknown is speculative:
-	// a scheme retry, a 400 upgrade and the retry of the guessed scheme all get
-	// the full -timeout. Unsafe mode is left out, as its requests go through
-	// rawhttp with the full timeout and no context.
-	deadline := time.Duration(0)
-	if attempt == 1 && origProtocol == httpx.HTTPorHTTPS && probeDeadline > 0 && !scanopts.Unsafe {
-		deadline = probeDeadline
-	}
+	// Both schemes are tried at once for a host whose scheme is unknown, the
+	// second one starting at the half timeout without cancelling the first, so the
+	// race replaces the sequential scheme retry. Unsafe mode is left out, as its
+	// requests go through rawhttp with no context of their own.
 	var send probeSend
-	if deadline > 0 {
-		// Both schemes are tried, the second one starting at the half timeout
-		// without cancelling the first, so the race replaces the sequential
-		// scheme retry.
+	if !schemeRaced && origProtocol == httpx.HTTPorHTTPS && r.options.Timeout > 0 && !scanopts.Unsafe {
+		schemeRaced = true
 		other := httpx.HTTP
 		if protocol == httpx.HTTP {
 			other = httpx.HTTPS
 		}
 		send = r.probeSchemes(target, scanopts, hp, method, URL, protocol, other, time.Duration(r.options.Timeout)*time.Second)
-		// Both schemes have had their full timeout by the time the race returns,
+		// Both schemes have had their own timeout by the time the race returns,
 		// answered or not, so the sequential scheme retry has nothing left to do.
-		retried, guessedRetried = true, true
+		retried = true
 	} else {
-		send = r.buildAndSend(target, scanopts, hp, method, URL, protocol, deadline)
+		send = r.buildAndSend(target, scanopts, hp, method, URL, protocol)
 	}
 	URL, protocol = send.url, send.protocol
 	req, resp, err := send.req, send.resp, send.err
 	queryAuthParams, authHeaders := send.queryAuth, send.authHdrs
-	// the cut is remembered for the whole host: a later attempt that was not
-	// cut does not undo it
-	probeCut = probeCut || send.cut
 	if err != nil && req == nil {
 		return Result{URL: URL.String(), Input: origInput, Err: err}
 	}
@@ -2363,19 +2310,6 @@ retry:
 			retried = true
 			goto retry
 		}
-
-		// The speculative attempt was cut at its deadline: a host whose handshake
-		// is only slower than the deadline is not a host that does not answer, so
-		// the guessed scheme gets the full -timeout before it is given up. The
-		// fallback failing is not evidence about the guessed scheme either way: a
-		// host that answers slowly over 443 and has nothing listening on 80 makes
-		// the fallback time out, and it is still a host that answers.
-		if probeCut && !guessedRetried {
-			protocol = guessedProtocol
-			target.Host = guessedHost
-			guessedRetried = true
-			goto retry
-		}
 	}
 
 	var requestDump []byte
@@ -2408,14 +2342,7 @@ retry:
 			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
 		}
 		var errDump error
-		// The dump is of the request as it was sent, which does not depend on its
-		// context: a speculative attempt's context is spent by the time a later
-		// attempt restores the request it kept.
-		dumpReq := req.Request
-		if dumpReq.Context().Err() != nil {
-			dumpReq = dumpReq.Clone(context.Background())
-		}
-		requestDump, errDump = httputil.DumpRequestOut(dumpReq, true)
+		requestDump, errDump = httputil.DumpRequestOut(req.Request, true)
 		if errDump != nil {
 			return Result{URL: URL.String(), Input: origInput, Err: errDump}
 		}

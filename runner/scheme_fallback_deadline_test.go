@@ -90,6 +90,12 @@ func (s *probeServer) tlsConfig(t *testing.T) *tls.Config {
 // long the scan took.
 func scanTarget(t *testing.T, target string, timeout int) ([]Result, time.Duration) {
 	t.Helper()
+	return scanTargetWith(t, target, timeout, nil)
+}
+
+// scanTargetWith is scanTarget with the options a test needs changed.
+func scanTargetWith(t *testing.T, target string, timeout int, tweak func(*Options)) ([]Result, time.Duration) {
+	t.Helper()
 	var (
 		mu      sync.Mutex
 		results []Result
@@ -111,6 +117,9 @@ func scanTarget(t *testing.T, target string, timeout int) ([]Result, time.Durati
 		},
 		InputTargetHost: []string{target},
 	}
+	if tweak != nil {
+		tweak(options)
+	}
 	r, err := New(options)
 	require.NoError(t, err)
 	defer r.Close()
@@ -124,18 +133,25 @@ func scanTarget(t *testing.T, target string, timeout int) ([]Result, time.Durati
 	return append([]Result(nil), results...), elapsed
 }
 
-// TestSilentPlaintextProbeDoesNotWaitTheWholeTimeout covers a port that accepts
-// a connection and never answers the plaintext attempt, which is the one a bare
-// host:port is tried with first, while the same port answers over https: the
-// speculative attempt used to hold the whole -timeout before the https fallback
-// started.
-func TestSilentPlaintextProbeDoesNotWaitTheWholeTimeout(t *testing.T) {
+// TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout covers a port
+// that accepts a connection and never answers the plaintext attempt, which is
+// the one a bare host:port is tried with first, while the same port answers over
+// https. The https attempt has to be sent at the half timeout rather than after
+// the whole one, so a port that never answers cannot hold the fallback back.
+func TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout(t *testing.T) {
 	var tlsCfg *tls.Config
 	// the plaintext attempt is accepted and never answered, which is what a
 	// silent port looks like
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
+	var (
+		mu          sync.Mutex
+		tlsAnswered time.Time
+	)
 	server := newProbeServer(t, func(net.Conn) { <-hold }, func(conn net.Conn) {
+		mu.Lock()
+		tlsAnswered = time.Now()
+		mu.Unlock()
 		tlsConn := tls.Server(conn, tlsCfg)
 		if err := tlsConn.Handshake(); err != nil {
 			return
@@ -145,17 +161,24 @@ func TestSilentPlaintextProbeDoesNotWaitTheWholeTimeout(t *testing.T) {
 	tlsCfg = server.tlsConfig(t)
 	const timeout = 8
 
+	started := time.Now()
 	results, elapsed := scanTarget(t, server.addr, timeout)
 
 	require.Len(t, results, 1)
 	require.Equal(t, "https", results[0].Scheme, "the https answer is the one that exists")
-	require.Less(t, elapsed, 6*time.Second,
-		"the fallback must start at the speculative deadline, not at the whole %ds timeout", timeout)
+	mu.Lock()
+	answered := tlsAnswered
+	mu.Unlock()
+	require.False(t, answered.IsZero(), "the https attempt has to be sent at all")
+	require.Less(t, answered.Sub(started), 6*time.Second,
+		"the other scheme is tried at the half timeout, not after the whole %ds timeout", timeout)
+	require.Less(t, elapsed, 3*time.Duration(timeout)*time.Second/2,
+		"a host that answers nothing on the guessed scheme costs it one timeout, not two")
 }
 
 // TestSlowPlaintextAnswerIsStillFound covers a host whose plaintext answer is
-// slower than the speculative deadline: the https attempt finds nothing, so the
-// guessed scheme has to get its full -timeout.
+// slower than the half timeout: the https attempt finds nothing, so the guessed
+// scheme has to get its own timeout.
 func TestSlowPlaintextAnswerIsStillFound(t *testing.T) {
 	server := newProbeServer(t, func(conn net.Conn) {
 		time.Sleep(4 * time.Second)
@@ -169,11 +192,43 @@ func TestSlowPlaintextAnswerIsStillFound(t *testing.T) {
 	require.Equal(t, http.StatusOK, results[0].StatusCode)
 }
 
-// TestSlowHttpsWithAHangingPlaintextPortIsFoundInItsOwnTime covers the shape a
-// maintainer timed: the plaintext attempt is accepted and never answered, and
-// the same port answers https after three seconds. Both are in flight at once,
-// so the answer is found when it comes rather than after two timeouts.
-func TestSlowHttpsWithAHangingPlaintextPortIsFoundInItsOwnTime(t *testing.T) {
+// TestGuessedSchemeAnswerIsKeptWhenTheOtherSchemeAnswersFirst covers the scheme
+// flip: the guessed scheme answers after the other one already has, and the
+// answer kept has to be the guessed one. On a real host the other scheme is
+// usually a redirect to the guessed one, so keeping the first answer to arrive
+// reports that redirect instead of the page.
+func TestGuessedSchemeAnswerIsKeptWhenTheOtherSchemeAnswersFirst(t *testing.T) {
+	var tlsCfg *tls.Config
+	// the plaintext attempt is the guessed one for a high port, and it answers
+	// after the half timeout
+	server := newProbeServer(t, func(conn net.Conn) {
+		time.Sleep(5 * time.Second)
+		writeOK(conn)
+	}, func(conn net.Conn) {
+		tlsConn := tls.Server(conn, tlsCfg)
+		if err := tlsConn.Handshake(); err != nil {
+			return
+		}
+		writeOK(tlsConn)
+	})
+	tlsCfg = server.tlsConfig(t)
+	const timeout = 8
+
+	results, elapsed := scanTarget(t, server.addr, timeout)
+
+	require.Len(t, results, 1)
+	require.Equal(t, "http", results[0].Scheme,
+		"the guessed scheme's answer is the one kept, even when the other one arrives first")
+	require.Equal(t, http.StatusOK, results[0].StatusCode)
+	require.Greater(t, elapsed, 4500*time.Millisecond,
+		"the https answer that arrives at the half timeout is not the one reported")
+}
+
+// TestSlowHttpsWithAHangingPlaintextPortIsStillFound covers the shape a
+// maintainer reported: the plaintext attempt is accepted and never answered, and
+// the same port answers https after three seconds. The answer has to be found,
+// and the target must not cost two timeouts.
+func TestSlowHttpsWithAHangingPlaintextPortIsStillFound(t *testing.T) {
 	var tlsCfg *tls.Config
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
@@ -192,13 +247,13 @@ func TestSlowHttpsWithAHangingPlaintextPortIsFoundInItsOwnTime(t *testing.T) {
 
 	require.Len(t, results, 1)
 	require.Equal(t, "https", results[0].Scheme)
-	require.Less(t, elapsed, 7500*time.Millisecond,
-		"the slow scheme answers when it comes, not after both timeouts")
+	require.Less(t, elapsed, 3*time.Duration(timeout)*time.Second/2,
+		"a slow https answer is found without waiting out two timeouts")
 }
 
 // TestSilentHostCostsOneTimeout covers a host that answers nothing on either
-// scheme: with both attempts in flight the wait is the timeout, not the timeout
-// plus the fallback.
+// scheme: with both attempts in flight the wait is the timeout plus the half the
+// other one started at, not two timeouts.
 func TestSilentHostCostsOneTimeout(t *testing.T) {
 	hold := make(chan struct{})
 	t.Cleanup(func() { close(hold) })
@@ -208,7 +263,32 @@ func TestSilentHostCostsOneTimeout(t *testing.T) {
 	results, elapsed := scanTarget(t, server.addr, timeout)
 
 	require.Empty(t, results)
-	// the guessed attempt runs its full timeout, and the other one, which started
+	// the guessed attempt runs its own timeout, and the other one, which started
 	// at the half, is bounded by its own: one and a half timeouts in total
 	require.Less(t, elapsed, 6500*time.Millisecond, "a host that answers nothing costs one and a half timeouts")
+}
+
+// TestFollowRedirectKeepsTheRedirectWhenItsTargetHangs covers -fr against a
+// redirect whose target never answers: the redirect response is what the host
+// answered with, and it has to be reported rather than dropped for the timeout
+// of the request that followed it.
+func TestFollowRedirectKeepsTheRedirectWhenItsTargetHangs(t *testing.T) {
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	hanging := newProbeServer(t, func(net.Conn) { <-hold }, func(net.Conn) { <-hold })
+	server := newProbeServer(t, func(conn net.Conn) {
+		_, _ = conn.Write([]byte("HTTP/1.1 302 Found\r\nLocation: http://" + hanging.addr +
+			"/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	}, func(net.Conn) {})
+	const timeout = 4
+
+	results, elapsed := scanTargetWith(t, server.addr, timeout, func(options *Options) {
+		options.FollowRedirects = true
+	})
+
+	require.Len(t, results, 1)
+	require.Equal(t, http.StatusFound, results[0].StatusCode,
+		"the redirect the host answered with is reported even though its target hangs")
+	require.Equal(t, "http", results[0].Scheme)
+	require.Less(t, elapsed, 2*time.Duration(timeout)*time.Second)
 }
