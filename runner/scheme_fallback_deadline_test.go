@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	urlutil "github.com/projectdiscovery/utils/url"
 	"github.com/stretchr/testify/require"
 )
 
@@ -131,6 +132,28 @@ func scanTargetWith(t *testing.T, target string, timeout int, tweak func(*Option
 	mu.Lock()
 	defer mu.Unlock()
 	return append([]Result(nil), results...), elapsed
+}
+
+// TestProbeTargetHostFollowsThePortThatWasTried covers the host a retry re-parses
+// once the race is over. The other scheme is tried on the other default port, so
+// when that attempt answers, the 400 upgrade that follows has to reach the port
+// that answered rather than the one the input named. This is the `-u
+// localhost:443` row: 443 is closed, port 80 answers the plaintext probe with a
+// 400, and the upgrade has to be asked of the TLS service on 80.
+func TestProbeTargetHostFollowsThePortThatWasTried(t *testing.T) {
+	parse := func(raw string) *urlutil.URL {
+		t.Helper()
+		parsed, err := urlutil.ParseAbsoluteURL(raw, false)
+		require.NoError(t, err)
+		return parsed
+	}
+
+	require.Equal(t, "localhost:80", probeTargetHost("localhost:443", parse("http://localhost:80")),
+		"the port the other scheme was tried on is the one a retry has to reach")
+	require.Equal(t, "127.0.0.1:8443", probeTargetHost("127.0.0.1:8443", parse("https://127.0.0.1:8443")),
+		"a port that is not a default one stays as it is")
+	require.Equal(t, "localhost", probeTargetHost("localhost", parse("http://localhost")),
+		"a bare host names no port, and the retry keeps the input")
 }
 
 // TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout covers a port
