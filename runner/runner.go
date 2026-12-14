@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -1838,7 +1839,6 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
-	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
 		wg.Add()
 		go func() {
@@ -1856,52 +1856,29 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 // work pool takes them long before they are sent, so a count taken when they are
 // handed over says 100% while most of the scan has not started. report is nil
 // for the probes derived from a host, which are not hosts of their own.
+//
+// pending starts at one for the dispatch loop, so it cannot reach zero while
+// probes are still being handed over.
 type hostCounter struct {
-	mu          sync.Mutex
-	outstanding int
-	dispatching bool
-	counted     bool
-	report      func()
+	pending atomic.Int64
+	report  func()
 }
 
 func newHostCounter(report func()) *hostCounter {
-	return &hostCounter{dispatching: true, report: report}
+	counter := &hostCounter{report: report}
+	counter.pending.Store(1)
+	return counter
 }
 
 // dispatched records one probe handed to the work pool.
 func (c *hostCounter) dispatched() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.outstanding++
+	c.pending.Add(1)
 }
 
-// finished records one probe that has run.
+// finished records one probe that has run, or the dispatch loop handing over the
+// last one, and reports the host when the count reaches zero.
 func (c *hostCounter) finished() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.outstanding--
-	if c.outstanding == 0 && !c.dispatching {
-		c.countLocked()
-	}
-}
-
-// dispatchDone records that every probe of the host has been handed over.
-func (c *hostCounter) dispatchDone() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.dispatching = false
-	if c.outstanding == 0 {
-		// a host that dispatched nothing, such as one a filter skipped, is done
-		c.countLocked()
-	}
-}
-
-func (c *hostCounter) countLocked() {
-	if c.counted {
-		return
-	}
-	c.counted = true
-	if c.report != nil {
+	if c.pending.Add(-1) == 0 && c.report != nil {
 		c.report()
 	}
 }
@@ -1924,6 +1901,8 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 				// a probe skipped after an output failure still completes the
 				// host it belongs to
 				defer counter.finished()
+				// an interrupted target still counts as done, as the resume
+				// checkpoint counts it; an output failure saves no checkpoint
 				if r.Err() != nil {
 					return
 				}
@@ -1989,7 +1968,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 				}
 			}
 		}
-		counter.dispatchDone()
+		counter.finished()
 	}
 }
 
