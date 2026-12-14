@@ -3,7 +3,6 @@ package runner
 import (
 	"bufio"
 	"crypto/tls"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -28,14 +27,7 @@ type probeServer struct {
 
 func newProbeServer(t *testing.T, onPlain, onTLS func(net.Conn)) *probeServer {
 	t.Helper()
-	return newProbeServerOn(t, "127.0.0.1:0", onPlain, onTLS)
-}
-
-// newProbeServerOn is newProbeServer on the address a test needs, such as a
-// wildcard one when several loopback addresses have to reach the same port.
-func newProbeServerOn(t *testing.T, address string, onPlain, onTLS func(net.Conn)) *probeServer {
-	t.Helper()
-	listener, err := net.Listen("tcp", address)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	server := &probeServer{addr: listener.Addr().String(), onPlain: onPlain, onTLS: onTLS, done: make(chan struct{})}
@@ -333,38 +325,38 @@ func TestFollowRedirectKeepsTheRedirectWhenItsTargetHangs(t *testing.T) {
 
 // TestRateLimitedTargetDoesNotRaceItsOwnToken covers a scan whose threads queue
 // for rate-limit tokens: the wait for a token is not time the probe had, so it
-// must not bring the other scheme forward. With a token a second, a single
-// thread and a 2s timeout, the third and fourth targets wait longer than the
-// half timeout for their token, and used to be sent on the other scheme too:
-// the same headers, on the other port, for an answer that was then thrown away.
+// must not bring the other scheme forward. With a token a second, one thread and
+// a 1s timeout, every target but the first waits longer than the half timeout
+// for its token, and used to be sent on the other scheme too: the same headers,
+// on the other port, for an answer that was then thrown away.
 func TestRateLimitedTargetDoesNotRaceItsOwnToken(t *testing.T) {
 	var tlsCfg *tls.Config
 	var handshakes atomic.Int32
-	server := newProbeServerOn(t, "0.0.0.0:0", func(conn net.Conn) {
-		writeOK(conn)
-	}, func(conn net.Conn) {
-		handshakes.Add(1)
-		tlsConn := tls.Server(conn, tlsCfg)
-		if err := tlsConn.Handshake(); err != nil {
-			return
-		}
-		writeOK(tlsConn)
-	})
-	tlsCfg = server.tlsConfig(t)
-	_, port, err := net.SplitHostPort(server.addr)
-	require.NoError(t, err)
-
+	// one server per target: the runner probes a repeated input once, and the
+	// only addresses a test can rely on are the ones it binds itself
 	targets := make([]string, 4)
 	for i := range targets {
-		targets[i] = net.JoinHostPort(fmt.Sprintf("127.0.0.%d", i+1), port)
+		server := newProbeServer(t, func(conn net.Conn) {
+			writeOK(conn)
+		}, func(conn net.Conn) {
+			handshakes.Add(1)
+			tlsConn := tls.Server(conn, tlsCfg)
+			if err := tlsConn.Handshake(); err != nil {
+				return
+			}
+			writeOK(tlsConn)
+		})
+		targets[i] = server.addr
+		tlsCfg = server.tlsConfig(t)
 	}
-	results, _ := scanTargetsWith(t, targets, 2, func(options *Options) {
+
+	results, _ := scanTargetsWith(t, targets, 1, func(options *Options) {
 		options.RateLimit = 1
 	})
 
 	require.Len(t, results, len(targets), "every target answers on the guessed scheme")
-	// a leftover attempt is sent the moment the limiter stops, so give it the
-	// time it would need to reach the server before counting handshakes
+	// a leftover attempt is sent as soon as it has a token, so give it the time
+	// it would need to reach the server before counting handshakes
 	time.Sleep(500 * time.Millisecond)
 	require.Zero(t, handshakes.Load(), "a target queued for its token is not probed on the other scheme")
 }
