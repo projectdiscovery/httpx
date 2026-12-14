@@ -11,9 +11,9 @@ import (
 )
 
 // TestRateLimitWaitIsNotProbeTime covers targets that wait for a rate-limit
-// token: the wait is not time the probe had, so the speculative deadline has to
-// start after admission. With one token a second and a 2s timeout the last
-// targets used to reach their probe with an expired deadline and were dropped.
+// token: the wait is not time the probe had, so it must not eat the attempt's
+// timeout. With one token a second and a 2s timeout, a target whose token is
+// granted after the wait still has to be probed and reported.
 func TestRateLimitWaitIsNotProbeTime(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +52,6 @@ func TestRateLimitWaitIsNotProbeTime(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Len(t, results, len(targets),
-		"every target must be probed with its own deadline, after waiting for its token")
+		"every target must be probed with its own timeout, after waiting for its token")
 	require.Equal(t, int32(len(targets)), hits.Load())
 }
