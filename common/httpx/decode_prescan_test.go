@@ -117,33 +117,45 @@ func TestMetaCharsetStaysLinearOnUnclosedTags(t *testing.T) {
 		"a page of unclosed meta tags took %s, which is the quadratic walk", elapsed)
 }
 
-// TestMetaCharsetIsNotTruncatedByTheWindow covers a charset value that runs into
-// the edge of the window: the bound must not hand the decoder the shorter
-// charset that the value starts with.
-func TestMetaCharsetIsNotTruncatedByTheWindow(t *testing.T) {
+// TestMetaCharsetFindsACharsetAfterALongAttribute covers a closed tag whose
+// charset sits far from its "<": the search is bounded by the tag's ">", not by
+// a fixed window, so a long attribute before the charset does not hide it.
+func TestMetaCharsetFindsACharsetAfterALongAttribute(t *testing.T) {
+	body := []byte(`<meta content="` + strings.Repeat("a", 1100) + `" charset=gbk>`)
+	require.Equal(t, "gbk", metaCharset(body))
+
+	page := append([]byte(`<html><head>`), body...)
+	page = append(page, []byte(`</head><body>`+"\xbb\xfa\xc6\xf7"+`</body></html>`)...)
+	decoded, err := DecodeData(page, http.Header{"Content-Type": []string{"text/html"}})
+	require.NoError(t, err)
+	require.Contains(t, string(decoded), "机器", "a charset after a long attribute is the page's charset")
+}
+
+// TestMetaCharsetFindsATagInsideATag covers a meta tag that starts inside
+// another: the search of the outer tag covers it, so its charset is read.
+func TestMetaCharsetFindsATagInsideATag(t *testing.T) {
+	body := []byte("<meta " + strings.Repeat(" ", 1016) + "<meta charset=iso-8859-1 >")
+	require.Equal(t, "iso-8859-1", metaCharset(body))
+}
+
+// TestMetaCharsetReadsAValueInATagWithNoEnd covers a page whose last tag is
+// never closed: the value is complete, so the missing ">" is not a boundary.
+func TestMetaCharsetReadsAValueInATagWithNoEnd(t *testing.T) {
 	body := []byte("<meta " + strings.Repeat(" ", 1000) + "charset=iso-8859-15 ")
 	require.Equal(t, "iso-8859-15", metaCharset(body))
 }
 
-// TestMetaCharsetKeepsAStartTheWindowCut covers a meta tag that begins near the
-// edge of the previous window: the walk must not step over its "<", as its
-// charset sits within the bound of its own start.
-func TestMetaCharsetKeepsAStartTheWindowCut(t *testing.T) {
-	body := []byte("<meta " + strings.Repeat(" ", 1016) + "<meta charset=iso-8859-1 ")
-	require.Equal(t, "iso-8859-1", metaCharset(body))
-}
-
 // TestMetaCharsetReadsAValueAtTheEndOfThePage covers a page that ends with its
-// charset value: the value is complete, so the window edge is not a boundary.
+// charset value: the value is complete, so the end of the page is not a
+// boundary either.
 func TestMetaCharsetReadsAValueAtTheEndOfThePage(t *testing.T) {
 	body := []byte("<meta " + strings.Repeat(" ", 1000) + "charset=iso-8859-15")
 	require.Equal(t, "iso-8859-15", metaCharset(body))
 }
 
-// TestMetaCharsetReadsAValueBeforeACutWindow covers a tag whose ">" lies past
-// the window but whose value is complete inside it: the value is read, not
-// rejected for where the tag ends.
-func TestMetaCharsetReadsAValueBeforeACutWindow(t *testing.T) {
+// TestMetaCharsetReadsAValueBeforeALongTagEnd covers a tag whose ">" sits far
+// past its charset: the value is read, not rejected for where the tag ends.
+func TestMetaCharsetReadsAValueBeforeALongTagEnd(t *testing.T) {
 	body := []byte(`<meta charset="iso-8859-1"` + strings.Repeat(" ", 1100) + `><title>caf` + "\xe9" + `</title>`)
 	require.Equal(t, "iso-8859-1", metaCharset(body))
 }

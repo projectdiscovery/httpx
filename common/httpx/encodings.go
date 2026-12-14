@@ -146,17 +146,6 @@ func dropQuotes(r rune) rune {
 	return r
 }
 
-// metaTagWindow bounds how much of the page is read from a "<" that starts a
-// meta tag. The pattern cannot cross a ">", so a window that holds the tag is
-// enough; this only leaves out an unterminated tag whose charset sits more than
-// this far from its start. It also bounds the work: each window is examined
-// once and the walk moves past it.
-const metaTagWindow = 1024
-
-// charsetLabelRoom is how much more of the page is read when a charset value
-// runs into the edge of the window: no charset name is longer than this.
-const charsetLabelRoom = 64
-
 // metaCharset returns the charset declared by the first meta tag of the page
 // that declares one, lowercased and stripped of the trailing separators, or ""
 // when the page declares none.
@@ -176,45 +165,18 @@ func metaCharset(data []byte) string {
 			rest = rest[1:]
 			continue
 		}
-		// the window ends at the tag's ">", and at the bound when the tag is not
-		// terminated within it: the pattern cannot cross a ">" anyway
-		window := rest
-		if len(window) > metaTagWindow {
-			window = window[:metaTagWindow]
+		// the pattern cannot cross a ">", so search this tag once and move past
+		// it: a meta tag that starts inside this one can only match where the
+		// pattern already looked. A page with no ">" left is searched to its
+		// end, as dev did, and the walk ends.
+		tag := rest
+		if end := bytes.IndexByte(rest, '>'); end >= 0 {
+			tag = rest[:end+1]
 		}
-		cut := len(rest) > len(window)
-		if end := bytes.IndexByte(window, '>'); end >= 0 {
-			window = window[:end+1]
-			cut = false
+		if m := reContentType.FindSubmatch(tag); m != nil {
+			return strings.TrimRight(strings.ToLower(string(m[1])), ",.")
 		}
-		idx := reContentType.FindSubmatchIndex(window)
-		if idx != nil && cut && idx[3] == len(window) && len(rest) > len(window) {
-			// the value runs into the bound: read a little more, so a value the
-			// bound cut is not taken for a shorter charset that it starts with
-			window = rest[:min(len(rest), len(window)+charsetLabelRoom)]
-			idx = reContentType.FindSubmatchIndex(window)
-			// the window is only cut when bytes of the page are still unread
-			cut = len(window) < len(rest)
-		}
-		if idx != nil && (!cut || idx[3] < len(window)) {
-			// a value that ends before the bound is complete, whether or not the
-			// tag it belongs to runs past it
-			return strings.TrimRight(strings.ToLower(string(window[idx[2]:idx[3]])), ",.")
-		}
-		// the pattern saw everything in the window, a meta tag that starts
-		// inside it included: move past what was examined instead of rescanning
-		// it from the next "<", which would make a body of unclosed tags
-		// quadratic. A "<" the bound cut is kept, as it can start a tag of its
-		// own whose declaration sits within the bound.
-		advance := len(window)
-		if cut {
-			if last := bytes.LastIndexByte(window, '<'); last > 0 {
-				advance = last
-			} else {
-				advance = 1
-			}
-		}
-		rest = rest[advance:]
+		rest = rest[len(tag):]
 	}
 	return ""
 }
