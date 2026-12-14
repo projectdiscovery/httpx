@@ -737,16 +737,6 @@ func (r *Runner) duplicate(result *Result) bool {
 	return false
 }
 
-// isTimeoutError reports whether err is a timeout rather than a refusal or a
-// protocol error: a peer that answered nothing at all is not asked again.
-func isTimeoutError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
 func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[string]any {
 	kb := map[string]any{"pHash": pHash}
 	if r.ditClassifier == nil {
@@ -2257,13 +2247,13 @@ retry:
 			goto retry
 		}
 
-		// The speculative attempt was cut at its deadline and the fallback found
-		// nothing listening on that scheme: a host whose handshake is only slower
-		// than the deadline is not a host that does not answer, so the guessed
-		// scheme gets the full -timeout before it is given up. A fallback that
-		// timed out as well means nothing answers, and the guessed scheme is not
-		// asked again.
-		if probeCut && !guessedRetried && !isTimeoutError(err) {
+		// The speculative attempt was cut at its deadline: a host whose handshake
+		// is only slower than the deadline is not a host that does not answer, so
+		// the guessed scheme gets the full -timeout before it is given up. The
+		// fallback failing is not evidence about the guessed scheme either way: a
+		// host that answers slowly over 443 and has nothing listening on 80 makes
+		// the fallback time out, and it is still a host that answers.
+		if probeCut && !guessedRetried {
 			protocol = guessedProtocol
 			target.Host = guessedHost
 			guessedRetried = true
