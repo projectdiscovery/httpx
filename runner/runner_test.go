@@ -1983,6 +1983,8 @@ func TestHTTPSNotRetriedAfterSchemeFallback(t *testing.T) {
 
 	require.EqualValues(t, 1, atomic.LoadInt64(&connects),
 		"the same https endpoint must not be attempted twice")
+	require.EqualValues(t, 1, atomic.LoadInt64(&plainRequests),
+		"the fallback must send exactly one plaintext request")
 	require.Len(t, results, 1, "the plaintext 400 must still be reported")
 	require.Equal(t, "http", results[0].Scheme)
 	require.Equal(t, http.StatusBadRequest, results[0].StatusCode)
