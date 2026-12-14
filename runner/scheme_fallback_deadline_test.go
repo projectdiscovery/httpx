@@ -3,10 +3,12 @@ package runner
 import (
 	"bufio"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +28,14 @@ type probeServer struct {
 
 func newProbeServer(t *testing.T, onPlain, onTLS func(net.Conn)) *probeServer {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	return newProbeServerOn(t, "127.0.0.1:0", onPlain, onTLS)
+}
+
+// newProbeServerOn is newProbeServer on the address a test needs, such as a
+// wildcard one when several loopback addresses have to reach the same port.
+func newProbeServerOn(t *testing.T, address string, onPlain, onTLS func(net.Conn)) *probeServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", address)
 	require.NoError(t, err)
 
 	server := &probeServer{addr: listener.Addr().String(), onPlain: onPlain, onTLS: onTLS, done: make(chan struct{})}
@@ -97,6 +106,12 @@ func scanTarget(t *testing.T, target string, timeout int) ([]Result, time.Durati
 // scanTargetWith is scanTarget with the options a test needs changed.
 func scanTargetWith(t *testing.T, target string, timeout int, tweak func(*Options)) ([]Result, time.Duration) {
 	t.Helper()
+	return scanTargetsWith(t, []string{target}, timeout, tweak)
+}
+
+// scanTargetsWith is scanTargetWith over several inputs.
+func scanTargetsWith(t *testing.T, targets []string, timeout int, tweak func(*Options)) ([]Result, time.Duration) {
+	t.Helper()
 	var (
 		mu      sync.Mutex
 		results []Result
@@ -116,7 +131,7 @@ func scanTargetWith(t *testing.T, target string, timeout int, tweak func(*Option
 			results = append(results, r)
 			mu.Unlock()
 		},
-		InputTargetHost: []string{target},
+		InputTargetHost: targets,
 	}
 	if tweak != nil {
 		tweak(options)
@@ -314,4 +329,42 @@ func TestFollowRedirectKeepsTheRedirectWhenItsTargetHangs(t *testing.T) {
 		"the redirect the host answered with is reported even though its target hangs")
 	require.Equal(t, "http", results[0].Scheme)
 	require.Less(t, elapsed, 2*time.Duration(timeout)*time.Second)
+}
+
+// TestRateLimitedTargetDoesNotRaceItsOwnToken covers a scan whose threads queue
+// for rate-limit tokens: the wait for a token is not time the probe had, so it
+// must not bring the other scheme forward. With a token a second, a single
+// thread and a 2s timeout, the third and fourth targets wait longer than the
+// half timeout for their token, and used to be sent on the other scheme too:
+// the same headers, on the other port, for an answer that was then thrown away.
+func TestRateLimitedTargetDoesNotRaceItsOwnToken(t *testing.T) {
+	var tlsCfg *tls.Config
+	var handshakes atomic.Int32
+	server := newProbeServerOn(t, "0.0.0.0:0", func(conn net.Conn) {
+		writeOK(conn)
+	}, func(conn net.Conn) {
+		handshakes.Add(1)
+		tlsConn := tls.Server(conn, tlsCfg)
+		if err := tlsConn.Handshake(); err != nil {
+			return
+		}
+		writeOK(tlsConn)
+	})
+	tlsCfg = server.tlsConfig(t)
+	_, port, err := net.SplitHostPort(server.addr)
+	require.NoError(t, err)
+
+	targets := make([]string, 4)
+	for i := range targets {
+		targets[i] = net.JoinHostPort(fmt.Sprintf("127.0.0.%d", i+1), port)
+	}
+	results, _ := scanTargetsWith(t, targets, 2, func(options *Options) {
+		options.RateLimit = 1
+	})
+
+	require.Len(t, results, len(targets), "every target answers on the guessed scheme")
+	// a leftover attempt is sent the moment the limiter stops, so give it the
+	// time it would need to reach the server before counting handshakes
+	time.Sleep(500 * time.Millisecond)
+	require.Zero(t, handshakes.Load(), "a target queued for its token is not probed on the other scheme")
 }
