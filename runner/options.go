@@ -40,6 +40,14 @@ import (
 )
 
 const (
+	// maxInputLineSize is the longest input line httpx reads; bufio's 64 KiB
+	// default is too short for long URLs and JSON targets.
+	maxInputLineSize = 1 << 20
+	// inputScanBufferSize is the buffer every reader of input lines is given: the
+	// scanner's limit counts the line terminator as well, so a line of exactly
+	// maxInputLineSize needs two more bytes to be read.
+	inputScanBufferSize = maxInputLineSize + 2
+
 	two                    = 2
 	defaultThreads         = 50
 	DefaultResumeFile      = "resume.cfg"

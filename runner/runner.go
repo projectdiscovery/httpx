@@ -109,6 +109,8 @@ type Runner struct {
 	pinnedProxyWarning sync.Once
 	outputErrMu        sync.Mutex
 	outputErr          error
+	inputErrMu         sync.Mutex
+	inputErr           error
 }
 
 func (r *Runner) HTTPX() *httpx.HTTPX {
@@ -145,6 +147,27 @@ func (r *Runner) setOutputError(err error) {
 	}
 	r.outputErrMu.Unlock()
 	r.Interrupt()
+}
+
+// InputErr returns the first error that ended the input before it was read to
+// its end. Streamed input is read by a goroutine, so its failures cannot be
+// returned by RunEnumeration: they are recorded here for the caller to report.
+func (r *Runner) InputErr() error {
+	r.inputErrMu.Lock()
+	defer r.inputErrMu.Unlock()
+	return r.inputErr
+}
+
+// setInputError records an error that ended the input early. The targets it
+// left unread were never scanned, so the run must not end as a success: the
+// error is kept for the caller rather than only logged, which -silent hides.
+func (r *Runner) setInputError(err error) {
+	gologger.Error().Msgf("%s", err)
+	r.inputErrMu.Lock()
+	if r.inputErr == nil {
+		r.inputErr = err
+	}
+	r.inputErrMu.Unlock()
 }
 
 // picked based on try-fail but it seems to close to one it's used https://www.hackerfactor.com/blog/index.php?/archives/432-Looks-Like-It.html#c1992
@@ -889,7 +912,11 @@ func (r *Runner) streamInput() (chan string, error) {
 				}
 			} else {
 				for item, err := range inputFileLines(r.options.InputFile) {
-					if err != nil || !sendLine(item) {
+					if err != nil {
+						r.setInputError(fmt.Errorf("could not read input file '%s': %w", r.options.InputFile, err))
+						return
+					}
+					if !sendLine(item) {
 						return
 					}
 				}
@@ -901,15 +928,23 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 			for _, file := range files {
 				for item, err := range inputFileLines(file) {
-					if err != nil || !sendLine(item) {
+					if err != nil {
+						r.setInputError(fmt.Errorf("could not read input file '%s': %w", file, err))
+						return
+					}
+					if !sendLine(item) {
 						return
 					}
 				}
 			}
 		}
 		if r.readsStdin() {
-			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin)) {
-				if err != nil || !sendLine(item) {
+			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin), fileutil.WithBufferSize(inputScanBufferSize)) {
+				if err != nil {
+					r.setInputError(fmt.Errorf("could not read input from stdin: %w", err))
+					return
+				}
+				if !sendLine(item) {
 					return
 				}
 			}
@@ -920,6 +955,7 @@ func (r *Runner) streamInput() (chan string, error) {
 
 func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 	scanner := bufio.NewScanner(decodeInput(finput))
+	scanner.Buffer(make([]byte, 64*1024), inputScanBufferSize)
 	for scanner.Scan() {
 		target, ok := r.readInputLine(scanner.Text())
 		if !ok {
@@ -937,6 +973,12 @@ func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 				numTargets += 1
 			}
 		}
+	}
+	// a line longer than the buffer ends the scan: returning it keeps the rest
+	// of the input from being dropped without a word
+	if scanErr := scanner.Err(); scanErr != nil {
+		_ = finput.Close()
+		return numTargets, scanErr
 	}
 	err = finput.Close()
 	return numTargets, err
@@ -958,7 +1000,7 @@ func inputFileLines(name string) iter.Seq2[string, error] {
 			return
 		}
 		defer f.Close() //nolint:errcheck
-		for line, err := range fileutil.LinesReader(decodeInput(f)) {
+		for line, err := range fileutil.LinesReader(decodeInput(f), fileutil.WithBufferSize(inputScanBufferSize)) {
 			if !yield(line, err) {
 				return
 			}
