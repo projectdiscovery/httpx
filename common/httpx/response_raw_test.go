@@ -220,7 +220,9 @@ func BenchmarkDoResponseBody(b *testing.B) {
 // TestShortBodyOfAdvertisedLengthIsAnError covers a response that announces a
 // Content-Length it does not send: the whole-response dump failed it with
 // "ContentLength=x with Body length y", and reading the body once does not make
-// a broken response a good one.
+// a broken response a good one. The unsafe path reads through rawhttp, whose
+// LimitReader ends a short body as a clean EOF rather than as the error the
+// standard library reports, so both paths are checked.
 func TestShortBodyOfAdvertisedLengthIsAnError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, buf, err := w.(http.Hijacker).Hijack()
@@ -231,11 +233,27 @@ func TestShortBodyOfAdvertisedLengthIsAnError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ht := newLocalHTTPX(t)
-	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL, nil)
-	require.NoError(t, err)
-	_, err = ht.Do(req, UnsafeOptions{})
-	require.Error(t, err, "a body shorter than its Content-Length must not be reported as a response")
+	for _, tc := range []struct {
+		name   string
+		unsafe bool
+	}{
+		{"client", false},
+		{"unsafe", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 5 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = tc.unsafe
+			ht, err := New(&options)
+			require.NoError(t, err)
+			req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL, nil)
+			require.NoError(t, err)
+			_, err = ht.Do(req, UnsafeOptions{})
+			require.Error(t, err, "a body shorter than its Content-Length must not be reported as a response")
+		})
+	}
 }
 
 // TestHeadChunkedResponseHasNoBodySection covers a HEAD response that announces

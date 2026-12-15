@@ -422,6 +422,18 @@ get_response:
 	var respbody []byte
 	if !shouldSkipBodyRead {
 		respbody, err = readResponseBody(httpresp.Body, bodySizeHint(req.Method, httpresp.ContentLength), h.Options.MaxResponseBodySizeToRead)
+		// A body short of an advertised Content-Length is not a response: the
+		// dump failed it with "ContentLength=x with Body length y" and the
+		// response was not reported. A body the configured cap cut is the one
+		// exception, and a HEAD response announces the length of a body it never
+		// sends. The check runs on a clean read too, because rawhttp reads through
+		// a LimitReader, so a body that ends early there reads as EOF rather than
+		// as the error the standard library reports.
+		bodyCapped := h.Options.MaxResponseBodySizeToRead > 0 &&
+			int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead
+		shortOfAdvertisedLength := httpresp.ContentLength > 0 &&
+			int64(len(respbody)) < httpresp.ContentLength && !bodyCapped &&
+			req.Method != http.MethodHead
 		if err != nil {
 			if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
 				shouldIgnoreErrors = true
@@ -441,14 +453,6 @@ get_response:
 			// still carries everything the server sent. The full dump kept those
 			// bytes and the response with them, and a body read that stops at
 			// -timeout is what an SSE stream or a slow download looks like.
-			// A body short of an advertised Content-Length is not that: the dump
-			// failed it with "ContentLength=x with Body length y" and the
-			// response was not reported, and it keeps failing unless the
-			// configured cap is what cut the body.
-			bodyCapped := h.Options.MaxResponseBodySizeToRead > 0 &&
-				int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead
-			shortOfAdvertisedLength := httpresp.ContentLength > 0 &&
-				int64(len(respbody)) < httpresp.ContentLength && !bodyCapped
 			if len(respbody) > 0 && !shortOfAdvertisedLength {
 				gologger.Debug().Msgf("Read %d bytes of a response that ended early: %s\n", len(respbody), err)
 				err = nil
@@ -456,6 +460,9 @@ get_response:
 			if err != nil && !shouldIgnoreBodyErrors {
 				return nil, err
 			}
+		}
+		if err == nil && shortOfAdvertisedLength {
+			return nil, fmt.Errorf("ContentLength=%d with Body length %d", httpresp.ContentLength, len(respbody))
 		}
 	}
 	resp.RawHeaders = string(headers)
