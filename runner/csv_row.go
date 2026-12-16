@@ -195,7 +195,12 @@ func (r Result) csvRow() string {
 			continue
 		}
 		// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-		if first := cell[0]; (first == '=' || first == '+' || first == '-' || first == '@') && !csvPlainNumber.MatchString(cell) {
+		// Spreadsheets strip leading whitespace before reading a formula.
+		trimmed := strings.TrimLeft(cell, " \t\r\n\v\f")
+		if len(trimmed) == 0 {
+			continue
+		}
+		if first := trimmed[0]; (first == '=' || first == '+' || first == '-' || first == '@') && !csvPlainNumber.MatchString(trimmed) {
 			cells[i] = "'" + cell
 		}
 	}

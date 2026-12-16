@@ -166,6 +166,42 @@ func TestCSVHeaderMatchesGocsv(t *testing.T) {
 	require.Equal(t, legacyCSVHeader(), Result{}.CSVHeader())
 }
 
+// Spreadsheets strip leading whitespace before checking for a formula, so the
+// guard must look past it too.
+func TestCSVRowGuardsLeadingWhitespaceFormulas(t *testing.T) {
+	header, err := csv.NewReader(strings.NewReader(Result{}.CSVHeader())).Read()
+	require.NoError(t, err)
+	titleIndex := -1
+	for i, name := range header {
+		if name == "title" {
+			titleIndex = i
+			break
+		}
+	}
+	require.NotEqual(t, -1, titleIndex)
+
+	cases := []struct {
+		name string
+		cell string
+		want string
+	}{
+		{"tab before equals", "\t=cmd|' /C calc'!A0", "'\t=cmd|' /C calc'!A0"},
+		{"carriage return before plus", "\r+1+1", "'\r+1+1"},
+		{"space before minus", " -1+1", "' -1+1"},
+		{"newline before at", "\n@SUM(A1)", "'\n@SUM(A1)"},
+		{"tab before plain negative number", "\t-1234", "\t-1234"},
+		{"plain negative number", "-1234", "-1234"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := Result{URL: "https://example.com", Title: tc.cell}
+			row, err := csv.NewReader(strings.NewReader(result.CSVRow(nil))).Read()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, row[titleIndex])
+		})
+	}
+}
+
 func BenchmarkCSVRowLegacy(b *testing.B) {
 	result := benchmarkResult()
 	scanopts := &ScanOptions{MaxResponseBodySizeToSave: 5000}
