@@ -40,6 +40,14 @@ import (
 )
 
 const (
+	// maxInputLineSize is the longest input line httpx reads; bufio's 64 KiB
+	// default is too short for long URLs and JSON targets.
+	maxInputLineSize = 1 << 20
+	// inputScanBufferSize is the buffer every reader of input lines is given: the
+	// scanner's limit counts the line terminator as well, so a line of exactly
+	// maxInputLineSize needs two more bytes to be read.
+	inputScanBufferSize = maxInputLineSize + 2
+
 	two                    = 2
 	defaultThreads         = 50
 	DefaultResumeFile      = "resume.cfg"
@@ -163,6 +171,7 @@ func (s *ScanOptions) Clone() *ScanOptions {
 		ChainInStdout:             s.ChainInStdout,
 		TLSProbe:                  s.TLSProbe,
 		CSPProbe:                  s.CSPProbe,
+		VHostInput:                s.VHostInput,
 		OutputContentType:         s.OutputContentType,
 		Unsafe:                    s.Unsafe,
 		Pipeline:                  s.Pipeline,
@@ -179,10 +188,13 @@ func (s *ScanOptions) Clone() *ScanOptions {
 		CPEDetect:                 s.CPEDetect,
 		WordPress:                 s.WordPress,
 		StoreChain:                s.StoreChain,
+		StoreVisionReconClusters:  s.StoreVisionReconClusters,
 		OutputExtractRegex:        s.OutputExtractRegex,
 		MaxResponseBodySizeToSave: s.MaxResponseBodySizeToSave,
 		MaxResponseBodySizeToRead: s.MaxResponseBodySizeToRead,
+		ExcludeCDN:                s.ExcludeCDN,
 		HostMaxErrors:             s.HostMaxErrors,
+		ProbeAllIPS:               s.ProbeAllIPS,
 		Favicon:                   s.Favicon,
 		extractRegexps:            s.extractRegexps,
 		LeaveDefaultPorts:         s.LeaveDefaultPorts,
@@ -191,6 +203,7 @@ func (s *ScanOptions) Clone() *ScanOptions {
 		Hashes:                    s.Hashes,
 		Screenshot:                s.Screenshot,
 		UseInstalledChrome:        s.UseInstalledChrome,
+		DisableStdin:              s.DisableStdin,
 		NoScreenshotBytes:         s.NoScreenshotBytes,
 		NoHeadlessBody:            s.NoHeadlessBody,
 		NoScreenshotFullPage:      s.NoScreenshotFullPage,
