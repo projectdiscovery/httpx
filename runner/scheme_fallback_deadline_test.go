@@ -323,6 +323,45 @@ func TestFollowRedirectKeepsTheRedirectWhenItsTargetHangs(t *testing.T) {
 	require.Less(t, elapsed, 2*time.Duration(timeout)*time.Second)
 }
 
+// TestDiscardedOtherSchemeRequestIsCancelled covers a guessed scheme that
+// answers after the other scheme has been sent: the other request is the one
+// discarded, and it has to be cancelled when the guessed answer is kept rather
+// than run on to its timeout after the scan has returned.
+func TestDiscardedOtherSchemeRequestIsCancelled(t *testing.T) {
+	otherSeen := make(chan struct{})
+	otherClosed := make(chan struct{})
+	var seenOnce, closedOnce sync.Once
+	server := newProbeServer(t, func(conn net.Conn) {
+		// answer only once the other scheme is in flight, so that attempt is the
+		// one left running when the guessed answer is kept
+		select {
+		case <-otherSeen:
+		case <-time.After(3 * time.Second):
+		}
+		writeOK(conn)
+	}, func(conn net.Conn) {
+		seenOnce.Do(func() { close(otherSeen) })
+		buf := make([]byte, 1024)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				closedOnce.Do(func() { close(otherClosed) })
+				return
+			}
+		}
+	})
+	const timeout = 4
+
+	results, _ := scanTarget(t, server.addr, timeout)
+
+	require.Len(t, results, 1)
+	require.Equal(t, "http", results[0].Scheme)
+	select {
+	case <-otherClosed:
+	case <-time.After(time.Second):
+		t.Fatal("the discarded https attempt stayed open after the scan returned")
+	}
+}
+
 // TestRateLimitedTargetDoesNotRaceItsOwnToken covers a scan whose threads queue
 // for rate-limit tokens: the wait for a token is not time the probe had, so it
 // must not bring the other scheme forward. With a token a second, one thread and
