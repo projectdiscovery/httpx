@@ -46,7 +46,6 @@ import (
 	"github.com/projectdiscovery/mapcidr/asn"
 	"github.com/projectdiscovery/networkpolicy"
 	osutil "github.com/projectdiscovery/utils/os"
-	"github.com/projectdiscovery/utils/structs"
 
 	"github.com/projectdiscovery/gcache"
 	"github.com/logrusorgru/aurora"
@@ -1582,11 +1581,7 @@ func (r *Runner) RunEnumeration() {
 				r.writeOutput(&plainFile, handleStripAnsiCharacters(resp.str, r.options.NoColor)+"\n")
 			}
 
-			if len(r.options.ExcludeOutputFields) > 0 {
-				if filteredData, err := structs.FilterStruct(resp, nil, r.options.ExcludeOutputFields); err == nil {
-					resp = filteredData
-				}
-			}
+			resp = exclusions.filterResult(resp)
 
 			// call the callback function if any
 			// be careful and check for result.Err

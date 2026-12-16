@@ -329,6 +329,60 @@ func TestDropCSVCellsKeepsTrailingWhitespace(t *testing.T) {
 	}
 }
 
+// The Result handed to OnResult carries the same removals as the printed
+// formats: a name matched by json key, Go name, csv or markdown column, or a
+// dotted name inside an object, is zeroed and the original is left alone.
+func TestExcludeOutputFieldsZeroesResultForOnResult(t *testing.T) {
+	result := Result{
+		URL:             "https://example.com/",
+		StatusCode:      200,
+		ResponseHeaders: map[string]interface{}{"Server": "nginx"},
+		ResponseBody:    "secret",
+		WordPress:       &WordPressInfo{Plugins: []string{"akismet"}, Themes: []string{"twentytwentyfour"}},
+		KnowledgeBase:   map[string]any{"PageType": "login", "CPE": "cpe:/a:x"},
+	}
+	exclusions := newFieldExclusions([]string{"status_code", "header", "body", "wordpress.plugins", "knowledgebase.PageType"})
+	require.NotNil(t, exclusions)
+
+	filtered := exclusions.filterResult(result)
+	require.Zero(t, filtered.StatusCode)
+	require.Nil(t, filtered.ResponseHeaders)
+	require.Empty(t, filtered.ResponseBody)
+	require.NotNil(t, filtered.WordPress)
+	require.Nil(t, filtered.WordPress.Plugins)
+	require.Equal(t, []string{"twentytwentyfour"}, filtered.WordPress.Themes)
+	require.NotContains(t, filtered.KnowledgeBase, "PageType")
+	require.Equal(t, "cpe:/a:x", filtered.KnowledgeBase["CPE"])
+	require.Equal(t, "https://example.com/", filtered.URL)
+
+	require.Equal(t, 200, result.StatusCode)
+	require.Equal(t, "secret", result.ResponseBody)
+	require.Equal(t, []string{"akismet"}, result.WordPress.Plugins)
+	require.Contains(t, result.KnowledgeBase, "PageType")
+
+	byGoName := newFieldExclusions([]string{"URL", "WordPress"})
+	require.NotNil(t, byGoName)
+	filtered = byGoName.filterResult(result)
+	require.Empty(t, filtered.URL)
+	require.Nil(t, filtered.WordPress)
+	require.Equal(t, 200, filtered.StatusCode)
+}
+
+// The same exclusions reach OnResult in a real scan, not only the files.
+func TestExcludeOutputFieldsZeroesResultInOnResult(t *testing.T) {
+	var got Result
+	options := Options{
+		ExcludeOutputFields: []string{"status_code", "header", "body"},
+		OnResult:            func(result Result) { got = result },
+	}
+	runExclusionScan(t, &options)
+
+	require.Zero(t, got.StatusCode)
+	require.Nil(t, got.ResponseHeaders)
+	require.Empty(t, got.ResponseBody)
+	require.NotEmpty(t, got.URL)
+}
+
 // The knowledge base keys are Go names with capitals (PageType, GotConn), and a
 // dotted -eof name is lowercased, so the child lookup has to compare the
 // lowercased key as well.

@@ -16,12 +16,14 @@ import (
 // csv column or its markdown column, so the name a user sees in one format
 // works in the others too.
 type fieldExclusions struct {
-	jsonKeys  map[string]bool
-	nested    map[string]map[string]bool // json key -> the keys to drop inside it
-	columns   map[string]bool
-	wanted    map[string]bool
-	mdColumns map[int]bool
-	mdNested  map[int]map[string]bool // markdown column -> the keys to drop in its cell
+	jsonKeys     map[string]bool
+	nested       map[string]map[string]bool // json key -> the keys to drop inside it
+	columns      map[string]bool
+	wanted       map[string]bool
+	mdColumns    map[int]bool
+	mdNested     map[int]map[string]bool // markdown column -> the keys to drop in its cell
+	resultFields map[int]bool
+	resultNested map[int]map[string]bool // Result field index -> the keys to zero inside it
 }
 
 // errNotAnObject says a value is not a json object, so there is nothing inside
@@ -47,10 +49,13 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 		return nil
 	}
 
-	exclusions := &fieldExclusions{jsonKeys: map[string]bool{}, nested: map[string]map[string]bool{}, columns: map[string]bool{}, wanted: wanted, mdColumns: map[int]bool{}}
+	exclusions := &fieldExclusions{jsonKeys: map[string]bool{}, nested: map[string]map[string]bool{}, columns: map[string]bool{}, wanted: wanted, mdColumns: map[int]bool{}, resultFields: map[int]bool{}, resultNested: map[int]map[string]bool{}}
 	resultType := reflect.TypeOf(Result{})
 	for i := 0; i < resultType.NumField(); i++ {
 		field := resultType.Field(i)
+		if !field.IsExported() {
+			continue
+		}
 		jsonKey := tagName(field.Tag.Get("json"))
 		csvColumn := tagName(field.Tag.Get("csv"))
 		mdColumn := tagName(field.Tag.Get("md"))
@@ -66,6 +71,7 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 			continue
 		}
 
+		exclusions.resultFields[i] = true
 		if jsonKey != "" {
 			exclusions.jsonKeys[jsonKey] = true
 		}
@@ -99,6 +105,10 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 					exclusions.nested[jsonKey] = map[string]bool{}
 				}
 				exclusions.nested[jsonKey][child] = true
+				if exclusions.resultNested[i] == nil {
+					exclusions.resultNested[i] = map[string]bool{}
+				}
+				exclusions.resultNested[i][child] = true
 			}
 		}
 	}
@@ -142,6 +152,86 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 	}
 
 	return exclusions
+}
+
+// filterResult returns a copy of result with the named fields zeroed, so
+// OnResult and the database or dashboard see the same removals as the printed
+// formats. Nested names zero only the named key of an object, and a name
+// whose parent is not an object leaves its value alone.
+func (e *fieldExclusions) filterResult(result Result) Result {
+	if e == nil {
+		return result
+	}
+	out := result
+	outValue := reflect.ValueOf(&out).Elem()
+	for i := 0; i < outValue.NumField(); i++ {
+		if e.resultFields[i] {
+			outValue.Field(i).SetZero()
+			continue
+		}
+		if nested := e.resultNested[i]; len(nested) > 0 {
+			outValue.Field(i).Set(filterNestedValue(outValue.Field(i), nested))
+		}
+	}
+	return out
+}
+
+// filterNestedValue zeroes the named keys of a struct or map value without
+// mutating the value the caller still holds.
+func filterNestedValue(value reflect.Value, nested map[string]bool) reflect.Value {
+	switch value.Kind() {
+	case reflect.Pointer:
+		if value.IsNil() || value.Elem().Kind() != reflect.Struct {
+			return value
+		}
+		clone := reflect.New(value.Elem().Type())
+		clone.Elem().Set(value.Elem())
+		filterNestedStruct(clone.Elem(), nested)
+		return clone
+	case reflect.Struct:
+		clone := reflect.New(value.Type()).Elem()
+		clone.Set(value)
+		filterNestedStruct(clone, nested)
+		return clone
+	case reflect.Map:
+		if value.IsNil() || value.Type().Key().Kind() != reflect.String {
+			return value
+		}
+		clone := reflect.MakeMapWithSize(value.Type(), value.Len())
+		iter := value.MapRange()
+		for iter.Next() {
+			key := iter.Key()
+			if nested[strings.ToLower(key.String())] {
+				continue
+			}
+			clone.SetMapIndex(key, iter.Value())
+		}
+		return clone
+	default:
+		return value
+	}
+}
+
+// filterNestedStruct zeroes the fields of a struct whose Go name or tag
+// matches one of the nested keys.
+func filterNestedStruct(value reflect.Value, nested map[string]bool) {
+	structType := value.Type()
+	for i := 0; i < value.NumField(); i++ {
+		field := structType.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		matched := false
+		for _, name := range []string{field.Name, tagName(field.Tag.Get("json")), tagName(field.Tag.Get("csv")), tagName(field.Tag.Get("md"))} {
+			if name != "" && nested[strings.ToLower(name)] {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			value.Field(i).SetZero()
+		}
+	}
 }
 
 // tagName is the name a struct tag prints the field under, or "" for a field
