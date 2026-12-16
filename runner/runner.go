@@ -903,7 +903,7 @@ func (r *Runner) streamInput() (chan string, error) {
 		streamFormatFile := func(file string, format inputformats.Format) bool {
 			finput, err := os.Open(file)
 			if err != nil {
-				gologger.Error().Msgf("Could not open input file '%s': %s\n", file, err)
+				r.setInputError(fmt.Errorf("could not open input file '%s': %w", file, err))
 				return false
 			}
 			defer finput.Close() //nolint:errcheck
@@ -914,7 +914,7 @@ func (r *Runner) streamInput() (chan string, error) {
 				}
 				return !r.IsInterrupted()
 			}); err != nil {
-				gologger.Error().Msgf("Could not parse input file '%s': %s\n", file, err)
+				r.setInputError(fmt.Errorf("could not parse input file '%s': %w", file, err))
 				return false
 			}
 			return !r.IsInterrupted()
