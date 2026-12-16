@@ -718,28 +718,34 @@ func (r *Runner) prepareInput() {
 	}
 
 	if r.options.ShowStatistics {
-		r.stats.AddStatic("totalHosts", numHosts)
-		r.stats.AddCounter("hosts", 0)
-		r.stats.AddStatic("startedAt", time.Now())
-		r.stats.AddCounter("requests", 0)
-		r.stats.AddDynamic("summary", makePrintCallback())
-		err := r.stats.Start()
-		if err != nil {
-			gologger.Warning().Msgf("Could not create statistics: %s\n", err)
-		} else if stats, ok := r.stats.(*clistats.Statistics); ok {
-			if requested := r.options.metricsPort(); stats.Options.ListenPort != requested {
-				gologger.Info().Msgf("Metrics port %d is not available, using %d\n", requested, stats.Options.ListenPort)
-			}
-			gologger.Verbose().Msgf("Started metrics server at %s\n", net.JoinHostPort(stats.Options.ListenHost, strconv.Itoa(stats.Options.ListenPort)))
-		}
-
-		r.stats.GetStatResponse(time.Duration(r.options.StatsInterval)*time.Second, func(s string, err error) error {
-			if err != nil && r.options.Verbose {
-				gologger.Error().Msgf("Could not read statistics: %s\n", err)
-			}
-			return nil
-		})
+		r.startStats(numHosts)
 	}
+}
+
+// startStats starts the -stats progress line and metrics server. totalHosts
+// is 0 when it is not known up front, as with -stream.
+func (r *Runner) startStats(totalHosts int) {
+	r.stats.AddStatic("totalHosts", totalHosts)
+	r.stats.AddCounter("hosts", 0)
+	r.stats.AddStatic("startedAt", time.Now())
+	r.stats.AddCounter("requests", 0)
+	r.stats.AddDynamic("summary", makePrintCallback())
+	err := r.stats.Start()
+	if err != nil {
+		gologger.Warning().Msgf("Could not create statistics: %s\n", err)
+	} else if stats, ok := r.stats.(*clistats.Statistics); ok {
+		if requested := r.options.metricsPort(); stats.Options.ListenPort != requested {
+			gologger.Info().Msgf("Metrics port %d is not available, using %d\n", requested, stats.Options.ListenPort)
+		}
+		gologger.Verbose().Msgf("Started metrics server at %s\n", net.JoinHostPort(stats.Options.ListenHost, strconv.Itoa(stats.Options.ListenPort)))
+	}
+
+	r.stats.GetStatResponse(time.Duration(r.options.StatsInterval)*time.Second, func(s string, err error) error {
+		if err != nil && r.options.Verbose {
+			gologger.Error().Msgf("Could not read statistics: %s\n", err)
+		}
+		return nil
+	})
 }
 
 func (r *Runner) setSeen(k string) {
@@ -1141,13 +1147,15 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 
 		builder.WriteString(" | Hosts: ")
 		builder.WriteString(clistats.String(hosts))
-		builder.WriteRune('/')
-		builder.WriteString(clistats.String(totalHosts))
-		builder.WriteRune(' ')
-		builder.WriteRune('(')
-		builder.WriteString(clistats.String(uint64(float64(hosts) / float64(totalHosts.(int)) * 100.0)))
-		builder.WriteRune('%')
-		builder.WriteRune(')')
+		if total, _ := totalHosts.(int); total > 0 {
+			builder.WriteRune('/')
+			builder.WriteString(clistats.String(total))
+			builder.WriteRune(' ')
+			builder.WriteRune('(')
+			builder.WriteString(clistats.String(uint64(float64(hosts) / float64(total) * 100.0)))
+			builder.WriteRune('%')
+			builder.WriteRune(')')
+		}
 
 		builder.WriteRune('\n')
 		statString := builder.String()
@@ -1216,6 +1224,9 @@ func (r *Runner) RunEnumeration() {
 		streamChan, err = r.streamInput()
 		if err != nil {
 			gologger.Fatal().Msgf("Could not stream input: %s\n", err)
+		}
+		if r.options.ShowStatistics {
+			r.startStats(0)
 		}
 	} else {
 		r.prepareInput()
