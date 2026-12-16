@@ -111,11 +111,11 @@ func TestSingleFormatKeepsExactOutputPath(t *testing.T) {
 }
 
 // -oa keeps writing every format next to the -o path. ParseOptions turns on
-// -json and -csv for -oa, so this is the options shape a -oa scan runs with. The cli sets the three
-// format flags for -oa, so this is the options shape a -oa scan runs with.
+// -json and -csv for -oa, so this is the options shape a -oa scan runs with;
+// the .md file comes from OutputAll itself, not from MarkDownOutput.
 func TestOutputAllWritesEveryFormat(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "out")
-	options := Options{OutputAll: true, JSONOutput: true, CSVOutput: true, MarkDownOutput: true, Output: base}
+	options := Options{OutputAll: true, JSONOutput: true, CSVOutput: true, Output: base}
 	runOutputScan(t, &options)
 
 	for _, name := range []string{"", ".json", ".csv", ".md"} {
