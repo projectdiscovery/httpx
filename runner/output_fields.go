@@ -289,7 +289,10 @@ func dropCSVCells(row string, dropped []int) string {
 	if err := writer.Error(); err != nil {
 		return row
 	}
-	return strings.TrimSpace(out.String())
+	// The writer ends the record with a newline and quotes nothing else, so
+	// drop that and nothing more: a retained cell can end in whitespace of its
+	// own, and TrimSpace would eat it.
+	return strings.TrimSuffix(out.String(), "\n")
 }
 
 // dropMarkdownColumns removes the excluded columns from the lines of a markdown

@@ -314,6 +314,21 @@ func TestDropMarkdownColumnsKeepsEscapedPipes(t *testing.T) {
 	require.Contains(t, lines[2], `a\|b`, "the escaped pipe in the title was split")
 }
 
+// A retained cell can end in whitespace of its own, and the csv writer does
+// not quote it. Only the record terminator the writer adds is dropped, so the
+// value that came out of the header or the row is the value that stays.
+func TestDropCSVCellsKeepsTrailingWhitespace(t *testing.T) {
+	for name, row := range map[string]string{
+		"non-breaking space": "https://example.com,200,nginx\u00a0",
+		"space":              "https://example.com,200,nginx ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := dropCSVCells(row, []int{1})
+			require.Equal(t, "https://example.com,"+strings.TrimPrefix(row, "https://example.com,200,"), got)
+		})
+	}
+}
+
 // The knowledge base keys are Go names with capitals (PageType, GotConn), and a
 // dotted -eof name is lowercased, so the child lookup has to compare the
 // lowercased key as well.
