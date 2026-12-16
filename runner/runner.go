@@ -1214,7 +1214,6 @@ func (r *Runner) RunEnumeration() {
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
-		jsonAndCsvAndMD := (r.options.JSONOutput && r.options.CSVOutput && r.options.MarkDownOutput)
 		// One structured format keeps the exact -o path. When several write,
 		// each gets its own extension, because two writers on one path
 		// truncate and interleave each other's lines.
@@ -1224,8 +1223,9 @@ func (r *Runner) RunEnumeration() {
 				structuredFormats++
 			}
 		}
+		multipleStructuredFormats := structuredFormats > 1
 		formatExt := func(ext string) string {
-			if structuredFormats > 1 {
+			if multipleStructuredFormats {
 				return ext
 			}
 			return ""
@@ -1266,7 +1266,7 @@ func (r *Runner) RunEnumeration() {
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
 			headers := Result{}.CSVHeader()
-			if !r.options.OutputAll && !jsonAndCsvAndMD {
+			if !r.options.OutputAll && !multipleStructuredFormats {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
 
@@ -1490,7 +1490,7 @@ func (r *Runner) RunEnumeration() {
 				continue
 			}
 
-			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
+			if !r.options.DisableStdout && (!jsonOrCsvOrMD || multipleStructuredFormats || r.options.OutputAll) {
 				gologger.Silent().Msgf("%s\n", resp.str)
 			}
 
@@ -1597,7 +1597,7 @@ func (r *Runner) RunEnumeration() {
 			if r.options.JSONOutput {
 				row := resp.JSON(&r.scanopts)
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1607,7 +1607,7 @@ func (r *Runner) RunEnumeration() {
 			if r.options.CSVOutput {
 				row := resp.CSVRow(&r.scanopts)
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1617,7 +1617,7 @@ func (r *Runner) RunEnumeration() {
 			if r.options.MarkDownOutput || r.options.OutputAll {
 				if !markdownHeaderWritten {
 					header := resp.MarkdownHeader()
-					if !r.options.OutputAll {
+					if !r.options.OutputAll && !multipleStructuredFormats {
 						gologger.Silent().Msgf("%s", header)
 					}
 					// A file the earlier run already filled keeps its header.
@@ -1629,7 +1629,7 @@ func (r *Runner) RunEnumeration() {
 
 				row := resp.MarkdownRow(&r.scanopts)
 
-				if !r.options.OutputAll {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s", row)
 				}
 				r.writeOutput(&mdFile, row)

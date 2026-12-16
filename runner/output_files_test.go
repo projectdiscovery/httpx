@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -123,4 +124,79 @@ func TestOutputAllWritesEveryFormat(t *testing.T) {
 		require.NoErrorf(t, err, "missing %q output file", name)
 		require.NotZero(t, info.Size(), "%q output file is empty", name)
 	}
+}
+
+// With more than one structured format enabled, stdout printed each enabled
+// format's header and row together. It now prints the plain result line once.
+func TestSeveralStructuredFormatsPrintOneStdoutFormat(t *testing.T) {
+	if os.Getenv("HTTPX_STDOUT_FORMATS_CHILD") == "1" {
+		runStdoutFormatsChild(t)
+		return
+	}
+
+	tests := []struct {
+		name    string
+		formats string
+	}{
+		{name: "json and csv", formats: "json,csv"},
+		{name: "json and markdown", formats: "json,md"},
+		{name: "csv and markdown", formats: "csv,md"},
+		{name: "json, csv and markdown", formats: "json,csv,md"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestSeveralStructuredFormatsPrintOneStdoutFormat$")
+			cmd.Env = append(os.Environ(),
+				"HTTPX_STDOUT_FORMATS_CHILD=1",
+				"HTTPX_STDOUT_FORMATS="+tt.formats,
+			)
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(output))
+
+			var lines []string
+			for _, line := range strings.Split(string(output), "\n") {
+				if line = strings.TrimSpace(line); line != "" && line != "PASS" {
+					lines = append(lines, line)
+				}
+			}
+			require.Len(t, lines, 1, "stdout must hold one result line: %q", string(output))
+			require.Truef(t, strings.HasPrefix(lines[0], "http://127.0.0.1:1"),
+				"stdout is not the plain result line: %.80q", lines[0])
+			require.False(t, strings.HasPrefix(lines[0], "timestamp,"))
+			require.False(t, strings.HasPrefix(lines[0], "|"))
+			require.False(t, strings.HasPrefix(lines[0], `{"`))
+		})
+	}
+}
+
+func runStdoutFormatsChild(t *testing.T) {
+	options := &Options{
+		InputTargetHost:  []string{"http://127.0.0.1:1"},
+		Threads:          1,
+		RateLimit:        10,
+		Timeout:          2,
+		Delay:            -1,
+		NoFallbackScheme: true,
+		NoColor:          true,
+		StatusCode:       true,
+		Probe:            true,
+	}
+	for _, format := range strings.Split(os.Getenv("HTTPX_STDOUT_FORMATS"), ",") {
+		switch format {
+		case "json":
+			options.JSONOutput = true
+		case "csv":
+			options.CSVOutput = true
+		case "md":
+			options.MarkDownOutput = true
+		}
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+	require.NoError(t, r.Err())
 }
