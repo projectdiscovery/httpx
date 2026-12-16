@@ -87,8 +87,10 @@ func TestReadResponseBodyReservesAdvertisedLength(t *testing.T) {
 	require.Equal(t, body, got)
 
 	// the buffer itself and the one reservation it makes
+	reader := bytes.NewReader(body)
 	allocs := testing.AllocsPerRun(10, func() {
-		_, _ = readResponseBody(bytes.NewReader(body), int64(len(body)), 0)
+		reader.Reset(body)
+		_, _ = readResponseBody(reader, int64(len(body)), 0)
 	})
 	require.LessOrEqual(t, allocs, float64(2),
 		"reading a body of a known length must reserve it once, got %v allocs/op", allocs)
@@ -412,4 +414,121 @@ func TestBodyCutByTheClientTimeoutKeepsItsBytes(t *testing.T) {
 	resp, err := ht.Do(req, UnsafeOptions{})
 	require.NoError(t, err, "a body cut by the client timeout is a response, not an error")
 	require.Equal(t, sent, string(resp.Data), "the bytes the server sent before the timeout are kept")
+}
+
+type testRoundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type closeCountingBody struct {
+	reader io.Reader
+	closed bool
+}
+
+func (b *closeCountingBody) Read(p []byte) (int, error) {
+	return b.reader.Read(p)
+}
+
+func (b *closeCountingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+type failingBodyReader struct{}
+
+func (failingBodyReader) Read([]byte) (int, error) {
+	return 0, io.ErrUnexpectedEOF
+}
+
+// TestCappedResponseKeepsShortBody covers a response whose advertised length
+// exceeds the read cap while its actual body ends below it: the read is capped
+// by the advertised length, so the short body is the response the server sent.
+func TestCappedResponseKeepsShortBody(t *testing.T) {
+	const advertised = 1000
+	const sent = "0123456789"
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.MaxResponseBodySizeToRead = 100
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	rt := testRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			Status:        "200 OK",
+			StatusCode:    http.StatusOK,
+			Proto:         "HTTP/1.1",
+			ProtoMajor:    1,
+			ProtoMinor:    1,
+			Header:        http.Header{"Content-Length": {strconv.Itoa(advertised)}, "Content-Type": {"text/plain"}},
+			ContentLength: advertised,
+			Body:          io.NopCloser(strings.NewReader(sent)),
+			Request:       req,
+		}, nil
+	})
+	ht.client.HTTPClient.Transport = rt
+	ht.client.HTTPClient2.Transport = rt
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.com", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err, "a body shorter than its advertised length below the read cap is still a response")
+	require.NotNil(t, resp)
+	require.Equal(t, sent, string(resp.Data))
+}
+
+// TestZeroReadCapClosesBodyOnEarlyReturn covers a rejection before the normal
+// close when no read cap is configured.
+func TestZeroReadCapClosesBodyOnEarlyReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contentLength int64
+		reader        func() io.Reader
+	}{
+		{"short body", 20, func() io.Reader { return strings.NewReader("hello") }},
+		{"read error", 0, func() io.Reader { return failingBodyReader{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 2 * time.Second
+			options.RetryMax = 0
+			options.MaxResponseBodySizeToRead = 0
+			ht, err := New(&options)
+			require.NoError(t, err)
+			defer ht.Dialer.Close()
+
+			body := &closeCountingBody{reader: tc.reader()}
+			rt := testRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				header := http.Header{"Content-Type": {"text/plain"}}
+				if tc.contentLength > 0 {
+					header.Set("Content-Length", strconv.FormatInt(tc.contentLength, 10))
+				}
+				return &http.Response{
+					Status:        "200 OK",
+					StatusCode:    http.StatusOK,
+					Proto:         "HTTP/1.1",
+					ProtoMajor:    1,
+					ProtoMinor:    1,
+					Header:        header,
+					ContentLength: tc.contentLength,
+					Body:          body,
+					Request:       req,
+				}, nil
+			})
+			ht.client.HTTPClient.Transport = rt
+			ht.client.HTTPClient2.Transport = rt
+
+			req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.com", nil)
+			require.NoError(t, err)
+			_, err = ht.Do(req, UnsafeOptions{})
+			require.Error(t, err)
+			require.True(t, body.closed, "the body must be closed when the response is rejected")
+		})
+	}
 }

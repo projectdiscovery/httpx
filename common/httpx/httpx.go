@@ -398,7 +398,7 @@ get_response:
 				_ = httpresp.Body.Close()
 			}()
 		}
-	} else if shouldSkipBodyRead {
+	} else {
 		defer func() {
 			_ = httpresp.Body.Close()
 		}()
@@ -430,7 +430,8 @@ get_response:
 		// a LimitReader, so a body that ends early there reads as EOF rather than
 		// as the error the standard library reports.
 		bodyCapped := h.Options.MaxResponseBodySizeToRead > 0 &&
-			int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead
+			(int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead ||
+				httpresp.ContentLength > h.Options.MaxResponseBodySizeToRead)
 		shortOfAdvertisedLength := httpresp.ContentLength > 0 &&
 			int64(len(respbody)) < httpresp.ContentLength && !bodyCapped &&
 			req.Method != http.MethodHead
