@@ -1,0 +1,198 @@
+package httpx
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	retryablehttp "github.com/projectdiscovery/retryablehttp-go"
+	"github.com/stretchr/testify/require"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func testResponse(req *http.Request, status int, location, body, proto string) *http.Response {
+	header := http.Header{}
+	if location != "" {
+		header.Set("Location", location)
+	}
+	protoMajor, protoMinor := 1, 1
+	if proto == "HTTP/2.0" {
+		protoMajor, protoMinor = 2, 0
+	}
+	return &http.Response{
+		Status:        http.StatusText(status),
+		StatusCode:    status,
+		Proto:         proto,
+		ProtoMajor:    protoMajor,
+		ProtoMinor:    protoMinor,
+		Header:        header,
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       req,
+	}
+}
+
+// A zero timeout means no timeout, even when redirect headroom is configured.
+func TestNewKeepsZeroTimeoutUnlimited(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = 0
+	options.ClientTimeout = 10 * time.Second
+	options.FollowRedirects = true
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	require.Zero(t, ht.client.HTTPClient.Timeout)
+	require.NotNil(t, ht.client.HTTPClient2)
+	require.Zero(t, ht.client.HTTPClient2.Timeout)
+	require.Zero(t, ht.client2.Timeout)
+
+	sawDeadline := false
+	ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		_, sawDeadline = req.Context().Deadline()
+		return testResponse(req, http.StatusOK, "", "", "HTTP/1.1"), nil
+	})
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.invalid/", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.False(t, sawDeadline, "a zero timeout request got a deadline")
+}
+
+// The redirect headroom belongs only to requests that actually redirect.
+func TestRedirectHeadroomOnlyAppliesAfterRedirect(t *testing.T) {
+	newClient := func(t *testing.T) *HTTPX {
+		t.Helper()
+		options := DefaultOptions
+		options.CdnCheck = "false"
+		options.RetryMax = 0
+		options.Timeout = 5 * time.Second
+		options.ClientTimeout = 17 * time.Second
+		options.FollowRedirects = true
+		options.MaxRedirects = 10
+		ht, err := New(&options)
+		require.NoError(t, err)
+		return ht
+	}
+
+	t.Run("no redirect keeps timeout", func(t *testing.T) {
+		ht := newClient(t)
+		var remaining time.Duration
+		ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			deadline, ok := req.Context().Deadline()
+			require.True(t, ok)
+			remaining = time.Until(deadline)
+			return testResponse(req, http.StatusOK, "", "", "HTTP/1.1"), nil
+		})
+		req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.invalid/", nil)
+		require.NoError(t, err)
+		resp, err := ht.Do(req, UnsafeOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Greater(t, remaining, 3*time.Second, "non-redirecting request got the redirect headroom")
+		require.LessOrEqual(t, remaining, 5*time.Second)
+	})
+
+	t.Run("redirect extends deadline", func(t *testing.T) {
+		ht := newClient(t)
+		var deadlines []time.Duration
+		ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			deadline, ok := req.Context().Deadline()
+			require.True(t, ok)
+			deadlines = append(deadlines, time.Until(deadline))
+			if req.URL.Path == "/start" {
+				return testResponse(req, http.StatusFound, "/next", "", "HTTP/1.1"), nil
+			}
+			return testResponse(req, http.StatusOK, "", "", "HTTP/1.1"), nil
+		})
+		req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.invalid/start", nil)
+		require.NoError(t, err)
+		resp, err := ht.Do(req, UnsafeOptions{})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Len(t, deadlines, 2)
+		require.Greater(t, deadlines[0], 3*time.Second)
+		require.LessOrEqual(t, deadlines[0], 5*time.Second)
+		require.Greater(t, deadlines[1], 15*time.Second, "redirect did not get the client headroom")
+		require.LessOrEqual(t, deadlines[1], 17*time.Second)
+	})
+}
+
+// A redirect hook failure is an error, not the closed redirect response.
+func TestDoRedirectHookErrorReturned(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty body": "",
+		"body":       "moved",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.RetryMax = 0
+			options.Timeout = 5 * time.Second
+			options.FollowRedirects = true
+			options.MaxRedirects = 10
+			options.OnRedirect = func(ctx context.Context) error {
+				cancel()
+				<-ctx.Done()
+				return ctx.Err()
+			}
+
+			ht, err := New(&options)
+			require.NoError(t, err)
+			ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return testResponse(req, http.StatusFound, "/next", body, "HTTP/1.1"), nil
+			})
+
+			req, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/start", nil)
+			require.NoError(t, err)
+			resp, err := ht.Do(req, UnsafeOptions{})
+			require.Nil(t, resp)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
+// Redirects followed by the HTTP/2 probe take a rate-limit slot like any other.
+func TestSupportHTTP2CallsRedirectHook(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = 2 * time.Second
+
+	var redirects atomic.Int32
+	var requests atomic.Int32
+	options.OnRedirect = func(context.Context) error {
+		redirects.Add(1)
+		return nil
+	}
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+	ht.client2.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		if req.URL.Path == "/start" {
+			return testResponse(req, http.StatusFound, "/next", "", "HTTP/1.1"), nil
+		}
+		require.Equal(t, "/next", req.URL.Path)
+		return testResponse(req, http.StatusOK, "", "", "HTTP/2.0"), nil
+	})
+
+	require.True(t, ht.SupportHTTP2(HTTPS, http.MethodGet, "https://example.invalid/start"))
+	require.EqualValues(t, 2, requests.Load())
+	require.EqualValues(t, 1, redirects.Load())
+}

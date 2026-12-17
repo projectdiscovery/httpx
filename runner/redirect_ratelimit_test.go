@@ -98,6 +98,7 @@ func TestRateLimitRedirectIsNotChargedToTheTimeout(t *testing.T) {
 
 	// One slot every two seconds, the interval the option asks for, but without
 	// the burst of thirty that would hand out the redirect's slot for free.
+	r.ratelimiter.Stop()
 	r.ratelimiter = ratelimit.New(context.Background(), 1, 2*time.Second)
 	defer r.ratelimiter.Stop()
 
@@ -205,6 +206,31 @@ func TestRateLimitHeadroomLeavesThePlainTimeoutAlone(t *testing.T) {
 	// and neither of them follows a redirect.
 	require.Equal(t, 7*time.Second, redirecting.hp.Options.Timeout, "the plain timeout grew with the headroom")
 	require.Equal(t, 17*time.Second, redirecting.hp.Options.ClientTimeout, "the redirect headroom is missing from the client deadline")
+}
+
+// A zero timeout means no timeout, so redirect headroom must not give it one.
+func TestRateLimitZeroTimeoutStaysUnlimited(t *testing.T) {
+	options := &Options{
+		Threads:          1,
+		RateLimit:        1,
+		Timeout:          0,
+		Retries:          0,
+		Delay:            -1,
+		Methods:          http.MethodGet,
+		FollowRedirects:  true,
+		MaxRedirects:     10,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		InputTargetHost:  []string{"http://127.0.0.1/"},
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.Zero(t, r.hp.Options.Timeout)
+	require.Zero(t, r.hp.Options.ClientTimeout, "a zero timeout got a finite client deadline")
 }
 
 // The real limiter hands out its burst and then refills once per period, so a

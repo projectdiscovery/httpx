@@ -244,9 +244,12 @@ func New(options *Options) (*Runner, error) {
 	// of all the hops the client may follow. Without the headroom a slow limiter
 	// spends the destination's timeout on the wait. Only the client deadline
 	// grows: the plain timeout is what the pipeline probe and the unsafe client
-	// use, and neither follows redirects.
-	if headroom := rateLimitRedirectHeadroom(options); headroom > 0 {
-		httpxOptions.ClientTimeout = httpxOptions.Timeout + headroom
+	// use, and neither follows redirects. A zero timeout means no timeout and
+	// keeps no headroom.
+	if httpxOptions.Timeout > 0 {
+		if headroom := rateLimitRedirectHeadroom(options); headroom > 0 {
+			httpxOptions.ClientTimeout = httpxOptions.Timeout + headroom
+		}
 	}
 	httpxOptions.RetryMax = options.Retries
 	httpxOptions.FollowRedirects = options.FollowRedirects

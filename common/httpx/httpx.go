@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -62,11 +63,13 @@ func New(options *Options) (*HTTPX, error) {
 
 	// The client deadline is the request timeout plus whatever queueing a
 	// followed redirect can see; the plain timeout stays what the pipeline probe
-	// and the unsafe client use.
+	// and the unsafe client use. A zero timeout means no timeout, so it stays
+	// zero even when redirect headroom is configured.
 	clientTimeout := httpx.Options.Timeout
-	if httpx.Options.ClientTimeout > 0 {
+	if clientTimeout > 0 && httpx.Options.ClientTimeout > 0 {
 		clientTimeout = httpx.Options.ClientTimeout
 	}
+	usesDeadline := httpx.Options.Timeout > 0 && clientTimeout > httpx.Options.Timeout
 
 	var retryablehttpOptions = retryablehttp.DefaultOptionsSpraying
 	retryablehttpOptions.Timeout = clientTimeout
@@ -78,6 +81,16 @@ func New(options *Options) (*HTTPX, error) {
 		}
 
 		req.URL.Scheme = "https"
+	}
+	extendRedirectDeadline := func(req *http.Request) {
+		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
+			deadline.extend(options.ClientTimeout)
+		}
+	}
+	recordRedirectError := func(req *http.Request, err error) {
+		if last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect); ok {
+			last.err = err
+		}
 	}
 
 	var redirectFunc = func(_ *http.Request, _ []*http.Request) error {
@@ -139,9 +152,11 @@ func New(options *Options) (*HTTPX, error) {
 				handleHSTS(redirectedRequest)
 			}
 
+			extendRedirectDeadline(redirectedRequest)
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
 				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
+					recordRedirectError(redirectedRequest, err)
 					return err
 				}
 			}
@@ -176,9 +191,11 @@ func New(options *Options) (*HTTPX, error) {
 				handleHSTS(redirectedRequest)
 			}
 
+			extendRedirectDeadline(redirectedRequest)
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
 				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
+					recordRedirectError(redirectedRequest, err)
 					return err
 				}
 			}
@@ -250,6 +267,24 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.Protocol == HTTP11 {
 		httpx.client.HTTPClient2 = httpx.client.HTTPClient
 	}
+	if usesDeadline {
+		// The request context carries the deadline so a redirect can extend it
+		// only after one is actually followed.
+		httpx.client.HTTPClient.Timeout = 0
+		if httpx.client.HTTPClient2 != nil {
+			httpx.client.HTTPClient2.Timeout = 0
+		}
+	}
+	httpx.client.RequestLogHook = func(req *http.Request, _ int) {
+		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
+			deadline.reset()
+		}
+		if last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect); ok {
+			last.err = nil
+			last.resp = nil
+			last.body = nil
+		}
+	}
 
 	var protocols http.Protocols
 	protocols.SetHTTP2(true)
@@ -273,11 +308,24 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.SniName != "" {
 		transport2.TLSClientConfig.ServerName = httpx.Options.SniName
 	}
-	// The HTTP/2 probe never goes through OnRedirect, so it takes no rate-limit
-	// slot and gets no redirect headroom.
+	client2Timeout := httpx.Options.Timeout
+	if usesDeadline {
+		// SupportHTTP2 carries the deadline on the request context instead.
+		client2Timeout = 0
+	}
 	httpx.client2 = &http.Client{
 		Transport: transport2,
-		Timeout:   httpx.Options.Timeout,
+		Timeout:   client2Timeout,
+		CheckRedirect: func(redirectedRequest *http.Request, previousRequests []*http.Request) error {
+			if len(previousRequests) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			extendRedirectDeadline(redirectedRequest)
+			if options.OnRedirect != nil {
+				return options.OnRedirect(redirectedRequest.Context())
+			}
+			return nil
+		},
 	}
 
 	httpx.htmlPolicy = bluemonday.NewPolicy()
@@ -377,6 +425,11 @@ func newFastdialerOptions(options *Options) fastdialer.Options {
 // Do http request
 func (h *HTTPX) Do(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*Response, error) {
 	timeStart := time.Now()
+	defer func() {
+		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
+			deadline.stop()
+		}
+	}()
 
 	var gzipRetry bool
 get_response:
@@ -561,8 +614,19 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		return h.doUnsafeWithOptions(req, unsafeOptions)
 	}
 	last := &lastRedirect{}
-	req.WithContext(context.WithValue(req.Context(), lastRedirectKey{}, last))
+	ctx := req.Context()
+	if old, ok := requestDeadlineFrom(ctx); ok {
+		old.stop()
+		ctx = old.parent
+	}
+	if h.hasRedirectDeadline() {
+		ctx = newRequestDeadline(ctx, h.Options.Timeout, h.Options.ClientTimeout)
+	}
+	req.WithContext(context.WithValue(ctx, lastRedirectKey{}, last))
 	resp, err = h.client.Do(req)
+	if last.err != nil {
+		return nil, last.err
+	}
 	if err != nil && last.resp != nil && req.Context().Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
@@ -577,6 +641,21 @@ type lastRedirectKey struct{}
 type lastRedirect struct {
 	resp *http.Response
 	body []byte
+	err  error
+}
+
+func (h *HTTPX) hasRedirectDeadline() bool {
+	return h.Options != nil && h.Options.Timeout > 0 && h.Options.ClientTimeout > h.Options.Timeout
+}
+
+// withRequestDeadline wraps ctx with a deadline only when redirect headroom is
+// configured, so a request without a redirect keeps Options.Timeout.
+func (h *HTTPX) withRequestDeadline(ctx context.Context) (context.Context, func()) {
+	if !h.hasRedirectDeadline() {
+		return ctx, func() {}
+	}
+	deadline := newRequestDeadline(ctx, h.Options.Timeout, h.Options.ClientTimeout)
+	return deadline, deadline.stop
 }
 
 // keepRedirectResponse keeps the response that redirected to req, so it can be
