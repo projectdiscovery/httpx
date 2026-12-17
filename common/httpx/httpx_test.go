@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/rawhttp"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/stretchr/testify/require"
 	ztls "github.com/zmap/zcrypto/tls"
@@ -928,4 +929,72 @@ func TestDoUnsafe_MaxRedirectsStopsHook(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusFound, resp.StatusCode)
 	require.Equal(t, int32(2), hookCalls.Load())
+}
+
+func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
+	origFollow := rawhttp.DefaultOptions.FollowRedirects
+	origFollowHost := rawhttp.DefaultOptions.FollowHostRedirects
+	t.Cleanup(func() {
+		rawhttp.DefaultOptions.FollowRedirects = origFollow
+		rawhttp.DefaultOptions.FollowHostRedirects = origFollowHost
+	})
+	rawhttp.DefaultOptions.FollowRedirects = false
+	rawhttp.DefaultOptions.FollowHostRedirects = true
+
+	var otherHit atomic.Bool
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHit.Store(true)
+		_, _ = w.Write([]byte("other"))
+	}))
+	defer otherSrv.Close()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/done", http.StatusFound)
+		case "/cross":
+			http.Redirect(w, r, otherSrv.URL+"/leak", http.StatusFound)
+		default:
+			_, _ = w.Write([]byte("same-done"))
+		}
+	}))
+	defer ts.Close()
+
+	var hookCalls atomic.Int32
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	options.OnRedirect = func(ctx context.Context) error {
+		hookCalls.Add(1)
+		return nil
+	}
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/same")
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), hookCalls.Load())
+
+	hookCalls.Store(0)
+	req, err = ht.NewRequest(http.MethodGet, ts.URL+"/cross")
+	require.NoError(t, err)
+	resp, err = ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, int32(0), hookCalls.Load())
+	require.False(t, otherHit.Load(), "cross-origin redirect must not be followed under FollowHostRedirects")
+}
+
+func TestSameUnsafeOrigin(t *testing.T) {
+	require.True(t, sameUnsafeOrigin("http://example.com/a", "http://example.com:80/b"))
+	require.True(t, sameUnsafeOrigin("https://EXAMPLE.COM:443/a", "https://example.com/b"))
+	require.False(t, sameUnsafeOrigin("http://example.com/a", "https://example.com/a"))
+	require.False(t, sameUnsafeOrigin("http://example.com:8080/a", "http://example.com:8081/a"))
+	require.False(t, sameUnsafeOrigin("http://example.com/a", "http://other.example.com/a"))
 }
