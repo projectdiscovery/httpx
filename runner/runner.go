@@ -2112,8 +2112,27 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 			stopOther()
 		}
 	}()
+	// The alternate endpoint is gated the way the sequential retry in the merge
+	// base was: -maxhr has to skip a host:port already known to be unresponsive,
+	// and a failed alternate has to count against its own endpoint rather than
+	// against the one the input named.
+	otherHostPort := ""
+	if otherURL.Host != "" {
+		otherHostPort = pinnedKey(net.JoinHostPort(otherURL.Host, otherURL.Port()), target.CustomIP)
+	}
+	otherGated := func() bool {
+		if otherHostPort == "" || r.options.HostMaxErrors < 0 || !r.HostErrorsCache.Has(otherHostPort) {
+			return false
+		}
+		numberOfErrors, err := r.HostErrorsCache.GetIFPresent(otherHostPort)
+		return err == nil && numberOfErrors >= r.options.HostMaxErrors
+	}
 	otherCh := make(chan probeSend, 1)
 	startOther := func() {
+		if otherGated() {
+			otherCh <- probeSend{err: errOtherGated}
+			return
+		}
 		go func() {
 			if r.ratelimiter != nil && r.ratelimiter.TakeContext(otherCtx) != nil {
 				otherCh <- probeSend{err: errNoSchemeToken}
@@ -2122,6 +2141,11 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 			otherCh <- r.buildAndSend(otherCtx, target, scanopts, hp, method, otherURL, other)
 		}()
 	}
+	// A request that changes state must not be sent on both schemes: the
+	// alternate is started at the half timeout only for methods a second send
+	// cannot act twice for. For the others it waits for the guessed attempt to
+	// fail, which is the order the merge base sent them in.
+	raceOther := raceableMethod(method)
 
 	timer := time.NewTimer(timeout / 2)
 	defer timer.Stop()
@@ -2136,6 +2160,16 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		}
 		startOther()
 	case <-timer.C:
+		if !raceOther {
+			// The method is not safe to send twice: let the guessed attempt
+			// finish, and only a failure starts the other one.
+			guessedSend = <-guessedCh
+			if guessedSend.err == nil {
+				return guessedSend
+			}
+			startOther()
+			break
+		}
 		startOther()
 		// The guessed attempt keeps running with its own timeout, and its answer
 		// is the one kept when it comes: a handshake that is only slower than the
@@ -2152,18 +2186,37 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 	// The guessed scheme did not answer, so the other one's answer is the one to
 	// report, whatever it is.
 	otherSend := <-otherCh
-	if errors.Is(otherSend.err, errNoSchemeToken) {
-		// the race was over before the other attempt had a token, so it was never
-		// sent: the guessed attempt's failure is what the target reports
+	if errors.Is(otherSend.err, errNoSchemeToken) || errors.Is(otherSend.err, errOtherGated) {
+		// the other attempt was never sent: the race was over before it had a
+		// token, or -maxhr already knows its endpoint is unresponsive. The guessed
+		// attempt's failure is what the target reports.
 		return guessedSend
+	}
+	if otherSend.err != nil && otherHostPort != "" && r.options.HostMaxErrors >= 0 {
+		r.recordHostError(otherHostPort)
 	}
 	otherKept = true
 	return otherSend
 }
 
+// raceableMethod reports whether a request with method can be sent on both
+// schemes without the server acting on it twice.
+func raceableMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
 // errNoSchemeToken reports an attempt that was never sent because the race it
 // belonged to ended while it was still queued for a rate-limit token.
 var errNoSchemeToken = errors.New("no rate-limit token for the other scheme")
+
+// errOtherGated reports an attempt that was never sent because -maxhr already
+// counts its endpoint as unresponsive.
+var errOtherGated = errors.New("other scheme skipped as previously unresponsive")
 
 // buildAndSend builds the request for protocol on url and sends it. The attempt
 // is bounded by the client timeout alone, as it is for a host whose scheme is
@@ -2308,8 +2361,10 @@ retry:
 		// attempt that answered, target.Host has to name the port that was tried,
 		// because a retry below re-parses it: the 400 upgrade of a plaintext answer
 		// goes back through the retry, and it has to reach the TLS service on the
-		// port that answered rather than the one the input named.
-		if send.protocol != protocol {
+		// port that answered rather than the one the input named. Only a port that
+		// actually changed needs that: rewriting it otherwise drops the input's
+		// path and query, which the upgrade then asks without.
+		if send.protocol != protocol && send.url != nil && send.url.Port() != URL.Port() {
 			target.Host = probeTargetHost(target.Host, send.url)
 		}
 		// Both schemes have had their own timeout by the time the race returns,
