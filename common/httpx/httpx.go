@@ -581,9 +581,94 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	if err != nil {
 		return nil, err
 	}
-	options := rawhttp.DefaultOptions
-	options.Timeout = h.Options.Timeout
-	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
+	if headers != nil {
+		headers = headers.Clone()
+	}
+	opts := *rawhttp.DefaultOptions
+	opts.Timeout = h.Options.Timeout
+	follow := opts.FollowRedirects || opts.FollowHostRedirects
+	maxRedirects := opts.MaxRedirects
+	if h.Options.MaxRedirects > 0 {
+		maxRedirects = h.Options.MaxRedirects
+	}
+	// Drive redirects hop-by-hop so each redirect goes through OnRedirect
+	// (e.g. rate limiting and context cancellation) instead of rawhttp
+	// sending redirect hops internally outside the limiter.
+	opts.FollowRedirects = false
+	opts.FollowHostRedirects = false
+
+	currentURL := targetURL
+	for hops := 0; ; hops++ {
+		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, headers, body, &opts)
+		if err != nil {
+			return nil, err
+		}
+		if !follow || hops >= maxRedirects || !isUnsafeRedirect(resp.StatusCode) {
+			return resp, nil
+		}
+		loc := unsafeHeaderValue(resp.Header, "Location")
+		if loc == "" {
+			return resp, nil
+		}
+		nextURL, err := resolveUnsafeRedirect(currentURL, loc)
+		if err != nil {
+			return resp, nil
+		}
+		// Release the current hop's connection before waiting in OnRedirect.
+		_, copyErr := io.Copy(io.Discard, resp.Body)
+		closeErr := resp.Body.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if h.Options.OnRedirect != nil {
+			if err := h.Options.OnRedirect(req.Context()); err != nil {
+				return nil, err
+			}
+		}
+		currentURL = nextURL
+	}
+}
+
+func isUnsafeRedirect(statusCode int) bool {
+	return statusCode >= http.StatusMultipleChoices && statusCode < http.StatusBadRequest && statusCode != http.StatusNotModified
+}
+
+func unsafeHeaderValue(headers http.Header, name string) string {
+	for k, vals := range headers {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
+	u, err := urlutil.ParseURL(currentURL, true)
+	if err != nil {
+		return "", err
+	}
+	protocol, port := "http", ":80"
+	if strings.HasPrefix(strings.ToLower(currentURL), "https://") {
+		protocol, port = "https", ":443"
+	}
+	host := u.Host
+	if !strings.Contains(host, ":") {
+		host += port
+	}
+	switch {
+	case strings.HasPrefix(loc, "//"):
+		return protocol + ":" + loc, nil
+	case strings.HasPrefix(loc, "/"):
+		return fmt.Sprintf("%s://%s%s", protocol, host, loc), nil
+	default:
+		if ref, err := url.Parse(loc); err == nil && !ref.IsAbs() {
+			return u.ResolveReference(ref).String(), nil
+		}
+		return loc, nil
+	}
 }
 
 // FrameUnsafeBody returns a copy of headers with the body's Content-Length and a

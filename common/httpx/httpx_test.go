@@ -829,3 +829,103 @@ func TestNewRequestOmitsAcceptCharset(t *testing.T) {
 	require.NotContains(t, req.Header, "Accept-Charset")
 	require.Equal(t, "httpx", req.Header.Get("User-Agent"))
 }
+
+func TestDoUnsafe_OnRedirectCalledPerHop(t *testing.T) {
+	paths := make(chan string, 4)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		switch r.URL.Path {
+		case "/hop0":
+			http.Redirect(w, r, "/hop1", http.StatusFound)
+		case "/hop1":
+			http.Redirect(w, r, "hop2", http.StatusTemporaryRedirect)
+		default:
+			_, _ = w.Write([]byte("done"))
+		}
+	}))
+	defer ts.Close()
+
+	var hookCalls atomic.Int32
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	options.OnRedirect = func(ctx context.Context) error {
+		hookCalls.Add(1)
+		return nil
+	}
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/hop0")
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(2), hookCalls.Load())
+	require.Equal(t, "/hop0", <-paths)
+	require.Equal(t, "/hop1", <-paths)
+	require.Equal(t, "/hop2", <-paths)
+}
+
+func TestDoUnsafe_OnRedirectErrorStopsRedirect(t *testing.T) {
+	var nextHit atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/next", http.StatusFound)
+			return
+		}
+		nextHit.Store(true)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	options.OnRedirect = func(ctx context.Context) error {
+		return context.Canceled
+	}
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/start")
+	require.NoError(t, err)
+	_, err = ht.Do(req, UnsafeOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, nextHit.Load(), "redirect target should not be requested when OnRedirect fails")
+}
+
+func TestDoUnsafe_MaxRedirectsStopsHook(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	}))
+	defer ts.Close()
+
+	var hookCalls atomic.Int32
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.MaxRedirects = 2
+	options.Unsafe = true
+	options.OnRedirect = func(ctx context.Context) error {
+		hookCalls.Add(1)
+		return nil
+	}
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/loop")
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, int32(2), hookCalls.Load())
+}
