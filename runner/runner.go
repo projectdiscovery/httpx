@@ -3,6 +3,7 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -1895,13 +1896,28 @@ func writeResultFile(dir, path string, data []byte) error {
 	return nil
 }
 
+// storedResponseSuffixCacheSize bounds how many base paths the namer remembers.
+// A path only earns an entry once a name was already taken, so a scan that
+// stores one response per target keeps none; the bound is what a scan full of
+// duplicates cannot grow past.
+const storedResponseSuffixCacheSize = 1024
+
 // storedResponseNamer hands out the next suffix to try for a base path, so the
 // k-th stored response for one URL does not re-open the k-1 names already taken.
 // It only hints where to start: the exclusive open still picks the name, so two
-// concurrent responses can never land in one file.
+// concurrent responses can never land in one file, and a path the cache has
+// dropped falls back to trying from the start, which costs failed opens and
+// never overwrites.
 type storedResponseNamer struct {
-	mu   sync.Mutex
-	next map[string]int
+	mu    sync.Mutex
+	order *list.List // most recently used first
+	next  map[string]*list.Element
+}
+
+// suffixEntry is one remembered base path and the suffix to try next for it.
+type suffixEntry struct {
+	basePath string
+	next     int
 }
 
 // start is the suffix to try first for basePath.
@@ -1911,21 +1927,41 @@ func (n *storedResponseNamer) start(basePath string) int {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.next[basePath]
+	if el, ok := n.next[basePath]; ok {
+		n.order.MoveToFront(el)
+		return el.Value.(*suffixEntry).next
+	}
+	return 0
 }
 
-// advance records that every suffix below idx is taken for basePath.
+// advance records that every suffix below idx is taken for basePath. A path
+// whose first name was free is not remembered: there is nothing to skip for it
+// until a second response for it collides.
 func (n *storedResponseNamer) advance(basePath string, idx int) {
-	if n == nil {
+	if n == nil || idx < 2 {
 		return
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.next == nil {
-		n.next = map[string]int{}
+		n.next = map[string]*list.Element{}
+		n.order = list.New()
 	}
-	if idx > n.next[basePath] {
-		n.next[basePath] = idx
+	if el, ok := n.next[basePath]; ok {
+		if entry := el.Value.(*suffixEntry); idx > entry.next {
+			entry.next = idx
+		}
+		n.order.MoveToFront(el)
+		return
+	}
+	n.next[basePath] = n.order.PushFront(&suffixEntry{basePath: basePath, next: idx})
+	for len(n.next) > storedResponseSuffixCacheSize {
+		oldest := n.order.Back()
+		if oldest == nil {
+			return
+		}
+		n.order.Remove(oldest)
+		delete(n.next, oldest.Value.(*suffixEntry).basePath)
 	}
 }
 
