@@ -350,6 +350,22 @@ func newFastdialerOptions(options *Options) fastdialer.Options {
 	return fastdialerOpts
 }
 
+// CloseIdleConnections closes idle connections and cancels dials left behind
+// by canceled requests, which net/http no longer cancels with the request.
+func (h *HTTPX) CloseIdleConnections() {
+	if h.client != nil {
+		if h.client.HTTPClient != nil {
+			h.client.HTTPClient.CloseIdleConnections()
+		}
+		if h.client.HTTPClient2 != nil && h.client.HTTPClient2 != h.client.HTTPClient {
+			h.client.HTTPClient2.CloseIdleConnections()
+		}
+	}
+	if h.client2 != nil {
+		h.client2.CloseIdleConnections()
+	}
+}
+
 // Do http request
 func (h *HTTPX) Do(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*Response, error) {
 	timeStart := time.Now()
