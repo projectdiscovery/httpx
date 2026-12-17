@@ -2,12 +2,14 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"testing"
 	"time"
 
@@ -116,6 +118,24 @@ func TestDialCancelSurvivesDetachedDialContext(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the dial kept running after its request was cancelled")
 	}
+}
+
+// A request that is already cancelled must not start a dial either, even before
+// the AfterFunc callback that cancels the dial runs.
+func TestWithDialCancelStopsAlreadyCanceledRequest(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dial := withDialCancel(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("dial started with a live context")
+	})
+
+	_, err := dial(context.WithoutCancel(WithDialCancel(reqCtx)), "tcp", "cancel.test:443")
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestRecordDialedIP(t *testing.T) {
