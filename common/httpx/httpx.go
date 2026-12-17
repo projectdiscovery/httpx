@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/microcosm-cc/bluemonday"
@@ -33,15 +34,17 @@ import (
 
 // HTTPX represent an instance of the library client
 type HTTPX struct {
-	client        *retryablehttp.Client
-	client2       *http.Client
-	Filters       []Filter
-	Options       *Options
-	htmlPolicy    *bluemonday.Policy
-	CustomHeaders map[string][]string
-	cdn           *cdncheck.Client
-	Dialer        *fastdialer.Dialer
-	NetworkPolicy *networkpolicy.NetworkPolicy
+	client           *retryablehttp.Client
+	client2          *http.Client
+	Filters          []Filter
+	Options          *Options
+	htmlPolicy       *bluemonday.Policy
+	CustomHeaders    map[string][]string
+	cdn              *cdncheck.Client
+	Dialer           *fastdialer.Dialer
+	NetworkPolicy    *networkpolicy.NetworkPolicy
+	unsafeDialerOnce sync.Once
+	unsafeDialer     *fastdialer.Dialer
 }
 
 // New httpx instance
@@ -586,8 +589,11 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	}
 	opts := *rawhttp.DefaultOptions
 	opts.Timeout = h.Options.Timeout
+	if opts.FastDialer == nil {
+		opts.FastDialer = h.getUnsafeDialer()
+	}
 	follow := opts.FollowRedirects || opts.FollowHostRedirects
-	hostOnly := !opts.FollowRedirects && opts.FollowHostRedirects
+	hostOnly := opts.FollowHostRedirects
 	maxRedirects := opts.MaxRedirects
 	if h.Options.MaxRedirects > 0 {
 		maxRedirects = h.Options.MaxRedirects
@@ -634,6 +640,20 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		}
 		currentURL = nextURL
 	}
+}
+
+func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
+	h.unsafeDialerOnce.Do(func() {
+		fdOpts := fastdialer.DefaultOptions
+		if h.Options != nil && h.Options.Timeout > 0 {
+			fdOpts.DialerTimeout = h.Options.Timeout
+		}
+		dialer, err := fastdialer.NewDialer(fdOpts)
+		if err == nil {
+			h.unsafeDialer = dialer
+		}
+	})
+	return h.unsafeDialer
 }
 
 func isUnsafeRedirect(statusCode int) bool {
@@ -690,10 +710,32 @@ func sameUnsafeOrigin(currentURL, nextURL string) bool {
 		return false
 	}
 	curHost := cur.Hostname()
-	if curHost == "" || !strings.EqualFold(curHost, next.Hostname()) {
+	if curHost == "" || !asciiEqualFold(curHost, next.Hostname()) {
 		return false
 	}
 	return defaultUnsafePort(curScheme, cur.Port()) == defaultUnsafePort(nextScheme, next.Port())
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
 }
 
 func defaultUnsafePort(scheme, port string) string {

@@ -932,63 +932,125 @@ func TestDoUnsafe_MaxRedirectsStopsHook(t *testing.T) {
 }
 
 func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
-	origFollow := rawhttp.DefaultOptions.FollowRedirects
-	origFollowHost := rawhttp.DefaultOptions.FollowHostRedirects
+	for _, tc := range []struct {
+		name            string
+		followRedirects bool
+	}{
+		{name: "FollowRedirects_false", followRedirects: false},
+		{name: "FollowRedirects_true", followRedirects: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origFollow := rawhttp.DefaultOptions.FollowRedirects
+			origFollowHost := rawhttp.DefaultOptions.FollowHostRedirects
+			t.Cleanup(func() {
+				rawhttp.DefaultOptions.FollowRedirects = origFollow
+				rawhttp.DefaultOptions.FollowHostRedirects = origFollowHost
+			})
+			rawhttp.DefaultOptions.FollowRedirects = tc.followRedirects
+			rawhttp.DefaultOptions.FollowHostRedirects = true
+
+			var otherHit atomic.Bool
+			otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				otherHit.Store(true)
+				_, _ = w.Write([]byte("other"))
+			}))
+			defer otherSrv.Close()
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/same":
+					http.Redirect(w, r, "/done", http.StatusFound)
+				case "/cross":
+					http.Redirect(w, r, otherSrv.URL+"/leak", http.StatusFound)
+				default:
+					_, _ = w.Write([]byte("same-done"))
+				}
+			}))
+			defer ts.Close()
+
+			var hookCalls atomic.Int32
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 2 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = true
+			options.OnRedirect = func(ctx context.Context) error {
+				hookCalls.Add(1)
+				return nil
+			}
+			ht, err := New(&options)
+			require.NoError(t, err)
+			defer ht.Dialer.Close()
+			t.Cleanup(func() {
+				if ht.unsafeDialer != nil {
+					ht.unsafeDialer.Close()
+				}
+			})
+
+			req, err := ht.NewRequest(http.MethodGet, ts.URL+"/same")
+			require.NoError(t, err)
+			resp, err := ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, int32(1), hookCalls.Load())
+
+			hookCalls.Store(0)
+			req, err = ht.NewRequest(http.MethodGet, ts.URL+"/cross")
+			require.NoError(t, err)
+			resp, err = ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusFound, resp.StatusCode)
+			require.Equal(t, int32(0), hookCalls.Load())
+			require.False(t, otherHit.Load(), "cross-origin redirect must not be followed under FollowHostRedirects")
+		})
+	}
+}
+
+func TestDoUnsafe_ReusesPerHTTPXFastDialer(t *testing.T) {
+	origFastDialer := rawhttp.DefaultOptions.FastDialer
 	t.Cleanup(func() {
-		rawhttp.DefaultOptions.FollowRedirects = origFollow
-		rawhttp.DefaultOptions.FollowHostRedirects = origFollowHost
+		rawhttp.DefaultOptions.FastDialer = origFastDialer
 	})
-	rawhttp.DefaultOptions.FollowRedirects = false
-	rawhttp.DefaultOptions.FollowHostRedirects = true
+	rawhttp.DefaultOptions.FastDialer = nil
 
-	var otherHit atomic.Bool
-	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		otherHit.Store(true)
-		_, _ = w.Write([]byte("other"))
-	}))
-	defer otherSrv.Close()
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/same":
-			http.Redirect(w, r, "/done", http.StatusFound)
-		case "/cross":
-			http.Redirect(w, r, otherSrv.URL+"/leak", http.StatusFound)
-		default:
-			_, _ = w.Write([]byte("same-done"))
-		}
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
 	}))
 	defer ts.Close()
 
-	var hookCalls atomic.Int32
 	options := DefaultOptions
 	options.CdnCheck = "false"
 	options.Timeout = 2 * time.Second
 	options.RetryMax = 0
 	options.Unsafe = true
-	options.OnRedirect = func(ctx context.Context) error {
-		hookCalls.Add(1)
-		return nil
-	}
 	ht, err := New(&options)
 	require.NoError(t, err)
 	defer ht.Dialer.Close()
+	t.Cleanup(func() {
+		if ht.unsafeDialer != nil {
+			ht.unsafeDialer.Close()
+		}
+	})
 
-	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/same")
-	require.NoError(t, err)
-	resp, err := ht.Do(req, UnsafeOptions{})
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.Equal(t, int32(1), hookCalls.Load())
+	require.Nil(t, ht.unsafeDialer, "unsafeDialer should initialize lazily")
 
-	hookCalls.Store(0)
-	req, err = ht.NewRequest(http.MethodGet, ts.URL+"/cross")
+	req1, err := ht.NewRequest(http.MethodGet, ts.URL+"/first")
 	require.NoError(t, err)
-	resp, err = ht.Do(req, UnsafeOptions{})
+	resp1, err := ht.Do(req1, UnsafeOptions{})
 	require.NoError(t, err)
-	require.Equal(t, http.StatusFound, resp.StatusCode)
-	require.Equal(t, int32(0), hookCalls.Load())
-	require.False(t, otherHit.Load(), "cross-origin redirect must not be followed under FollowHostRedirects")
+	require.Equal(t, http.StatusOK, resp1.StatusCode)
+
+	firstDialer := ht.unsafeDialer
+	require.NotNil(t, firstDialer)
+	require.NotSame(t, ht.Dialer, firstDialer, "unsafeDialer must stay isolated from HTTPX.Dialer")
+	require.Nil(t, rawhttp.DefaultOptions.FastDialer, "rawhttp.DefaultOptions.FastDialer must not be mutated")
+
+	req2, err := ht.NewRequest(http.MethodGet, ts.URL+"/second")
+	require.NoError(t, err)
+	resp2, err := ht.Do(req2, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	require.Same(t, firstDialer, ht.unsafeDialer, "subsequent -unsafe HTTPS requests must reuse the same per-HTTPX fastdialer")
 }
 
 func TestSameUnsafeOrigin(t *testing.T) {
@@ -997,4 +1059,6 @@ func TestSameUnsafeOrigin(t *testing.T) {
 	require.False(t, sameUnsafeOrigin("http://example.com/a", "https://example.com/a"))
 	require.False(t, sameUnsafeOrigin("http://example.com:8080/a", "http://example.com:8081/a"))
 	require.False(t, sameUnsafeOrigin("http://example.com/a", "http://other.example.com/a"))
+	require.False(t, sameUnsafeOrigin("https://secret.com/a", "https://\u017fecret.com/b"))
+	require.False(t, sameUnsafeOrigin("https://kelvin.com/a", "https://\u212aelvin.com/b"))
 }
