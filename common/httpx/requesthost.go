@@ -128,6 +128,9 @@ func withDialCancel(dial dialFunc) dialFunc {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
 			stop := context.AfterFunc(reqCtx, cancel)
+			if reqCtx.Err() != nil {
+				cancel()
+			}
 			defer func() {
 				stop()
 				cancel()
