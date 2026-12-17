@@ -196,3 +196,43 @@ func TestSupportHTTP2CallsRedirectHook(t *testing.T) {
 	require.EqualValues(t, 2, requests.Load())
 	require.EqualValues(t, 1, redirects.Load())
 }
+
+// The slot wait runs after the redirecting response is drained, so a slow
+// limiter does not hold its body, and before the redirect is sent.
+func TestRedirectHookRunsAfterThePreviousResponseIsDrained(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = 5 * time.Second
+	options.FollowRedirects = true
+	options.MaxRedirects = 10
+
+	var drained []bool
+	options.OnRedirect = func(ctx context.Context) error {
+		// keepRedirectResponse stores what it drained on the request's
+		// lastRedirect, so a body already there means it ran first.
+		last, ok := ctx.Value(lastRedirectKey{}).(*lastRedirect)
+		drained = append(drained, ok && last.resp != nil && string(last.body) == "moved")
+		return nil
+	}
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	var hops atomic.Int32
+	ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if hops.Add(1) == 1 {
+			return testResponse(req, http.StatusFound, "/next", "moved", "HTTP/1.1"), nil
+		}
+		return testResponse(req, http.StatusOK, "", "done", "HTTP/1.1"), nil
+	})
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.invalid/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	require.Len(t, drained, 1)
+	require.True(t, drained[0], "the redirecting response must be drained before the slot is taken")
+}

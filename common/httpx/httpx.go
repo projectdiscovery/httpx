@@ -156,6 +156,10 @@ func New(options *Options) (*HTTPX, error) {
 			}
 
 			extendRedirectDeadline(redirectedRequest)
+			// Drain the response that redirected us before waiting for a slot, so
+			// a long rate-limit wait does not hold its body, and take the slot as
+			// late as possible, immediately before the redirect is sent.
+			httpx.keepRedirectResponse(redirectedRequest)
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
 				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
@@ -164,7 +168,6 @@ func New(options *Options) (*HTTPX, error) {
 				}
 			}
 
-			httpx.keepRedirectResponse(redirectedRequest)
 			return nil
 		}
 	}
@@ -195,6 +198,10 @@ func New(options *Options) (*HTTPX, error) {
 			}
 
 			extendRedirectDeadline(redirectedRequest)
+			// Drain the response that redirected us before waiting for a slot, so
+			// a long rate-limit wait does not hold its body, and take the slot as
+			// late as possible, immediately before the redirect is sent.
+			httpx.keepRedirectResponse(redirectedRequest)
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
 				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
@@ -203,7 +210,6 @@ func New(options *Options) (*HTTPX, error) {
 				}
 			}
 
-			httpx.keepRedirectResponse(redirectedRequest)
 			return nil
 		}
 	}
