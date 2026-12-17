@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -89,6 +90,32 @@ func TestPinnedContext(t *testing.T) {
 	other, err := http.NewRequest(http.MethodGet, "https://other.test/", nil)
 	require.NoError(t, err)
 	require.Empty(t, pinnedIP(other.Clone(PinnedContext(other))))
+}
+
+func TestDialCancelSurvivesDetachedDialContext(t *testing.T) {
+	reqCtx, cancel := context.WithCancel(context.Background())
+	// net/http dials on context.WithoutCancel(req.Context()), which keeps values
+	detached := context.WithoutCancel(WithDialCancel(reqCtx))
+	started := make(chan struct{})
+	dial := withDialCancel(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := dial(detached, "tcp", "cancel.test:443")
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("the dial kept running after its request was cancelled")
+	}
 }
 
 func TestRecordDialedIP(t *testing.T) {
