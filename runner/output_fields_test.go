@@ -409,13 +409,14 @@ func TestExcludeOutputFieldsDropsNestedGoNamedJSONKeys(t *testing.T) {
 	result := Result{
 		URL:     "https://example.com/",
 		ASN:     &AsnResponse{AsNumber: "AS13335", AsName: "CLOUDFLARENET"},
-		TLSData: &clients.Response{ProbeStatus: true},
+		TLSData: &clients.Response{ProbeStatus: true, CertificateResponse: &clients.CertificateResponse{SubjectCN: "example.com", IssuerCN: "Let's Encrypt"}},
 	}
 	for _, tc := range []struct {
 		name, field, parent, jsonKey string
 	}{
 		{"asn Go name", "asn.AsNumber", "asn", "as_number"},
 		{"tls Go name", "tls.ProbeStatus", "tls", "probe_status"},
+		{"tls promoted Go name", "tls.SubjectCN", "tls", "subject_cn"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exclusions := newFieldExclusions([]string{tc.field})
@@ -430,4 +431,36 @@ func TestExcludeOutputFieldsDropsNestedGoNamedJSONKeys(t *testing.T) {
 			require.NotContains(t, parent, tc.jsonKey)
 		})
 	}
+}
+
+// A dotted Go field name for a promoted field of an embedded struct zeroes that
+// field in OnResult without mutating the original, and drops its json key.
+func TestExcludeOutputFieldsDropsPromotedNestedField(t *testing.T) {
+	result := Result{
+		URL: "https://example.com/",
+		TLSData: &clients.Response{
+			ProbeStatus: true,
+			CertificateResponse: &clients.CertificateResponse{
+				SubjectCN: "example.com",
+				IssuerCN:  "Let's Encrypt",
+			},
+		},
+	}
+	exclusions := newFieldExclusions([]string{"tls.SubjectCN"})
+	require.NotNil(t, exclusions)
+
+	filtered := exclusions.filterResult(result)
+	require.NotNil(t, filtered.TLSData)
+	require.NotNil(t, filtered.TLSData.CertificateResponse)
+	require.Empty(t, filtered.TLSData.SubjectCN)
+	require.Equal(t, "Let's Encrypt", filtered.TLSData.IssuerCN)
+	require.Equal(t, "example.com", result.TLSData.SubjectCN, "original result must not be mutated")
+
+	row := exclusions.dropJSON([]byte(result.JSON(&ScanOptions{})))
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(row, &decoded))
+	tlsObj, ok := decoded["tls"].(map[string]any)
+	require.True(t, ok, "the tls object must stay: %s", string(row))
+	require.NotContains(t, tlsObj, "subject_cn")
+	require.Equal(t, "Let's Encrypt", tlsObj["issuer_cn"])
 }
