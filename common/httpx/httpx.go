@@ -170,7 +170,7 @@ func New(options *Options) (*HTTPX, error) {
 		gologger.Warning().Msg("HTTP/3 is experimental and currently falls back to default TLS negotiation")
 	}
 	transport := &http.Transport{
-		DialContext:         recordDialedIP(httpx.Dialer.Dial),
+		DialContext:         recordDialedIP(withDialCancel(httpx.Dialer.Dial)),
 		MaxIdleConnsPerHost: -1,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
@@ -181,7 +181,7 @@ func New(options *Options) (*HTTPX, error) {
 	// Clone before protocol-specific ALPN is applied. Impersonation keeps the
 	// previous base config; utls does not take NextProtos from it.
 	impersonateTLS := transport.TLSClientConfig.Clone()
-	transport.DialTLSContext = recordDialedIP(httpx.buildTLSDialer(options, impersonateTLS))
+	transport.DialTLSContext = recordDialedIP(withDialCancel(httpx.buildTLSDialer(options, impersonateTLS)))
 
 	switch httpx.Options.Protocol {
 	case HTTP11:
@@ -235,7 +235,7 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts := *options
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
-		DialContext: httpx.Dialer.Dial,
+		DialContext: withDialCancel(httpx.Dialer.Dial),
 		// The client only probes a target once, an idle connection kept open
 		// for it would hold a file descriptor for the rest of the scan.
 		DisableKeepAlives: true,
@@ -246,7 +246,7 @@ func New(options *Options) (*HTTPX, error) {
 		Protocols: &protocols,
 	}
 	transport2.Proxy = transport.Proxy
-	transport2.DialTLSContext = httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone())
+	transport2.DialTLSContext = withDialCancel(httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone()))
 	transport2.TLSClientConfig.NextProtos = []string{"h2"}
 	if httpx.Options.SniName != "" {
 		transport2.TLSClientConfig.ServerName = httpx.Options.SniName

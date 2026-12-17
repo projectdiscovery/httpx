@@ -2173,7 +2173,7 @@ var errNoSchemeToken = errors.New("no rate-limit token for the other scheme")
 // already known, so a response the client timeout cut is still the answer.
 func (r *Runner) buildAndSend(ctx context.Context, target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, protocol string) probeSend {
 	out := probeSend{url: url, protocol: protocol}
-	ctx = httpx.WithHost(ctx, url.Hostname(), target.CustomIP)
+	ctx = httpx.WithHost(httpx.WithDialCancel(ctx), url.Hostname(), target.CustomIP)
 	out.req, out.err = hp.NewRequestWithContext(ctx, method, url.String())
 	if out.err != nil {
 		return out
