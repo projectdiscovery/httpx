@@ -758,6 +758,16 @@ func (r *Runner) duplicate(result *Result) bool {
 	return false
 }
 
+// responseBodyString returns the body of resp as a string, undecoded when the
+// caller asked for the raw bytes. It copies the body, so it is called only
+// where a string is read.
+func responseBodyString(resp *httpx.Response, noDecode bool) string {
+	if noDecode {
+		return string(resp.RawData)
+	}
+	return string(resp.Data)
+}
+
 func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[string]any {
 	kb := map[string]any{"pHash": pHash}
 	if r.ditClassifier == nil {
@@ -2407,7 +2417,7 @@ retry:
 	}
 	if (r.options.Debug || r.options.DebugResponse) && resp != nil {
 		gologger.Info().Msgf("Dumped HTTP response for %s\n\n", fullURL)
-		gologger.Print().Msgf("%s", string(resp.Raw))
+		gologger.Print().Msgf("%s", resp.Raw)
 	}
 
 	builder := &strings.Builder{}
@@ -2612,18 +2622,20 @@ retry:
 		responseHeaders = normalizeHeaders(resp.Headers)
 	}
 
-	respData := string(resp.Data)
-	if r.options.NoDecode {
-		respData = string(resp.RawData)
+	// The body is only copied into a string where one is read: the copy costs
+	// the whole body, and the common path never needs it.
+	var respData string
+	if r.ditClassifier != nil {
+		respData = responseBodyString(resp, r.options.NoDecode)
 	}
 
 	if scanopts.ResponseInStdout || r.options.OutputMatchCondition != "" || r.options.OutputFilterCondition != "" {
-		serverResponseRaw = string(respData)
+		serverResponseRaw = responseBodyString(resp, r.options.NoDecode)
 		request = string(requestDump)
 		responseHeaders = normalizeHeaders(resp.Headers)
 		rawResponseHeaders = resp.RawHeaders
 	} else if scanopts.Base64ResponseInStdout {
-		serverResponseRaw = stringz.Base64([]byte(respData))
+		serverResponseRaw = stringz.Base64([]byte(responseBodyString(resp, r.options.NoDecode)))
 		request = stringz.Base64(requestDump)
 		responseHeaders = normalizeHeaders(resp.Headers)
 		rawResponseHeaders = stringz.Base64([]byte(resp.RawHeaders))
