@@ -44,7 +44,6 @@ import (
 	"github.com/projectdiscovery/mapcidr/asn"
 	"github.com/projectdiscovery/networkpolicy"
 	osutil "github.com/projectdiscovery/utils/os"
-	"github.com/projectdiscovery/utils/structs"
 
 	"github.com/projectdiscovery/gcache"
 	"github.com/logrusorgru/aurora"
@@ -1194,6 +1193,8 @@ func (r *Runner) RunEnumeration() {
 
 		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *os.File
 		markdownHeaderWritten := false // guard to prevent writing the header multiple times
+		exclusions := newFieldExclusions(r.options.ExcludeOutputFields)
+		var droppedCSVColumns []int
 		// A resumed scan appends to the files of the earlier run, so a header
 		// written unconditionally lands in the middle of them as data.
 		var csvFileHasContent, mdFileHasContent bool
@@ -1264,6 +1265,9 @@ func (r *Runner) RunEnumeration() {
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
 			headers := Result{}.CSVHeader()
+			if exclusions != nil {
+				headers, droppedCSVColumns = exclusions.dropCSVHeader(headers)
+			}
 			if !r.options.OutputAll && !multipleStructuredFormats {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
@@ -1580,11 +1584,7 @@ func (r *Runner) RunEnumeration() {
 				r.writeOutput(&plainFile, handleStripAnsiCharacters(resp.str, r.options.NoColor)+"\n")
 			}
 
-			if len(r.options.ExcludeOutputFields) > 0 {
-				if filteredData, err := structs.FilterStruct(resp, nil, r.options.ExcludeOutputFields); err == nil {
-					resp = filteredData
-				}
-			}
+			resp = exclusions.filterResult(resp)
 
 			// call the callback function if any
 			// be careful and check for result.Err
@@ -1594,6 +1594,9 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.JSONOutput {
 				row := resp.JSON(&r.scanopts)
+				if exclusions != nil {
+					row = string(exclusions.dropJSON([]byte(row)))
+				}
 
 				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
@@ -1604,6 +1607,9 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.CSVOutput {
 				row := resp.CSVRow(&r.scanopts)
+				if exclusions != nil {
+					row = dropCSVCells(row, droppedCSVColumns)
+				}
 
 				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
@@ -1615,6 +1621,9 @@ func (r *Runner) RunEnumeration() {
 			if r.options.MarkDownOutput || r.options.OutputAll {
 				if !markdownHeaderWritten {
 					header := resp.MarkdownHeader()
+					if exclusions != nil {
+						header = exclusions.dropMarkdownColumns(header)
+					}
 					if !r.options.OutputAll && !multipleStructuredFormats {
 						gologger.Silent().Msgf("%s", header)
 					}
@@ -1626,6 +1635,9 @@ func (r *Runner) RunEnumeration() {
 				}
 
 				row := resp.MarkdownRow(&r.scanopts)
+				if exclusions != nil {
+					row = exclusions.dropMarkdownColumns(row)
+				}
 
 				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s", row)

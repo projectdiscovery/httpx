@@ -167,7 +167,7 @@ FILTERS:
    -fdc, -filter-condition string         filter response with dsl expression condition
    -strip                                 strips all tags in response. supported formats: html,xml (default html)
    -lof, -list-output-fields              list of fields to output (comma separated)
-   -eof, -exclude-output-fields string[]  exclude output fields output based on a condition
+   -eof, -exclude-output-fields string[]  exclude output fields, matched by Go field name, json key, csv column or markdown column; a dotted name such as wordpress.plugins drops that one key inside an object
 
 RATE-LIMIT:
    -t, -threads int              number of threads to use (default 50)
