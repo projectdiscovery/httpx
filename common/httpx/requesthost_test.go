@@ -165,7 +165,7 @@ func TestRecordDialedIP(t *testing.T) {
 // a handshake bound: without one a CONNECT tunnel that never answers the
 // handshake holds the connection for the life of the process.
 func TestTransportsBoundTheTLSHandshake(t *testing.T) {
-	h, err := New(&Options{Timeout: 7})
+	h, err := New(&Options{Timeout: 7 * time.Second})
 	if err != nil {
 		t.Fatalf("could not create httpx instance: %v", err)
 	}

@@ -65,7 +65,7 @@ func New(options *Options) (*HTTPX, error) {
 	// request context: a handshake that never completes would hold the connection
 	// for the life of the process. Bound it by the timeout the probe was given,
 	// and by net/http's own default when the scan set none.
-	tlsHandshakeTimeout := time.Duration(httpx.Options.Timeout) * time.Second
+	tlsHandshakeTimeout := httpx.Options.Timeout
 	if tlsHandshakeTimeout <= 0 {
 		tlsHandshakeTimeout = 10 * time.Second
 	}
