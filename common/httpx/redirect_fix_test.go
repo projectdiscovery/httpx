@@ -332,3 +332,68 @@ func (b *blockingBody) Read(p []byte) (int, error) {
 }
 
 func (b *blockingBody) Close() error { return nil }
+
+// trackingBody records that the redirecting response was closed.
+type trackingBody struct {
+	reader io.Reader
+	closed atomic.Bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) { return b.reader.Read(p) }
+
+func (b *trackingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+// Both HTTP/2 probe paths must drain the redirecting response before they take
+// the rate-limit slot, so a slow body cannot hold the send.
+func TestProbeRedirectBodiesAreDrainedBeforeTheSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol string
+	}{
+		{"h2c", HTTP},
+		{"direct https", HTTPS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.RetryMax = 0
+			options.Timeout = 2 * time.Second
+			options.FollowRedirects = true
+			options.MaxRedirects = 10
+
+			body := &trackingBody{reader: strings.NewReader("moved")}
+			var closedAtSlot atomic.Bool
+			var slots atomic.Int32
+			options.OnRedirect = func(context.Context) error {
+				slots.Add(1)
+				closedAtSlot.Store(body.closed.Load())
+				return nil
+			}
+
+			ht, err := New(&options)
+			require.NoError(t, err)
+
+			var requests atomic.Int32
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if requests.Add(1) == 1 {
+					resp := testResponse(req, http.StatusFound, "/next", "", "HTTP/1.1")
+					resp.Body = body
+					return resp, nil
+				}
+				if tc.protocol == HTTP {
+					return testResponse(req, http.StatusSwitchingProtocols, "", "", "HTTP/1.1"), nil
+				}
+				return testResponse(req, http.StatusOK, "", "", "HTTP/2.0"), nil
+			})
+			ht.client.HTTPClient.Transport = transport
+			ht.client2.Transport = transport
+
+			require.True(t, ht.SupportHTTP2(tc.protocol, http.MethodGet, "http://example.invalid/start"))
+			require.EqualValues(t, 1, slots.Load(), "the redirect should take one slot")
+			require.True(t, closedAtSlot.Load(), "the redirecting response must be drained before the slot is taken")
+		})
+	}
+}

@@ -160,6 +160,10 @@ func New(options *Options) (*HTTPX, error) {
 			// a long rate-limit wait does not hold its body, and take the slot as
 			// late as possible, immediately before the redirect is sent.
 			httpx.keepRedirectResponse(redirectedRequest)
+			// A probe path keeps no redirect response, and the client drains a
+			// redirect body only after this hook returns: drain here so a slow
+			// body cannot hold the send once the slot has been taken.
+			httpx.drainRedirectResponse(redirectedRequest)
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
 				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
@@ -202,6 +206,10 @@ func New(options *Options) (*HTTPX, error) {
 			// a long rate-limit wait does not hold its body, and take the slot as
 			// late as possible, immediately before the redirect is sent.
 			httpx.keepRedirectResponse(redirectedRequest)
+			// A probe path keeps no redirect response, and the client drains a
+			// redirect body only after this hook returns: drain here so a slow
+			// body cannot hold the send once the slot has been taken.
+			httpx.drainRedirectResponse(redirectedRequest)
 			// A redirect that is about to be sent is a request like any other.
 			if options.OnRedirect != nil {
 				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
@@ -335,6 +343,10 @@ func New(options *Options) (*HTTPX, error) {
 			if deadline, ok := requestDeadlineFrom(redirectedRequest.Context()); ok {
 				deadline.extend(httpx.http2RedirectBudget())
 			}
+			// The probe keeps no redirect response, and the client drains a
+			// redirect body only after this hook returns: drain here so a slow
+			// body cannot hold the send once the slot has been taken.
+			httpx.drainRedirectResponse(redirectedRequest)
 			if options.OnRedirect != nil {
 				return options.OnRedirect(redirectedRequest.Context())
 			}
@@ -760,6 +772,26 @@ func (h *HTTPX) withRequestDeadline(ctx context.Context) (context.Context, func(
 // keepRedirectResponse keeps the response that redirected to req, so it can be
 // reported if the redirect target cannot be reached. The client closes its
 // body before following, so the body is read first.
+// maxRedirectDrain bounds how much of a redirecting response is read when
+// nothing keeps it.
+const maxRedirectDrain = 1 << 20
+
+// drainRedirectResponse reads and closes the response that redirected req when
+// nothing keeps it, so a slow body cannot hold the send after the slot is taken.
+// A response kept by keepRedirectResponse has already been read and closed.
+func (h *HTTPX) drainRedirectResponse(req *http.Request) {
+	if req == nil || req.Response == nil || req.Response.Body == nil || req.Response.Body == http.NoBody {
+		return
+	}
+	limit := int64(maxRedirectDrain)
+	if size := int64(h.Options.MaxResponseBodySizeToRead); size > 0 && size < limit {
+		limit = size
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(req.Response.Body, limit))
+	_ = req.Response.Body.Close()
+	req.Response.Body = http.NoBody
+}
+
 func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 	last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect)
 	if !ok || req.Response == nil {
