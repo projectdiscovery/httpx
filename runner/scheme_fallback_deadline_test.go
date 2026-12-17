@@ -399,3 +399,36 @@ func TestRateLimitedTargetDoesNotRaceItsOwnToken(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	require.Zero(t, handshakes.Load(), "a target queued for its token is not probed on the other scheme")
 }
+
+// A request that changes state must not go out on both schemes: the alternate
+// is started at the half timeout only for methods a second send cannot act
+// twice for. With POST the other scheme waits for the guessed attempt to fail,
+// which is the order the merge base sent them in.
+func TestUnsafeMethodIsNotSentOnBothSchemes(t *testing.T) {
+	var conns atomic.Int64
+	hold := func(conn net.Conn) {
+		conns.Add(1)
+		buf := make([]byte, 1024)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+		}
+	}
+	server := newProbeServer(t, hold, hold)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		scanTargetWith(t, server.addr, 4, func(options *Options) {
+			options.Methods = http.MethodPost
+		})
+	}()
+
+	// Past the half timeout the guessed attempt is still in flight, so a second
+	// connection here would be the POST sent twice.
+	time.Sleep(3 * time.Second)
+	require.EqualValues(t, 1, conns.Load(), "the other scheme was sent before the guessed attempt failed")
+
+	<-done
+}
