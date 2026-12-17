@@ -71,6 +71,7 @@ func TestZTLSGrabClosesConnection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("httpx.New: %v", err)
 	}
+	t.Cleanup(h.Dialer.Close)
 
 	req, err := http.NewRequest(http.MethodGet, "https://"+ln.Addr().String(), nil)
 	if err != nil {
