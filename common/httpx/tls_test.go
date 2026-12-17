@@ -1,68 +1,27 @@
 package httpx
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
 
-func selfSignedTLSConfig(t *testing.T) *tls.Config {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "127.0.0.1"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("create cert: %v", err)
-	}
-	return &tls.Config{
-		MaxVersion: tls.VersionTLS12,
-		Certificates: []tls.Certificate{{
-			Certificate: [][]byte{der},
-			PrivateKey:  key,
-		}},
-	}
-}
-
 func TestZTLSGrabClosesConnection(t *testing.T) {
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", selfSignedTLSConfig(t))
-	if err != nil {
-		t.Fatalf("tls.Listen: %v", err)
+	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
+	srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	closed := make(chan struct{})
+	var closeOnce sync.Once
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			closeOnce.Do(func() { close(closed) })
+		}
 	}
-	defer func() { _ = ln.Close() }()
-
-	peerClosed := make(chan struct{})
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		if err := conn.(*tls.Conn).Handshake(); err != nil {
-			return
-		}
-		buf := make([]byte, 1)
-		_, _ = conn.Read(buf)
-		close(peerClosed)
-	}()
+	srv.StartTLS()
+	defer srv.Close()
 
 	opts := DefaultOptions
 	opts.ZTLS = true
@@ -73,7 +32,7 @@ func TestZTLSGrabClosesConnection(t *testing.T) {
 	}
 	t.Cleanup(h.Dialer.Close)
 
-	req, err := http.NewRequest(http.MethodGet, "https://"+ln.Addr().String(), nil)
+	req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -83,7 +42,7 @@ func TestZTLSGrabClosesConnection(t *testing.T) {
 	}
 
 	select {
-	case <-peerClosed:
+	case <-closed:
 	case <-time.After(time.Second):
 		t.Fatal("ZTLSGrab leaked TLS connection (peer never saw EOF/close)")
 	}
