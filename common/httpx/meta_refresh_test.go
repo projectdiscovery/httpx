@@ -64,3 +64,16 @@ func TestMetaRefreshURL(t *testing.T) {
 		require.Equal(t, want, metaRefreshURL(content), content)
 	}
 }
+
+func TestMetaRefreshURLUnicodeCaseFolding(t *testing.T) {
+	// U+0130 ('İ') expands from 2 UTF-8 bytes to 3 bytes under strings.ToLower.
+	require.Equal(t, "", metaRefreshURL("İİİurl="))
+	require.Equal(t, "https://a.example.com/", metaRefreshURL("İurl=https://a.example.com/"))
+
+	ht, err := New(&DefaultOptions)
+	require.NoError(t, err)
+	body := `<html><head><meta http-equiv="refresh" content="İİİurl="></head></html>`
+	require.NotPanics(t, func() {
+		ht.BodyDomainGrab(&Response{Data: []byte(body), Raw: body, Input: "example.org"})
+	})
+}
