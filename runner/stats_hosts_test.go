@@ -154,3 +154,34 @@ func TestDerivedProbesAreNotCountedAsHosts(t *testing.T) {
 	require.True(t, ok)
 	require.EqualValues(t, 1, hosts, "a name derived from the response is a probe of the input host, not a host of its own")
 }
+
+// TestHostsTotalCountsResolvedAddressesWithProbeAllIPs covers the total with
+// -pa: each address the host resolves to is a target of its own, so totalHosts
+// has to count it, or the finished scan reads above 100%.
+func TestHostsTotalCountsResolvedAddressesWithProbeAllIPs(t *testing.T) {
+	options := &Options{
+		Threads:         1,
+		Timeout:         1,
+		Methods:         http.MethodGet,
+		Delay:           -1,
+		ProbeAllIPS:     true,
+		ShowStatistics:  true,
+		InputTargetHost: []string{"http://localhost"},
+		OnResult:        func(Result) {},
+	}
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	ips, _, _, err := getDNSData(r.hp, "localhost")
+	require.NoError(t, err)
+	if len(ips) < 2 {
+		t.Skipf("localhost resolves to %d address, need several", len(ips))
+	}
+
+	r.prepareInput()
+
+	total, ok := r.stats.GetStatic("totalHosts")
+	require.True(t, ok)
+	require.EqualValues(t, len(ips), total, "every address -pa probes is one host of the total")
+}

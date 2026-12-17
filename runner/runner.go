@@ -624,13 +624,13 @@ func (r *Runner) prepareInput() {
 			}
 			expandedTarget, err := r.countTargetFromRawTarget(target)
 			if err == nil && expandedTarget > 0 {
-				numHosts += expandedTarget
+				numHosts += r.countProbeAllIPs(target, expandedTarget)
 				r.hm.Set(target, []byte("1")) //nolint
 			} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 				if v, ok := r.hm.Get(target); ok {
 					cnt, _ := strconv.Atoi(string(v))
 					_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-					numHosts += 1
+					numHosts += r.countProbeAllIPs(target, 1)
 				}
 			}
 		}
@@ -929,13 +929,13 @@ func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 		// Used just to get the exact number of targets
 		expandedTarget, err := r.countTargetFromRawTarget(target)
 		if err == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
 	}
@@ -978,13 +978,13 @@ func (r *Runner) loadFromFormat(filePath string, format inputformats.Format) (nu
 		target = strings.TrimSpace(target)
 		expandedTarget, countErr := r.countTargetFromRawTarget(target)
 		if countErr == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(countErr, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
 		return true
@@ -1019,6 +1019,26 @@ func (r *Runner) countTargetFromRawTarget(rawTarget string) (numTargets int, err
 		expandedTarget = 1
 	}
 	return expandedTarget, nil
+}
+
+// countProbeAllIPs raises count to the number of addresses target resolves to
+// when -pa probes each of them as a host of its own.
+func (r *Runner) countProbeAllIPs(target string, count int) int {
+	if !r.options.ProbeAllIPS || count != 1 || stringsutil.HasPrefixAny(target, "*", ".") || asn.IsASN(target) || iputil.IsCIDR(target) {
+		return count
+	}
+	if line, ok := r.inputOf(target); ok && line.IP != "" {
+		return count
+	}
+	URL, err := r.parseURL(target)
+	if err != nil {
+		return count
+	}
+	ips, _, _, err := getDNSData(r.hp, URL.Hostname())
+	if err != nil || len(ips) == 0 {
+		return count
+	}
+	return len(ips)
 }
 
 var (
