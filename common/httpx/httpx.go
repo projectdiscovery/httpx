@@ -33,6 +33,7 @@ import (
 	pdhttputil "github.com/projectdiscovery/utils/http"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 	urlutil "github.com/projectdiscovery/utils/url"
+	ztls "github.com/zmap/zcrypto/tls"
 )
 
 // HTTPX represent an instance of the library client
@@ -186,6 +187,7 @@ func New(options *Options) (*HTTPX, error) {
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
+			Certificates:       options.ClientCertificates,
 		},
 		DisableKeepAlives: true,
 	}
@@ -253,6 +255,7 @@ func New(options *Options) (*HTTPX, error) {
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
+			Certificates:       options.ClientCertificates,
 		},
 		Protocols: &protocols,
 	}
@@ -311,11 +314,11 @@ func (h *HTTPX) buildTLSDialer(options *Options, impersonateTLS *tls.Config) fun
 
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if options.ZTLS {
-			ztlsCfg := fastdialer.DefaultZTLSConfig.Clone()
+			ztlsCfg := clientCertZTLSConfig(options.ClientCertificates)
 			ztlsCfg.NextProtos = nextProtos
 			return h.Dialer.DialZTLSWithConfig(ctx, network, addr, ztlsCfg)
 		}
-		tlsCfg := fastdialer.DefaultTLSConfig.Clone()
+		tlsCfg := clientCertTLSConfig(options.ClientCertificates)
 		tlsCfg.NextProtos = nextProtos
 		return h.Dialer.DialTLSWithConfig(ctx, network, addr, tlsCfg)
 	}
@@ -339,9 +342,30 @@ func resolveImpersonateStrategy(value string) (impersonate.Strategy, *impersonat
 	}
 }
 
+// clientCertTLSConfig returns a copy of fastdialer's default TLS config that
+// presents certs.
+func clientCertTLSConfig(certs []tls.Certificate) *tls.Config {
+	cfg := fastdialer.DefaultTLSConfig.Clone()
+	cfg.Certificates = certs
+	return cfg
+}
+
+// clientCertZTLSConfig is clientCertTLSConfig for -ztls.
+func clientCertZTLSConfig(certs []tls.Certificate) *ztls.Config {
+	cfg := fastdialer.DefaultZTLSConfig.Clone()
+	if converted, err := fastdialer.AsZTLSConfig(&tls.Config{Certificates: certs}); err == nil {
+		cfg.Certificates = converted.Certificates
+	}
+	return cfg
+}
+
 // newFastdialerOptions returns the fastdialer options for the given httpx options
 func newFastdialerOptions(options *Options) fastdialer.Options {
 	fastdialerOpts := fastdialer.DefaultOptions
+	if len(options.ClientCertificates) > 0 {
+		fastdialerOpts.TLSConfig = clientCertTLSConfig(options.ClientCertificates)
+		fastdialerOpts.ZTLSConfig = clientCertZTLSConfig(options.ClientCertificates)
+	}
 	// fall back to the system resolver when the built-in ones fail (e.g. a VPN only allowing DNS to its own nameserver)
 	fastdialerOpts.EnableFallback = true
 

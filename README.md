@@ -242,6 +242,8 @@ CONFIGURATIONS:
    -ztls                            use ztls library with autofallback to standard one for tls13
    -no-decode                       avoid decoding body
    -tlsi, -tls-impersonate string    enable experimental client hello (ja3) tls impersonation (chrome, or ja3 full string)
+   -cc, -client-cert string         client certificate file (PEM-encoded) used for authenticating against scanned hosts
+   -ck, -client-key string          client key file (PEM-encoded) used for authenticating against scanned hosts
    -no-stdin                        Disable Stdin processing
    -hae, -http-api-endpoint string  experimental http api endpoint
    -sf, -secret-file string         path to secret file for authentication
