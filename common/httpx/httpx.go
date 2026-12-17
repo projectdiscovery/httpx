@@ -66,7 +66,10 @@ func New(options *Options) (*HTTPX, error) {
 	// and the unsafe client use. A zero timeout means no timeout, so it stays
 	// zero even when redirect headroom is configured.
 	clientTimeout := httpx.Options.Timeout
-	if clientTimeout > 0 && httpx.Options.ClientTimeout > 0 {
+	// ClientTimeout is the request timeout plus redirect headroom, so a value at
+	// or below the plain timeout adds nothing and would shorten every request
+	// that never redirects.
+	if clientTimeout > 0 && httpx.Options.ClientTimeout > clientTimeout {
 		clientTimeout = httpx.Options.ClientTimeout
 	}
 	usesDeadline := httpx.Options.Timeout > 0 && clientTimeout > httpx.Options.Timeout
@@ -615,6 +618,13 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 	}
 	last := &lastRedirect{}
 	ctx := req.Context()
+	// A request can be sent more than once. The caller may have wrapped the
+	// context it left behind, and cancelled that wrapper, so its cancellation has
+	// to be honoured before the internal deadline below replaces the context with
+	// the parent it was built on.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if old, ok := requestDeadlineFrom(ctx); ok {
 		old.stop()
 		ctx = old.parent
@@ -646,6 +656,24 @@ type lastRedirect struct {
 
 func (h *HTTPX) hasRedirectDeadline() bool {
 	return h.Options != nil && h.Options.Timeout > 0 && h.Options.ClientTimeout > h.Options.Timeout
+}
+
+// withHTTP2RequestDeadline wraps ctx with the deadline the HTTP/2 probe's own
+// redirects need. client2 follows its own chain and every hop waits for a
+// rate-limit slot through OnRedirect, so it needs a bound whether or not the
+// main client has headroom configured: the budget is the client timeout when one
+// is set and the plain timeout otherwise, so a hop that waits for a slot is
+// bounded rather than waiting with no deadline at all.
+func (h *HTTPX) withHTTP2RequestDeadline(ctx context.Context) (context.Context, func()) {
+	if h.Options == nil || h.Options.Timeout <= 0 {
+		return ctx, func() {}
+	}
+	extended := h.Options.Timeout
+	if h.Options.ClientTimeout > extended {
+		extended = h.Options.ClientTimeout
+	}
+	deadline := newRequestDeadline(ctx, h.Options.Timeout, extended)
+	return deadline, deadline.stop
 }
 
 // withRequestDeadline wraps ctx with a deadline only when redirect headroom is

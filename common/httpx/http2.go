@@ -49,7 +49,7 @@ func (h *HTTPX) SupportHTTP2(protocol, method, targetURL string) bool {
 	}
 
 	// attempts a direct http2 connection
-	ctx, stop := h.withRequestDeadline(context.Background())
+	ctx, stop := h.withHTTP2RequestDeadline(context.Background())
 	defer stop()
 	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
 	if err != nil {
