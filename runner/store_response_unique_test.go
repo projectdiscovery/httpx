@@ -77,3 +77,29 @@ func TestStoreResponseKeepsEveryResponseForOneTarget(t *testing.T) {
 		})
 	}
 }
+
+// The k-th stored response for one URL used to reopen every name before it, one
+// failed exclusive open per earlier response, so N responses cost N(N-1)/2 of
+// them. The namer carries the next free suffix across calls, and the exclusive
+// open still decides the name, so a file another scan left behind is skipped.
+func TestWriteUniqueResultFileContinuesFromTheLastSuffix(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "response.txt")
+	basePath := strings.TrimSuffix(path, ".txt")
+	namer := &storedResponseNamer{}
+
+	for i, want := range []string{"response.txt", "response_1.txt", "response_2.txt"} {
+		stored, err := writeUniqueResultFile(dir, path, []byte("body"), namer)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(dir, want), stored)
+		require.Equal(t, i+1, namer.start(basePath), "the next suffix has to follow the last file written")
+	}
+
+	// A file the namer never saw, as an earlier scan into the same directory
+	// leaves behind, still advances the search: the exclusive open decides.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "response_3.txt"), []byte("older"), 0644))
+	stored, err := writeUniqueResultFile(dir, path, []byte("body"), namer)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(dir, "response_4.txt"), stored)
+	require.Equal(t, 5, namer.start(basePath))
+}

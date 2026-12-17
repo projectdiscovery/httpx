@@ -23,7 +23,7 @@ func TestWriteUniqueResultFileDropsIncompleteFile(t *testing.T) {
 			panic(err)
 		}
 		dir := os.Getenv("HTTPX_STORE_WRITE_DIR")
-		_, err := writeUniqueResultFile(dir, filepath.Join(dir, "response.txt"), []byte("bytes the limit will not take"))
+		_, err := writeUniqueResultFile(dir, filepath.Join(dir, "response.txt"), []byte("bytes the limit will not take"), nil)
 		require.Error(t, err)
 		return
 	}

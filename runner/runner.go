@@ -104,6 +104,9 @@ type Runner struct {
 	simHashes          gcache.Cache[uint64, []string]
 	httpApiEndpoint    *Server
 	authProvider       authprovider.AuthProvider
+	// storeNamer remembers the next free suffix per stored response path, so a
+	// repeated response for one URL does not reopen every name already taken.
+	storeNamer storedResponseNamer
 	interruptCh        chan struct{}
 	interruptOnce      sync.Once
 	pinnedProxyWarning sync.Once
@@ -1523,7 +1526,7 @@ func (r *Runner) RunEnumeration() {
 					data = append(data, respRaw...)
 					data = append(data, []byte("\n\n\n")...)
 					data = append(data, []byte(resp.URL)...)
-					if storedPath, err := writeUniqueResultFile(responseBaseDir, responsePath, data); err != nil {
+					if storedPath, err := writeUniqueResultFile(responseBaseDir, responsePath, data, &r.storeNamer); err != nil {
 						r.setOutputError(err)
 					} else {
 						resp.StoredResponsePath = storedPath
@@ -1892,17 +1895,55 @@ func writeResultFile(dir, path string, data []byte) error {
 	return nil
 }
 
+// storedResponseNamer hands out the next suffix to try for a base path, so the
+// k-th stored response for one URL does not re-open the k-1 names already taken.
+// It only hints where to start: the exclusive open still picks the name, so two
+// concurrent responses can never land in one file.
+type storedResponseNamer struct {
+	mu   sync.Mutex
+	next map[string]int
+}
+
+// start is the suffix to try first for basePath.
+func (n *storedResponseNamer) start(basePath string) int {
+	if n == nil {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.next[basePath]
+}
+
+// advance records that every suffix below idx is taken for basePath.
+func (n *storedResponseNamer) advance(basePath string, idx int) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.next == nil {
+		n.next = map[string]int{}
+	}
+	if idx > n.next[basePath] {
+		n.next[basePath] = idx
+	}
+}
+
 // writeUniqueResultFile writes data to path, or to path_1, path_2 ... when the
 // name is taken, and returns the path it wrote. It never replaces an existing
 // file, so two responses for one target (the same target listed twice with -sd,
 // or a repeated scan into the same directory) each keep their own file.
-func writeUniqueResultFile(dir, path string, data []byte) (string, error) {
+func writeUniqueResultFile(dir, path string, data []byte, namer *storedResponseNamer) (string, error) {
 	if err := fileutil.CreateFolder(dir); err != nil {
 		return "", fmt.Errorf("could not create directory '%s': %w", dir, err)
 	}
 
 	basePath := strings.TrimSuffix(path, ".txt")
-	for idx := 0; ; idx++ {
+	// Start where the last response for this base path stopped instead of at
+	// zero: every taken name costs one failed open, so a repeated response that
+	// rescanned them all would cost the square of the repeat count. O_EXCL still
+	// decides the name, so a file another scan left behind is skipped as before.
+	for idx := namer.start(basePath); ; idx++ {
 		targetPath := path
 		if idx > 0 {
 			targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
@@ -1923,6 +1964,7 @@ func writeUniqueResultFile(dir, path string, data []byte) (string, error) {
 			if closeErr != nil {
 				return "", fmt.Errorf("could not close file '%s': %w", targetPath, closeErr)
 			}
+			namer.advance(basePath, idx+1)
 			return targetPath, nil
 		}
 		if !os.IsExist(err) {
@@ -2941,7 +2983,7 @@ retry:
 			// reads it to know the response is on disk, and a path for a file that
 			// was never written would hide the failure from it.
 			requestedPath := fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
-			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, requestedPath, data)
+			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, requestedPath, data, &r.storeNamer)
 			if storeErr != nil {
 				gologger.Error().Msgf("%s", storeErr)
 			} else {
