@@ -2065,6 +2065,38 @@ type probeSend struct {
 	protocol string
 }
 
+// alternateAllowed reports whether the policy lets the alternate scheme be
+// sent. A portless input carries no port to compare, so the port the request
+// will actually use comes from the scheme: behind a proxy the request reaches
+// the target port the policy never saw, so the comparison has to be on the
+// effective port rather than on the two explicit ones.
+func (r *Runner) alternateAllowed(input, other *urlutil.URL) bool {
+	if input == nil || other == nil {
+		return false
+	}
+	otherPort := effectivePort(other.URL)
+	if otherPort == "" {
+		return false
+	}
+	if otherPort == effectivePort(input.URL) {
+		// The input check already covered this endpoint.
+		return true
+	}
+	return r.endpointAllowed(other)
+}
+
+// endpointAllowed reports whether the policy allows the endpoint a request to u
+// will use. A portless url carries no port for the policy to check and the
+// policy only looks at the ports it is given, so the port the request will
+// actually use comes from the scheme.
+func (r *Runner) endpointAllowed(u *urlutil.URL) bool {
+	port := effectivePort(u.URL)
+	if port == "" {
+		return true
+	}
+	return r.hp.NetworkPolicy.Validate(net.JoinHostPort(u.Hostname(), port))
+}
+
 // probeTargetHost names the host:port a retry has to re-parse once a scheme race
 // is over. The other scheme is tried on the other default port, so when that
 // attempt is the one kept, a retry has to reach the port that was actually
@@ -2137,7 +2169,7 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		// The other scheme is tried on the other default port, which the policy
 		// check on the input never saw: a policy that allows 443 and not 80 has
 		// to stop the alternate rather than have the race reach around it.
-		if otherURL.Port() != url.Port() && !r.hp.NetworkPolicy.Validate(net.JoinHostPort(otherURL.Hostname(), otherURL.Port())) {
+		if !r.alternateAllowed(url, otherURL) {
 			otherCh <- probeSend{err: errOtherNotAllowed}
 			return
 		}
@@ -2351,6 +2383,14 @@ retry:
 	}
 
 	URL.Scheme = protocol
+
+	// The scheme is known now, so a portless input has a port the policy can be
+	// asked about: without this the policy sees a bare host and a denied default
+	// port is reached, through a proxy as well as directly.
+	if !r.endpointAllowed(URL) {
+		gologger.Debug().Msgf("Skipping target due to network policy: %s:%s\n", URL.Hostname(), effectivePort(URL.URL))
+		return Result{URL: target.Host, Input: origInput, Err: errors.New("target host is not allowed by network policy")}
+	}
 
 	if !strings.Contains(target.Host, URL.Port()) {
 		URL.TrimPort()
