@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -33,7 +32,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/corona10/goimagehash"
-	"github.com/gocarina/gocsv"
 	"github.com/happyhackingspace/dit"
 	"github.com/mfonda/simhash"
 	asnmap "github.com/projectdiscovery/asnmap/libs"
@@ -1215,39 +1213,44 @@ func (r *Runner) RunEnumeration() {
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
-		jsonAndCsvAndMD := (r.options.JSONOutput && r.options.CSVOutput && r.options.MarkDownOutput)
+		// One structured format keeps the exact -o path. When several write,
+		// each gets its own extension, because two writers on one path
+		// truncate and interleave each other's lines.
+		structuredFormats := 0
+		for _, enabled := range []bool{r.options.JSONOutput, r.options.CSVOutput, r.options.MarkDownOutput} {
+			if enabled {
+				structuredFormats++
+			}
+		}
+		multipleStructuredFormats := structuredFormats > 1
+		formatExt := func(ext string) string {
+			if multipleStructuredFormats {
+				return ext
+			}
+			return ""
+		}
 		if r.options.Output != "" && plainFile == nil && !jsonOrCsvOrMD {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
 			defer r.closeOutput(plainFile)
 		}
 
 		if r.options.Output != "" && r.options.JSONOutput && jsonFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".json"
-			}
-			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+formatExt(".json"))
 			defer r.closeOutput(jsonFile)
 		}
 
 		if r.options.Output != "" && r.options.CSVOutput && csvFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".csv"
-			}
-			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".csv")
+			csvFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(csvFile)
-			csvFileHasContent = r.options.Resume && hasContent(r.options.Output+ext)
+			csvFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.Output != "" && r.options.MarkDownOutput && mdFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".md"
-			}
-			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".md")
+			mdFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(mdFile)
-			mdFileHasContent = r.options.Resume && hasContent(r.options.Output+ext)
+			mdFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.CSVOutput {
@@ -1265,7 +1268,7 @@ func (r *Runner) RunEnumeration() {
 			if exclusions != nil {
 				headers, droppedCSVColumns = exclusions.dropCSVHeader(headers)
 			}
-			if !r.options.OutputAll && !jsonAndCsvAndMD {
+			if !r.options.OutputAll && !multipleStructuredFormats {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
 
@@ -1489,7 +1492,7 @@ func (r *Runner) RunEnumeration() {
 				continue
 			}
 
-			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
+			if !r.options.DisableStdout && (!jsonOrCsvOrMD || multipleStructuredFormats || r.options.OutputAll) {
 				gologger.Silent().Msgf("%s\n", resp.str)
 			}
 
@@ -1595,7 +1598,7 @@ func (r *Runner) RunEnumeration() {
 					row = string(exclusions.dropJSON([]byte(row)))
 				}
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1608,7 +1611,7 @@ func (r *Runner) RunEnumeration() {
 					row = dropCSVCells(row, droppedCSVColumns)
 				}
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1621,7 +1624,7 @@ func (r *Runner) RunEnumeration() {
 					if exclusions != nil {
 						header = exclusions.dropMarkdownColumns(header)
 					}
-					if !r.options.OutputAll {
+					if !r.options.OutputAll && !multipleStructuredFormats {
 						gologger.Silent().Msgf("%s", header)
 					}
 					// A file the earlier run already filled keeps its header.
@@ -1636,7 +1639,7 @@ func (r *Runner) RunEnumeration() {
 					row = exclusions.dropMarkdownColumns(row)
 				}
 
-				if !r.options.OutputAll {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s", row)
 				}
 				r.writeOutput(&mdFile, row)
@@ -3380,14 +3383,7 @@ func (r Result) JSON(scanopts *ScanOptions) string { //nolint
 
 // CSVHeader the CSV headers
 func (r Result) CSVHeader() string { //nolint
-	var header string
-
-	if h, err := gocsv.MarshalString([]Result{}); err == nil {
-		header = h
-	}
-	header = strings.TrimSpace(header)
-
-	return header
+	return csvHeader()
 }
 
 // csvPlainNumber matches a signed decimal number. It cannot run as a formula,
@@ -3396,39 +3392,11 @@ var csvPlainNumber = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
 
 // CSVRow the CSV Row
 func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
-	var res string
-
 	if scanopts != nil && len(r.ResponseBody) > scanopts.MaxResponseBodySizeToSave {
 		r.ResponseBody = r.ResponseBody[:scanopts.MaxResponseBodySizeToSave]
 	}
 
-	if row, err := gocsv.MarshalStringWithoutHeaders([]Result{r}); err == nil {
-		reader := csv.NewReader(strings.NewReader(row))
-		records, err := reader.ReadAll()
-		if err == nil && len(records) > 0 {
-			buf := &bytes.Buffer{}
-			writer := csv.NewWriter(buf)
-			for _, record := range records {
-				for i, field := range record {
-					if len(field) > 0 {
-						firstChar := field[0]
-						// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-						if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@') && !csvPlainNumber.MatchString(field) {
-							record[i] = "'" + field
-						}
-					}
-				}
-				_ = writer.Write(record) //nolint
-			}
-			writer.Flush()
-			res = buf.String()
-		} else {
-			res = row
-		}
-		res = strings.TrimSpace(res)
-	}
-
-	return res
+	return r.csvRow()
 }
 
 // skipCDNPort reports whether a target is skipped as its ip is a CDN ip and
