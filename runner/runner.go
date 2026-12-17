@@ -1027,6 +1027,13 @@ func (r *Runner) countProbeAllIPs(target string, count int) int {
 	if !r.options.ProbeAllIPS || count != 1 || stringsutil.HasPrefixAny(target, "*", ".") || asn.IsASN(target) || iputil.IsCIDR(target) {
 		return count
 	}
+	// The count only feeds the statistics, so an interrupted run does not wait
+	// out a resolver for inputs it will never send, and a run without -stats
+	// does not look any of them up. Returning the count as it came in keeps the
+	// input bookkeeping below untouched either way.
+	if r.IsInterrupted() || !r.options.ShowStatistics {
+		return count
+	}
 	if line, ok := r.inputOf(target); ok && line.IP != "" {
 		return count
 	}
