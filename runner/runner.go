@@ -1549,7 +1549,9 @@ func (r *Runner) RunEnumeration() {
 					}
 				}
 
-				if indexFile != nil {
+				// A response whose storage failed has no path, and a record without
+				// one is a row with an empty field that a later run keeps.
+				if indexFile != nil && resp.StoredResponsePath != "" {
 					indexData := fmt.Sprintf("%s %s (%d %s)\n", resp.StoredResponsePath, resp.URL, resp.StatusCode, http.StatusText(resp.StatusCode))
 					r.writeOutput(&indexFile, indexData)
 				}
