@@ -320,10 +320,12 @@ func New(options *Options) (*HTTPX, error) {
 		Transport: transport2,
 		Timeout:   client2Timeout,
 		CheckRedirect: func(redirectedRequest *http.Request, previousRequests []*http.Request) error {
-			if len(previousRequests) >= 10 {
+			if len(previousRequests) >= http2RedirectHops {
 				return errors.New("stopped after 10 redirects")
 			}
-			extendRedirectDeadline(redirectedRequest)
+			if deadline, ok := requestDeadlineFrom(redirectedRequest.Context()); ok {
+				deadline.extend(httpx.http2RedirectBudget())
+			}
 			if options.OnRedirect != nil {
 				return options.OnRedirect(redirectedRequest.Context())
 			}
@@ -625,12 +627,21 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// The caller's own layers sit above the deadline this request carries from an
+	// earlier send, and dropping the deadline drops them with it. Keep watching
+	// the context the caller handed over so a cancellation during this send still
+	// stops it.
+	callerCtx := ctx
 	if old, ok := requestDeadlineFrom(ctx); ok {
 		old.stop()
 		ctx = old.parent
 	}
 	if h.hasRedirectDeadline() {
-		ctx = newRequestDeadline(ctx, h.Options.Timeout, h.Options.ClientTimeout)
+		deadline := newRequestDeadline(ctx, h.Options.Timeout, h.Options.ClientTimeout)
+		if stop := context.AfterFunc(callerCtx, func() { deadline.cancel(callerCtx.Err()) }); true {
+			defer stop()
+		}
+		ctx = deadline
 	}
 	req.WithContext(context.WithValue(ctx, lastRedirectKey{}, last))
 	resp, err = h.client.Do(req)
@@ -658,6 +669,10 @@ func (h *HTTPX) hasRedirectDeadline() bool {
 	return h.Options != nil && h.Options.Timeout > 0 && h.Options.ClientTimeout > h.Options.Timeout
 }
 
+// http2RedirectHops is the number of redirects client2 follows, the same limit
+// its CheckRedirect enforces.
+const http2RedirectHops = 10
+
 // withHTTP2RequestDeadline wraps ctx with the deadline the HTTP/2 probe's own
 // redirects need. client2 follows its own chain and every hop waits for a
 // rate-limit slot through OnRedirect, so it needs a bound whether or not the
@@ -668,12 +683,25 @@ func (h *HTTPX) withHTTP2RequestDeadline(ctx context.Context) (context.Context, 
 	if h.Options == nil || h.Options.Timeout <= 0 {
 		return ctx, func() {}
 	}
+	deadline := newRequestDeadline(ctx, h.Options.Timeout, h.http2RedirectBudget())
+	return deadline, deadline.stop
+}
+
+// http2RedirectBudget is how long the HTTP/2 probe may take once it follows a
+// redirect. client2 follows up to http2RedirectHops hops of its own and each hop
+// waits for a rate-limit slot through OnRedirect, so the budget carries one slot
+// per hop even when -fr is off and ClientTimeout carries no headroom at all.
+func (h *HTTPX) http2RedirectBudget() time.Duration {
 	extended := h.Options.Timeout
 	if h.Options.ClientTimeout > extended {
 		extended = h.Options.ClientTimeout
 	}
-	deadline := newRequestDeadline(ctx, h.Options.Timeout, extended)
-	return deadline, deadline.stop
+	if headroom := time.Duration(http2RedirectHops) * h.Options.RedirectHeadroom; headroom > 0 {
+		if extended < h.Options.Timeout+headroom {
+			extended = h.Options.Timeout + headroom
+		}
+	}
+	return extended
 }
 
 // withRequestDeadline wraps ctx with a deadline only when redirect headroom is

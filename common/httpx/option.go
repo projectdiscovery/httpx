@@ -47,6 +47,11 @@ type Options struct {
 	ExtractCSP bool
 	// Timeout is the maximum time to wait for the request
 	Timeout time.Duration
+	// RedirectHeadroom is the longest a single rate-limit slot can take to be
+	// granted, so a redirect that has to wait for one is not charged to the
+	// request's own timeout. The runner sets it from its limiter; zero means the
+	// scan has no limiter to wait for.
+	RedirectHeadroom time.Duration
 	// ClientTimeout is the total deadline once a redirect is followed, including
 	// the queueing of every redirect hop. Zero means Timeout. A request that does
 	// not redirect keeps Timeout.

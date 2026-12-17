@@ -234,6 +234,10 @@ func New(options *Options) (*Runner, error) {
 		return nil, err
 	}
 	httpxOptions.NetworkPolicy = np
+	// The HTTP/2 probe's client follows redirects of its own and waits for a
+	// rate-limit slot on each, so it needs the same per-hop headroom the main
+	// client gets from ClientTimeout.
+	httpxOptions.RedirectHeadroom = rateLimitInterval(options)
 	httpxOptions.CDNCheckClient = options.CDNCheckClient
 
 	// Enables automatically tlsgrab if tlsprobe is requested
