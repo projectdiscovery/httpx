@@ -159,3 +159,36 @@ func TestRecordDialedIP(t *testing.T) {
 	_ = conn.Close()
 	require.Equal(t, "127.0.0.1", DialedIP(ctx))
 }
+
+// A proxied request does its TLS handshake after the dial returns, where the
+// request's cancellation is no longer watched, so both transports have to carry
+// a handshake bound: without one a CONNECT tunnel that never answers the
+// handshake holds the connection for the life of the process.
+func TestTransportsBoundTheTLSHandshake(t *testing.T) {
+	h, err := New(&Options{Timeout: 7})
+	if err != nil {
+		t.Fatalf("could not create httpx instance: %v", err)
+	}
+	for name, roundTripper := range map[string]http.RoundTripper{"client": h.client.HTTPClient.Transport, "client2": h.client2.Transport} {
+		transport, ok := roundTripper.(*http.Transport)
+		if !ok {
+			t.Fatalf("%s: unexpected transport %T", name, roundTripper)
+		}
+		if want := 7 * time.Second; transport.TLSHandshakeTimeout != want {
+			t.Errorf("%s: TLSHandshakeTimeout = %s, want %s", name, transport.TLSHandshakeTimeout, want)
+		}
+	}
+
+	// A scan without a timeout keeps a bounded handshake rather than none.
+	h, err = New(&Options{})
+	if err != nil {
+		t.Fatalf("could not create httpx instance: %v", err)
+	}
+	transport, ok := h.client.HTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport %T", h.client.HTTPClient.Transport)
+	}
+	if transport.TLSHandshakeTimeout <= 0 {
+		t.Errorf("TLSHandshakeTimeout = %s, want a bound", transport.TLSHandshakeTimeout)
+	}
+}
