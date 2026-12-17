@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/projectdiscovery/tlsx/pkg/tlsx/clients"
 	"github.com/stretchr/testify/require"
 )
 
@@ -401,4 +402,32 @@ func TestExcludeOutputFieldsDropsNestedKeyWithCapitals(t *testing.T) {
 	require.True(t, ok, "the knowledge base object must stay: %s", string(dropped))
 	require.NotContains(t, kb, "PageType")
 	require.Contains(t, kb, "CPE")
+}
+
+// A dotted Go field name drops the json key that field prints under.
+func TestExcludeOutputFieldsDropsNestedGoNamedJSONKeys(t *testing.T) {
+	result := Result{
+		URL:     "https://example.com/",
+		ASN:     &AsnResponse{AsNumber: "AS13335", AsName: "CLOUDFLARENET"},
+		TLSData: &clients.Response{ProbeStatus: true},
+	}
+	for _, tc := range []struct {
+		name, field, parent, jsonKey string
+	}{
+		{"asn Go name", "asn.AsNumber", "asn", "as_number"},
+		{"tls Go name", "tls.ProbeStatus", "tls", "probe_status"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exclusions := newFieldExclusions([]string{tc.field})
+			require.NotNil(t, exclusions)
+
+			filtered := exclusions.filterResult(result)
+			row := exclusions.dropJSON([]byte(filtered.JSON(&ScanOptions{})))
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(row, &decoded))
+			parent, ok := decoded[tc.parent].(map[string]any)
+			require.True(t, ok, "the %s object must stay: %s", tc.parent, string(row))
+			require.NotContains(t, parent, tc.jsonKey)
+		})
+	}
 }

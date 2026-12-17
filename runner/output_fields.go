@@ -105,6 +105,9 @@ func newFieldExclusions(fields []string) *fieldExclusions {
 					exclusions.nested[jsonKey] = map[string]bool{}
 				}
 				exclusions.nested[jsonKey][child] = true
+				if childKey := nestedJSONKey(field.Type, child); childKey != "" {
+					exclusions.nested[jsonKey][childKey] = true
+				}
 				if exclusions.resultNested[i] == nil {
 					exclusions.resultNested[i] = map[string]bool{}
 				}
@@ -242,6 +245,33 @@ func tagName(tag string) string {
 		return ""
 	}
 	return name
+}
+
+// nestedJSONKey resolves a dotted child naming a field of a struct by its Go
+// name or format tags to the json key that field prints under.
+func nestedJSONKey(fieldType reflect.Type, child string) string {
+	for fieldType.Kind() == reflect.Pointer {
+		fieldType = fieldType.Elem()
+	}
+	if fieldType.Kind() != reflect.Struct {
+		return ""
+	}
+	for i := 0; i < fieldType.NumField(); i++ {
+		field := fieldType.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		for _, name := range []string{field.Name, tagName(field.Tag.Get("json")), tagName(field.Tag.Get("csv")), tagName(field.Tag.Get("md"))} {
+			if name == "" || strings.ToLower(name) != child {
+				continue
+			}
+			if jsonKey := tagName(field.Tag.Get("json")); jsonKey != "" {
+				return jsonKey
+			}
+			return field.Name
+		}
+	}
+	return ""
 }
 
 // dropJSON removes the excluded keys from a marshalled result and keeps the
