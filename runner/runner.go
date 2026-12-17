@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -33,7 +32,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/corona10/goimagehash"
-	"github.com/gocarina/gocsv"
 	"github.com/happyhackingspace/dit"
 	"github.com/mfonda/simhash"
 	asnmap "github.com/projectdiscovery/asnmap/libs"
@@ -3368,14 +3366,7 @@ func (r Result) JSON(scanopts *ScanOptions) string { //nolint
 
 // CSVHeader the CSV headers
 func (r Result) CSVHeader() string { //nolint
-	var header string
-
-	if h, err := gocsv.MarshalString([]Result{}); err == nil {
-		header = h
-	}
-	header = strings.TrimSpace(header)
-
-	return header
+	return csvHeader()
 }
 
 // csvPlainNumber matches a signed decimal number. It cannot run as a formula,
@@ -3384,39 +3375,11 @@ var csvPlainNumber = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
 
 // CSVRow the CSV Row
 func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
-	var res string
-
 	if scanopts != nil && len(r.ResponseBody) > scanopts.MaxResponseBodySizeToSave {
 		r.ResponseBody = r.ResponseBody[:scanopts.MaxResponseBodySizeToSave]
 	}
 
-	if row, err := gocsv.MarshalStringWithoutHeaders([]Result{r}); err == nil {
-		reader := csv.NewReader(strings.NewReader(row))
-		records, err := reader.ReadAll()
-		if err == nil && len(records) > 0 {
-			buf := &bytes.Buffer{}
-			writer := csv.NewWriter(buf)
-			for _, record := range records {
-				for i, field := range record {
-					if len(field) > 0 {
-						firstChar := field[0]
-						// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-						if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@') && !csvPlainNumber.MatchString(field) {
-							record[i] = "'" + field
-						}
-					}
-				}
-				_ = writer.Write(record) //nolint
-			}
-			writer.Flush()
-			res = buf.String()
-		} else {
-			res = row
-		}
-		res = strings.TrimSpace(res)
-	}
-
-	return res
+	return r.csvRow()
 }
 
 // skipCDNPort reports whether a target is skipped as its ip is a CDN ip and
