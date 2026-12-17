@@ -2143,12 +2143,9 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		guessedSend = <-guessedCh
 		if guessedSend.err == nil {
 			// The other attempt is the one discarded: stop it and wait for it to
-			// return so it cannot outlive the scan and its client. net/http
-			// detaches a dial from the request context, so closing idle
-			// connections cancels a dial that is still in flight.
+			// return so it cannot outlive the scan and its client.
 			stopOther()
 			<-otherCh
-			hp.CloseIdleConnections()
 			return guessedSend
 		}
 	}
