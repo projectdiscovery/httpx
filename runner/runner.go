@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -643,13 +644,13 @@ func (r *Runner) prepareInput() {
 			}
 			expandedTarget, err := r.countTargetFromRawTarget(target)
 			if err == nil && expandedTarget > 0 {
-				numHosts += expandedTarget
+				numHosts += r.countProbeAllIPs(target, expandedTarget)
 				r.hm.Set(target, []byte("1")) //nolint
 			} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 				if v, ok := r.hm.Get(target); ok {
 					cnt, _ := strconv.Atoi(string(v))
 					_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-					numHosts += 1
+					numHosts += r.countProbeAllIPs(target, 1)
 				}
 			}
 		}
@@ -961,13 +962,13 @@ func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 		// Used just to get the exact number of targets
 		expandedTarget, err := r.countTargetFromRawTarget(target)
 		if err == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
 	}
@@ -1016,13 +1017,13 @@ func (r *Runner) loadFromFormat(filePath string, format inputformats.Format) (nu
 		target = strings.TrimSpace(target)
 		expandedTarget, countErr := r.countTargetFromRawTarget(target)
 		if countErr == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(countErr, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
 		return true
@@ -1057,6 +1058,33 @@ func (r *Runner) countTargetFromRawTarget(rawTarget string) (numTargets int, err
 		expandedTarget = 1
 	}
 	return expandedTarget, nil
+}
+
+// countProbeAllIPs raises count to the number of addresses target resolves to
+// when -pa probes each of them as a host of its own.
+func (r *Runner) countProbeAllIPs(target string, count int) int {
+	if !r.options.ProbeAllIPS || count != 1 || stringsutil.HasPrefixAny(target, "*", ".") || asn.IsASN(target) || iputil.IsCIDR(target) {
+		return count
+	}
+	// The count only feeds the statistics, so an interrupted run does not wait
+	// out a resolver for inputs it will never send, and a run without -stats
+	// does not look any of them up. Returning the count as it came in keeps the
+	// input bookkeeping below untouched either way.
+	if r.IsInterrupted() || !r.options.ShowStatistics {
+		return count
+	}
+	if line, ok := r.inputOf(target); ok && line.IP != "" {
+		return count
+	}
+	URL, err := r.parseURL(target)
+	if err != nil {
+		return count
+	}
+	ips, _, _, err := getDNSData(r.hp, URL.Hostname())
+	if err != nil || len(ips) == 0 {
+		return count
+	}
+	return len(ips)
 }
 
 var (
@@ -1917,31 +1945,76 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
-	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
-		if r.Err() != nil {
-			return
-		}
 		wg.Add()
 		go func() {
 			defer wg.Done()
-			if r.Err() != nil {
-				return
-			}
 			work()
 		}()
-	}, hp, protocol, scanopts, output)
+	}, hp, protocol, scanopts, output, func() {
+		if r.options.ShowStatistics {
+			r.stats.IncrementCounter("hosts", 1)
+		}
+	})
+}
+
+// hostCounter reports a host once the probes it dispatched have finished: the
+// work pool takes them long before they are sent, so a count taken when they are
+// handed over says 100% while most of the scan has not started. report is nil
+// for the probes derived from a host, which are not hosts of their own.
+//
+// pending starts at one for the dispatch loop, so it cannot reach zero while
+// probes are still being handed over.
+type hostCounter struct {
+	pending atomic.Int64
+	report  func()
+}
+
+func newHostCounter(report func()) *hostCounter {
+	counter := &hostCounter{report: report}
+	counter.pending.Store(1)
+	return counter
+}
+
+// dispatched records one probe handed to the work pool.
+func (c *hostCounter) dispatched() {
+	c.pending.Add(1)
+}
+
+// finished records one probe that has run, or the dispatch loop handing over the
+// last one, and reports the host when the count reaches zero.
+func (c *hostCounter) finished() {
+	if c.pending.Add(-1) == 0 && c.report != nil {
+		c.report()
+	}
 }
 
 // processWith probes line, handing each probe to run: the work pool runs it in
 // a goroutine of its own, a probe found in a response runs it inline.
-func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result, countHost func()) {
 	protocols := []string{protocol}
 	if scanopts.NoFallback || protocol == httpx.HTTPandHTTPS {
 		protocols = []string{httpx.HTTPS, httpx.HTTP}
 	}
 
 	for target := range r.targetsOf(hp, line) {
+		// the probes of this target are counted as one host, whether it is an
+		// input line, one of the addresses of a range or one path of a line
+		counter := newHostCounter(countHost)
+		runTarget := func(work func()) {
+			counter.dispatched()
+			run(func() {
+				// a probe skipped after an output failure still completes the
+				// host it belongs to
+				defer counter.finished()
+				// an interrupted target still counts as done, as the resume
+				// checkpoint counts it; an output failure saves no checkpoint
+				if r.Err() != nil {
+					return
+				}
+				work()
+			})
+		}
 		// if no custom ports specified then test the default ones
 		if len(customport.Ports) == 0 {
 			for _, method := range scanopts.Methods {
@@ -1951,7 +2024,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					run(func() {
+					runTarget(func() {
 						result := r.analyze(hp, prot, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
@@ -1985,7 +2058,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					target := target
-					run(func() {
+					runTarget(func() {
 						if urlx, err := r.parseURL(target.Host); err != nil {
 							gologger.Warning().Msgf("failed to update port of %v got %v", target.Host, err)
 						} else {
@@ -2001,9 +2074,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 				}
 			}
 		}
-		if r.options.ShowStatistics {
-			r.stats.IncrementCounter("hosts", 1)
-		}
+		counter.finished()
 	}
 }
 
@@ -2018,7 +2089,7 @@ func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, 
 			return
 		}
 		if r.testAndSet(name) {
-			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output)
+			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output, nil)
 		}
 	}
 }
@@ -2037,7 +2108,7 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 			return
 		}
 		if r.testAndSet(domain) {
-			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output)
+			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
 	}
 }
