@@ -3,6 +3,7 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -102,6 +103,9 @@ type Runner struct {
 	simHashes          gcache.Cache[uint64, []string]
 	httpApiEndpoint    *Server
 	authProvider       authprovider.AuthProvider
+	// storeNamer remembers the next free suffix per stored response path, so a
+	// repeated response for one URL does not reopen every name already taken.
+	storeNamer storedResponseNamer
 	interruptCh        chan struct{}
 	interruptOnce      sync.Once
 	pinnedProxyWarning sync.Once
@@ -1539,7 +1543,6 @@ func (r *Runner) RunEnumeration() {
 				// unsafe results keep the path sent on the wire, which may not be RFC compliant
 				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
-				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
 				domainResponseBaseDir := filepath.Join(r.options.StoreResponseDir, "response")
 				domainScreenshotBaseDir := filepath.Join(r.options.StoreResponseDir, "screenshot")
@@ -1548,7 +1551,9 @@ func (r *Runner) RunEnumeration() {
 
 				var responsePath, screenshotPath, screenshotPathRel string
 				// store response
-				if r.scanopts.StoreResponse || r.scanopts.StoreChain {
+				// A response the analyze step already stored carries its path, and
+				// storing it again would write the same bytes a second time.
+				if (r.scanopts.StoreResponse || r.scanopts.StoreChain) && resp.StoredResponsePath == "" {
 					if r.scanopts.OmitBody && resp.Response != nil {
 						resp.Raw = resp.Response.RawHeaders
 					}
@@ -1567,13 +1572,19 @@ func (r *Runner) RunEnumeration() {
 					data = append(data, respRaw...)
 					data = append(data, []byte("\n\n\n")...)
 					data = append(data, []byte(resp.URL)...)
-					if err := writeResultFile(responseBaseDir, responsePath, data); err != nil {
+					if storedPath, err := writeUniqueResultFile(responseBaseDir, responsePath, data, &r.storeNamer); err != nil {
 						r.setOutputError(err)
+					} else {
+						resp.StoredResponsePath = storedPath
+						// A suffixed name means an earlier response of this target
+						// already took the plain one, so the screenshot has to
+						// follow it instead of overwriting the earlier one.
+						resp.FileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
 					}
-					resp.StoredResponsePath = responsePath
 				}
 
 				if r.scanopts.Screenshot {
+					screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 					screenshotPath = fileutilz.AbsPathOrDefault(filepath.Join(screenshotBaseDir, screenshotResponseFile))
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
 					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
@@ -1587,7 +1598,9 @@ func (r *Runner) RunEnumeration() {
 					}
 				}
 
-				if indexFile != nil {
+				// A response whose storage failed has no path, and a record without
+				// one is a row with an empty field that a later run keeps.
+				if indexFile != nil && resp.StoredResponsePath != "" {
 					indexData := fmt.Sprintf("%s %s (%d %s)\n", resp.StoredResponsePath, resp.URL, resp.StatusCode, http.StatusText(resp.StatusCode))
 					r.writeOutput(&indexFile, indexData)
 				}
@@ -1934,6 +1947,119 @@ func writeResultFile(dir, path string, data []byte) error {
 		return fmt.Errorf("could not write file '%s': %w", path, err)
 	}
 	return nil
+}
+
+// storedResponseSuffixCacheSize bounds how many base paths the namer remembers.
+// A path only earns an entry once a name was already taken, so a scan that
+// stores one response per target keeps none; the bound is what a scan full of
+// duplicates cannot grow past.
+const storedResponseSuffixCacheSize = 1024
+
+// storedResponseNamer hands out the next suffix to try for a base path, so the
+// k-th stored response for one URL does not re-open the k-1 names already taken.
+// It only hints where to start: the exclusive open still picks the name, so two
+// concurrent responses can never land in one file, and a path the cache has
+// dropped falls back to trying from the start, which costs failed opens and
+// never overwrites.
+type storedResponseNamer struct {
+	mu    sync.Mutex
+	order *list.List // most recently used first
+	next  map[string]*list.Element
+}
+
+// suffixEntry is one remembered base path and the suffix to try next for it.
+type suffixEntry struct {
+	basePath string
+	next     int
+}
+
+// start is the suffix to try first for basePath.
+func (n *storedResponseNamer) start(basePath string) int {
+	if n == nil {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if el, ok := n.next[basePath]; ok {
+		n.order.MoveToFront(el)
+		return el.Value.(*suffixEntry).next
+	}
+	return 0
+}
+
+// advance records that every suffix below idx is taken for basePath. A path
+// whose first name was free is not remembered: there is nothing to skip for it
+// until a second response for it collides.
+func (n *storedResponseNamer) advance(basePath string, idx int) {
+	if n == nil || idx < 2 {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.next == nil {
+		n.next = map[string]*list.Element{}
+		n.order = list.New()
+	}
+	if el, ok := n.next[basePath]; ok {
+		if entry := el.Value.(*suffixEntry); idx > entry.next {
+			entry.next = idx
+		}
+		n.order.MoveToFront(el)
+		return
+	}
+	n.next[basePath] = n.order.PushFront(&suffixEntry{basePath: basePath, next: idx})
+	for len(n.next) > storedResponseSuffixCacheSize {
+		oldest := n.order.Back()
+		if oldest == nil {
+			return
+		}
+		n.order.Remove(oldest)
+		delete(n.next, oldest.Value.(*suffixEntry).basePath)
+	}
+}
+
+// writeUniqueResultFile writes data to path, or to path_1, path_2 ... when the
+// name is taken, and returns the path it wrote. It never replaces an existing
+// file, so two responses for one target (the same target listed twice with -sd,
+// or a repeated scan into the same directory) each keep their own file.
+func writeUniqueResultFile(dir, path string, data []byte, namer *storedResponseNamer) (string, error) {
+	if err := fileutil.CreateFolder(dir); err != nil {
+		return "", fmt.Errorf("could not create directory '%s': %w", dir, err)
+	}
+
+	basePath := strings.TrimSuffix(path, ".txt")
+	// Start where the last response for this base path stopped instead of at
+	// zero: every taken name costs one failed open, so a repeated response that
+	// rescanned them all would cost the square of the repeat count. O_EXCL still
+	// decides the name, so a file another scan left behind is skipped as before.
+	for idx := namer.start(basePath); ; idx++ {
+		targetPath := path
+		if idx > 0 {
+			targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
+		}
+
+		f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if err == nil {
+			_, writeErr := f.Write(data)
+			closeErr := f.Close()
+			if writeErr != nil || closeErr != nil {
+				// The file is this call's own, and it is not the response: drop it so
+				// a retry does not leave a truncated copy next to the good one.
+				_ = os.Remove(targetPath)
+			}
+			if writeErr != nil {
+				return "", fmt.Errorf("could not write file '%s': %w", targetPath, writeErr)
+			}
+			if closeErr != nil {
+				return "", fmt.Errorf("could not close file '%s': %w", targetPath, closeErr)
+			}
+			namer.advance(basePath, idx+1)
+			return targetPath, nil
+		}
+		if !os.IsExist(err) {
+			return "", fmt.Errorf("could not create file '%s': %w", targetPath, err)
+		}
+	}
 }
 
 func (r *Runner) GetScanOpts() ScanOptions {
@@ -2974,7 +3100,6 @@ retry:
 			if r.options.OmitBody {
 				resp.Raw = resp.RawHeaders
 			}
-			responsePath = fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
 			// URL.EscapedString returns that can be used as filename
 			respRaw := resp.Raw
 			reqRaw := requestDump
@@ -2988,32 +3113,16 @@ retry:
 			data = append(data, respRaw...)
 			data = append(data, []byte("\n\n\n")...)
 			data = append(data, []byte(fullURL)...)
-			_ = fileutil.CreateFolder(responseBaseDir)
-
-			basePath := strings.TrimSuffix(responsePath, ".txt")
-			var idx int
-			for idx = 0; ; idx++ {
-				targetPath := responsePath
-				if idx > 0 {
-					targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
-				}
-				f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-				if err == nil {
-					_, writeErr := f.Write(data)
-					_ = f.Close()
-					if writeErr != nil {
-						gologger.Error().Msgf("Could not write to '%s': %s", targetPath, writeErr)
-					}
-					break
-				}
-				if !os.IsExist(err) {
-					gologger.Error().Msgf("Failed to create file '%s': %s", targetPath, err)
-					break
-				}
-			}
-
-			if idx > 0 {
-				fileNameHash = fmt.Sprintf("%s_%d", hash, idx)
+			// responsePath stays empty unless the write succeeds: the output loop
+			// reads it to know the response is on disk, and a path for a file that
+			// was never written would hide the failure from it.
+			requestedPath := fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
+			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, requestedPath, data, &r.storeNamer)
+			if storeErr != nil {
+				gologger.Error().Msgf("%s", storeErr)
+			} else {
+				fileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
+				responsePath = storedPath
 			}
 		}
 	}
@@ -3212,6 +3321,9 @@ retry:
 		result.Fqdns = resp.BodyDomains.Fqdns
 		result.Domains = resp.BodyDomains.Domains
 	}
+	// The analyze step stored the response itself when no matcher or filter was
+	// active; the output loop reads this to know it must not store it again.
+	result.StoredResponsePath = responsePath
 	if r.options.Trace {
 		result.Trace = req.TraceInfo
 	}
