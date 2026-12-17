@@ -236,3 +236,99 @@ func TestRedirectHookRunsAfterThePreviousResponseIsDrained(t *testing.T) {
 	require.Len(t, drained, 1)
 	require.True(t, drained[0], "the redirecting response must be drained before the slot is taken")
 }
+
+// A slot wait longer than Timeout must not end the HTTP/2 probe, even with both
+// redirect flags off and no ClientTimeout headroom at all.
+func TestHTTP2ProbeSlotWaitOutlivesTimeout(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = 300 * time.Millisecond
+	options.ClientTimeout = 0
+	options.FollowRedirects = false
+	options.FollowHostRedirects = false
+	// The runner sets this to the interval its limiter grants a slot in.
+	options.RedirectHeadroom = 100 * time.Millisecond
+
+	var requests atomic.Int32
+	options.OnRedirect = func(context.Context) error {
+		time.Sleep(600 * time.Millisecond)
+		return nil
+	}
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+	ht.client2.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		// The transport honours the deadline the probe carries, so a hop that
+		// lost it fails here the way a real connection would.
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		if requests.Add(1) == 1 {
+			return testResponse(req, http.StatusFound, "/next", "", "HTTP/1.1"), nil
+		}
+		require.Equal(t, "/next", req.URL.Path)
+		return testResponse(req, http.StatusOK, "", "", "HTTP/2.0"), nil
+	})
+
+	start := time.Now()
+	require.True(t, ht.SupportHTTP2(HTTPS, http.MethodGet, "https://example.invalid/start"))
+	require.EqualValues(t, 2, requests.Load())
+	require.GreaterOrEqual(t, time.Since(start), 600*time.Millisecond)
+}
+
+// A cancellation after the headers arrive still stops the body read of a reused
+// request, because the caller's bridge outlives getResponse.
+func TestCallerCancellationStopsBodyRead(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = 3 * time.Second
+	options.ClientTimeout = 6 * time.Second
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	var hits atomic.Int32
+	ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if hits.Add(1) == 1 {
+			return testResponse(req, http.StatusOK, "", "ok", "HTTP/1.1"), nil
+		}
+		resp := testResponse(req, http.StatusOK, "", "", "HTTP/1.1")
+		resp.Body = &blockingBody{ctx: req.Context()}
+		return resp, nil
+	})
+
+	req, err := ht.NewRequest(http.MethodGet, "http://example.invalid/start")
+	require.NoError(t, err)
+	_, err = ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+
+	// The caller wraps the context the first send left behind and gives up
+	// after the second send's headers are in.
+	callerCtx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	req.WithContext(callerCtx)
+
+	resp, err := ht.getResponse(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	cancel()
+	start := time.Now()
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.Error(t, err)
+	require.Less(t, time.Since(start), time.Second, "the read must stop on cancellation, not on the deadline")
+}
+
+// blockingBody holds the body open until the request's context ends.
+type blockingBody struct {
+	ctx context.Context
+}
+
+func (b *blockingBody) Read(p []byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingBody) Close() error { return nil }

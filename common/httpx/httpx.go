@@ -318,8 +318,11 @@ func New(options *Options) (*HTTPX, error) {
 		transport2.TLSClientConfig.ServerName = httpx.Options.SniName
 	}
 	client2Timeout := httpx.Options.Timeout
-	if usesDeadline {
-		// SupportHTTP2 carries the deadline on the request context instead.
+	if httpx.Options.Timeout > 0 {
+		// SupportHTTP2 carries its own deadline on the request context, with one
+		// rate-limit slot per hop, and that budget does not depend on the main
+		// client's headroom. The client's fixed timeout would cap the chain at
+		// Options.Timeout again, so it is off whenever the probe has a deadline.
 		client2Timeout = 0
 	}
 	httpx.client2 = &http.Client{
@@ -642,24 +645,58 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		old.stop()
 		ctx = old.parent
 	}
+	var stopBridge func() bool
 	if h.hasRedirectDeadline() {
 		deadline := newRequestDeadline(ctx, h.Options.Timeout, h.Options.ClientTimeout)
-		if stop := context.AfterFunc(callerCtx, func() { deadline.cancel(callerCtx.Err()) }); true {
-			defer stop()
-		}
+		stopBridge = context.AfterFunc(callerCtx, func() { deadline.cancel(callerCtx.Err()) })
 		ctx = deadline
+	}
+	// The bridge has to outlive the headers: the caller reads the body after
+	// this returns, and a cancellation during that read still has to stop it.
+	release := func() {
+		if stopBridge != nil {
+			stopBridge()
+			stopBridge = nil
+		}
 	}
 	req.WithContext(context.WithValue(ctx, lastRedirectKey{}, last))
 	resp, err = h.client.Do(req)
 	if last.err != nil {
+		release()
 		return nil, last.err
 	}
 	if err != nil && last.resp != nil && req.Context().Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
+		release()
 		return last.resp, nil
 	}
+	if resp != nil && resp.Body != nil {
+		resp.Body = &bridgedBody{ReadCloser: resp.Body, release: release}
+	} else {
+		release()
+	}
 	return resp, err
+}
+
+// bridgedBody keeps the caller's cancellation bridge alive for as long as the
+// response body is being read, and drops it when the body is done.
+type bridgedBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *bridgedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.release()
+	}
+	return n, err
+}
+
+func (b *bridgedBody) Close() error {
+	b.release()
+	return b.ReadCloser.Close()
 }
 
 type lastRedirectKey struct{}
