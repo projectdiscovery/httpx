@@ -1212,39 +1212,44 @@ func (r *Runner) RunEnumeration() {
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
-		jsonAndCsvAndMD := (r.options.JSONOutput && r.options.CSVOutput && r.options.MarkDownOutput)
+		// One structured format keeps the exact -o path. When several write,
+		// each gets its own extension, because two writers on one path
+		// truncate and interleave each other's lines.
+		structuredFormats := 0
+		for _, enabled := range []bool{r.options.JSONOutput, r.options.CSVOutput, r.options.MarkDownOutput} {
+			if enabled {
+				structuredFormats++
+			}
+		}
+		multipleStructuredFormats := structuredFormats > 1
+		formatExt := func(ext string) string {
+			if multipleStructuredFormats {
+				return ext
+			}
+			return ""
+		}
 		if r.options.Output != "" && plainFile == nil && !jsonOrCsvOrMD {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
 			defer r.closeOutput(plainFile)
 		}
 
 		if r.options.Output != "" && r.options.JSONOutput && jsonFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".json"
-			}
-			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+formatExt(".json"))
 			defer r.closeOutput(jsonFile)
 		}
 
 		if r.options.Output != "" && r.options.CSVOutput && csvFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".csv"
-			}
-			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".csv")
+			csvFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(csvFile)
-			csvFileHasContent = r.options.Resume && hasContent(r.options.Output+ext)
+			csvFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.Output != "" && r.options.MarkDownOutput && mdFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".md"
-			}
-			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".md")
+			mdFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(mdFile)
-			mdFileHasContent = r.options.Resume && hasContent(r.options.Output+ext)
+			mdFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.CSVOutput {
@@ -1259,7 +1264,7 @@ func (r *Runner) RunEnumeration() {
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
 			headers := Result{}.CSVHeader()
-			if !r.options.OutputAll && !jsonAndCsvAndMD {
+			if !r.options.OutputAll && !multipleStructuredFormats {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
 
@@ -1483,7 +1488,7 @@ func (r *Runner) RunEnumeration() {
 				continue
 			}
 
-			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
+			if !r.options.DisableStdout && (!jsonOrCsvOrMD || multipleStructuredFormats || r.options.OutputAll) {
 				gologger.Silent().Msgf("%s\n", resp.str)
 			}
 
@@ -1590,7 +1595,7 @@ func (r *Runner) RunEnumeration() {
 			if r.options.JSONOutput {
 				row := resp.JSON(&r.scanopts)
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1600,7 +1605,7 @@ func (r *Runner) RunEnumeration() {
 			if r.options.CSVOutput {
 				row := resp.CSVRow(&r.scanopts)
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1610,7 +1615,7 @@ func (r *Runner) RunEnumeration() {
 			if r.options.MarkDownOutput || r.options.OutputAll {
 				if !markdownHeaderWritten {
 					header := resp.MarkdownHeader()
-					if !r.options.OutputAll {
+					if !r.options.OutputAll && !multipleStructuredFormats {
 						gologger.Silent().Msgf("%s", header)
 					}
 					// A file the earlier run already filled keeps its header.
@@ -1622,7 +1627,7 @@ func (r *Runner) RunEnumeration() {
 
 				row := resp.MarkdownRow(&r.scanopts)
 
-				if !r.options.OutputAll {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s", row)
 				}
 				r.writeOutput(&mdFile, row)
