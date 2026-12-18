@@ -3601,18 +3601,31 @@ func rateLimitRedirectHeadroom(options *Options) time.Duration {
 	return interval * time.Duration(hops)
 }
 
-// rateLimitInterval is the longest a single rate-limit slot can take to be
-// granted, which is what a followed redirect may have to wait. The limiter
-// hands out its whole burst at once and refills it once per period, so a take
-// on an empty bucket waits for the next tick, not for one slot's share of it.
+// rateLimitInterval is the longest a single rate-limit take can wait, which is
+// what a followed redirect may have to wait for its slot. The limiter hands out
+// its whole burst at once and refills it once per period, so a take on an empty
+// bucket waits for the next tick, not for one slot's share of it. Other workers
+// may already be queued ahead, and every refill serves one burst across the
+// whole queue.
 func rateLimitInterval(options *Options) time.Duration {
+	var period time.Duration
+	var burst int
 	if options.RateLimitMinute > 0 {
-		return time.Minute
+		period = time.Minute
+		burst = options.RateLimitMinute
+	} else if options.RateLimit > 0 {
+		period = time.Second
+		burst = options.RateLimit
 	}
-	if options.RateLimit > 0 {
-		return time.Second
+	if burst <= 0 {
+		return 0
 	}
-	return 0
+	waiters := options.Threads
+	if waiters < 1 {
+		waiters = 1
+	}
+	periods := (waiters + burst - 1) / burst
+	return period * time.Duration(periods)
 }
 
 // SaveResumeConfig to file

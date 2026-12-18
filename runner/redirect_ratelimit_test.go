@@ -158,6 +158,8 @@ func TestRateLimitRedirectHeadroom(t *testing.T) {
 		{name: "one hop per second", options: Options{RateLimit: 1, FollowRedirects: true, MaxRedirects: 10}, want: 10 * time.Second},
 		{name: "host redirects per minute", options: Options{RateLimitMinute: 30, FollowHostRedirects: true, MaxRedirects: 3}, want: 3 * time.Minute},
 		{name: "unset max redirects keeps the client default", options: Options{RateLimit: 1, FollowRedirects: true}, want: 10 * time.Second},
+		{name: "four workers queued ahead at one per second", options: Options{Threads: 4, RateLimit: 1, FollowRedirects: true, MaxRedirects: 1}, want: 4 * time.Second},
+		{name: "burst serves several queued workers at once", options: Options{Threads: 5, RateLimit: 2, FollowRedirects: true, MaxRedirects: 2}, want: 6 * time.Second},
 	}
 
 	for _, tt := range tests {
@@ -231,6 +233,48 @@ func TestRateLimitZeroTimeoutStaysUnlimited(t *testing.T) {
 
 	require.Zero(t, r.hp.Options.Timeout)
 	require.Zero(t, r.hp.Options.ClientTimeout, "a zero timeout got a finite client deadline")
+}
+
+// A redirect joins the limiter queue behind the other workers, so its wait
+// grows with the thread count and not only with the hops of its own chain.
+func TestRateLimitRedirectHeadroomCoversLimiterQueue(t *testing.T) {
+	var destHits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redir" {
+			http.Redirect(w, r, "/dest", http.StatusFound)
+			return
+		}
+		destHits.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+
+	hosts := make([]string, 4)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("%s/redir?i=%d", srv.URL, i)
+	}
+	options := &Options{
+		Threads:          4,
+		RateLimit:        1,
+		Timeout:          1,
+		Retries:          0,
+		Delay:            -1,
+		Methods:          http.MethodGet,
+		FollowRedirects:  true,
+		MaxRedirects:     1,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		InputTargetHost:  hosts,
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+
+	r.RunEnumeration()
+	require.NoError(t, r.Err())
+	require.EqualValues(t, len(hosts), destHits.Load(), "redirect timed out while waiting behind other workers in the limiter queue")
 }
 
 // The real limiter hands out its burst and then refills once per period, so a
