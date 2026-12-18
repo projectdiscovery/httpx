@@ -554,3 +554,48 @@ func TestUnsafeRedirect_CustomAuthorizationKeptOnReturn(t *testing.T) {
 	next, _ := h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL, prevB.URL}, "http://a.example/three")
 	require.Equal(t, []string{"Bearer custom"}, next.Values("Authorization"))
 }
+
+func TestUnsafeRedirect_RawCredentialHeadersReplaced(t *testing.T) {
+	mockAuth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			"sub.a.example": {
+				authx.NewBearerTokenAuthStrategy(&authx.Secret{Token: "secret"}),
+				authx.NewCookiesAuthStrategy(&authx.Secret{
+					Cookies: []authx.Cookie{{Key: "session", Value: "dest"}},
+				}),
+			},
+		},
+	}
+	options := DefaultOptions
+	options.Unsafe = true
+	options.AuthProvider = mockAuth
+	h := &HTTPX{Options: &options}
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://a.example/", nil)
+	require.NoError(t, err)
+	h.SetCustomHeaders(req, map[string][]string{
+		"Authorization: Bearer custom":       {""},
+		"Cookie: session=custom; theme=dark": {""},
+		"X-Keep: yes":                        {""},
+	})
+	prevA, err := urlutil.ParseURL("http://a.example/one", true)
+	require.NoError(t, err)
+
+	next, _ := h.unsafeRedirectHeaders(req.Header, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
+	require.Equal(t, []string{"Bearer secret"}, next.Values("Authorization"))
+	require.Len(t, next.Values("Cookie"), 1, "cookie header: %v", next.Values("Cookie"))
+	cookies := (&http.Request{Header: next}).Cookies()
+	values := make(map[string][]string)
+	for _, cookie := range cookies {
+		values[cookie.Name] = append(values[cookie.Name], cookie.Value)
+	}
+	require.Equal(t, []string{"dest"}, values["session"])
+	require.Equal(t, []string{"dark"}, values["theme"])
+	require.Equal(t, []string{""}, next["X-Keep: yes"])
+	for key := range next {
+		name, _, hasColon := strings.Cut(key, ":")
+		if hasColon {
+			require.False(t, strings.EqualFold(strings.TrimSpace(name), "Authorization"), "raw key left: %q", key)
+			require.False(t, strings.EqualFold(strings.TrimSpace(name), "Cookie"), "raw key left: %q", key)
+		}
+	}
+}

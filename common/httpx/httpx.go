@@ -867,6 +867,7 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 		deleteUnsafeHeader(nextHeaders, "Authorization")
 	}
 	if h.Options.AuthProvider != nil {
+		mergeUnsafeCookieHeaders(nextHeaders)
 		redirectReq := &http.Request{URL: parsed.URL, Header: nextHeaders}
 		// The hop headers come from the original request, so only strategies
 		// that matched the initial URL can have left values in them. Removing
@@ -880,6 +881,8 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 			strategy.Remove(redirectReq)
 			strategy.Apply(redirectReq)
 		}
+		dropRawHeaderDuplicates(redirectReq.Header, "Authorization")
+		dropRawHeaderDuplicates(redirectReq.Header, "Cookie")
 		if sameScope {
 			h.setCustomCookies(redirectReq)
 		}
@@ -894,6 +897,58 @@ func deleteUnsafeHeader(headers http.Header, name string) {
 	for key := range headers {
 		headerName, _, _ := strings.Cut(key, ":")
 		if strings.EqualFold(strings.TrimSpace(headerName), name) {
+			delete(headers, key)
+		}
+	}
+}
+
+// mergeUnsafeCookieHeaders moves raw "Cookie: ..." keys into the canonical
+// Cookie header so strategies can remove and replace cookies by name.
+func mergeUnsafeCookieHeaders(headers http.Header) {
+	var lines []string
+	found := false
+	for key, values := range headers {
+		name, rest, hasColon := strings.Cut(key, ":")
+		if !strings.EqualFold(strings.TrimSpace(name), "Cookie") {
+			continue
+		}
+		found = true
+		delete(headers, key)
+		if hasColon {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				lines = append(lines, rest)
+			}
+		}
+		for _, value := range values {
+			if value = strings.TrimSpace(value); value != "" {
+				lines = append(lines, value)
+			}
+		}
+	}
+	if !found {
+		return
+	}
+	if len(lines) > 0 {
+		headers.Set("Cookie", strings.Join(lines, "; "))
+	}
+}
+
+// dropRawHeaderDuplicates removes raw "Name: value" keys when name is also
+// present as a regular header entry.
+func dropRawHeaderDuplicates(headers http.Header, name string) {
+	hasRegular := false
+	for key := range headers {
+		if !strings.Contains(key, ":") && strings.EqualFold(key, name) {
+			hasRegular = true
+			break
+		}
+	}
+	if !hasRegular {
+		return
+	}
+	for key := range headers {
+		headerName, _, hasColon := strings.Cut(key, ":")
+		if hasColon && strings.EqualFold(strings.TrimSpace(headerName), name) {
 			delete(headers, key)
 		}
 	}
