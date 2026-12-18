@@ -2340,9 +2340,16 @@ func pinnedKey(key, ip string) string {
 func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, method string, input targetLine, scanopts *ScanOptions) Result {
 	origInput := input.key()
 	origProtocol := protocol
-	explicitHTTP := strings.HasPrefix(stringz.NormalizeScheme(target.Host), httpx.HTTP+"://")
+	normalizedHost := stringz.NormalizeScheme(target.Host)
+	explicitHTTP := strings.HasPrefix(normalizedHost, httpx.HTTP+"://")
 	if protocol == httpx.HTTPorHTTPS || protocol == httpx.HTTPandHTTPS {
-		protocol = determineMostLikelySchemeOrder(target.Host)
+		schemeTarget := target.Host
+		if !explicitHTTP && !strings.HasPrefix(normalizedHost, httpx.HTTPS+"://") {
+			if parsed, err := r.parseURL(target.Host); err == nil && parsed != nil {
+				schemeTarget = parsed.Host
+			}
+		}
+		protocol = determineMostLikelySchemeOrder(schemeTarget)
 	}
 	retried := false
 	tlsUpgraded := false

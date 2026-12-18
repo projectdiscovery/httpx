@@ -58,6 +58,22 @@ func TestAnalyze_noPlaintextFallbackWithCredentials(t *testing.T) {
 			target: "user:secret@127.0.0.1:443",
 		},
 		{
+			name:           "http port with path probes http with credentials",
+			target:         "127.0.0.1:8080/api",
+			headers:        customheader.CustomHeaders{"Authorization: Bearer secret"},
+			expectFallback: true,
+		},
+		{
+			name:           "url userinfo on http port probes http",
+			target:         "user:secret@127.0.0.1:80",
+			expectFallback: true,
+		},
+		{
+			name:    "explicit https with credentials stays https",
+			target:  "https://127.0.0.1:8080/api",
+			headers: customheader.CustomHeaders{"Authorization: Bearer secret"},
+		},
+		{
 			name:   "secret file header auth skips plaintext fallback",
 			target: "127.0.0.1",
 			secretYAML: `id: test
@@ -205,4 +221,36 @@ func TestHasRequestCredentials_unsafeHeaders(t *testing.T) {
 	require.NoError(t, err)
 	r.HTTPX().SetCustomHeaders(req, r.HTTPX().CustomHeaders)
 	require.True(t, hasRequestCredentials(req, nil, false))
+}
+
+func TestHasRequestCredentials_unsafeMultilineHeaders(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+	}{
+		{name: "embedded authorization", header: "X-Foo: v\r\nAuthorization: Bearer secret"},
+		{name: "embedded cookie", header: "X-Foo: v\r\nCookie: session=secret"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options := &Options{
+				Threads:       1,
+				RateLimit:     10,
+				Timeout:       5,
+				Delay:         -1,
+				Methods:       http.MethodGet,
+				Unsafe:        true,
+				CustomHeaders: customheader.CustomHeaders{tt.header},
+			}
+			require.NoError(t, options.ValidateOptions())
+			r, err := New(options)
+			require.NoError(t, err)
+			defer r.Close()
+
+			req, err := r.HTTPX().NewRequest(http.MethodGet, "https://example.com")
+			require.NoError(t, err)
+			r.HTTPX().SetCustomHeaders(req, r.HTTPX().CustomHeaders)
+			require.True(t, hasRequestCredentials(req, nil, false))
+		})
+	}
 }
