@@ -443,3 +443,27 @@ func TestUnsafeRedirect_AuthProviderPerHost(t *testing.T) {
 	require.Empty(t, initialSecret, "initial host secret should be removed on redirect")
 	require.Equal(t, "target", targetSecret, "redirect host should receive its own secret")
 }
+
+// In unsafe mode the runner stores a -H line as the raw "Name: value" header
+// key. Cross-host redirects must drop those keys too, leaving other raw lines.
+func TestUnsafeRedirect_RawCredentialHeadersDropped(t *testing.T) {
+	h := &HTTPX{Options: &Options{Unsafe: true}}
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://a.example/", nil)
+	require.NoError(t, err)
+	headers := map[string][]string{
+		"Cookie: session=secret":  {""},
+		"Authorization: Bearer x": {""},
+		"X-Keep: yes":             {""},
+	}
+	h.SetCustomHeaders(req, headers)
+
+	next, _ := h.unsafeRedirectHeaders(req.Header, "a.example", nil, "http://b.example/next")
+	require.False(t, HasHeader(next, "Cookie"), "raw Cookie line should be dropped: %v", next)
+	require.False(t, HasHeader(next, "Authorization"), "raw Authorization line should be dropped: %v", next)
+	require.True(t, HasHeader(next, "X-Keep"), "unrelated raw header should stay: %v", next)
+
+	same, _ := h.unsafeRedirectHeaders(req.Header, "a.example", nil, "http://a.example/next")
+	require.True(t, HasHeader(same, "Cookie"))
+	require.True(t, HasHeader(same, "Authorization"))
+	require.True(t, HasHeader(same, "X-Keep"))
+}

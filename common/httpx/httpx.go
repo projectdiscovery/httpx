@@ -862,8 +862,8 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 		nextHost = parsed.Host
 	}
 	if !isSameHostOrSubdomain(nextHost, initialHost) {
-		nextHeaders.Del("Cookie")
-		nextHeaders.Del("Authorization")
+		deleteUnsafeHeader(nextHeaders, "Cookie")
+		deleteUnsafeHeader(nextHeaders, "Authorization")
 	}
 	if h.Options.AuthProvider != nil {
 		redirectReq := &http.Request{URL: parsed.URL, Header: nextHeaders}
@@ -878,6 +878,17 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 		nextURL = redirectReq.URL.String()
 	}
 	return nextHeaders, nextURL
+}
+
+// deleteUnsafeHeader removes name in any case, including the raw "Name: value"
+// keys that unsafe mode keeps for -H lines.
+func deleteUnsafeHeader(headers http.Header, name string) {
+	for key := range headers {
+		headerName, _, _ := strings.Cut(key, ":")
+		if strings.EqualFold(strings.TrimSpace(headerName), name) {
+			delete(headers, key)
+		}
+	}
 }
 
 func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
