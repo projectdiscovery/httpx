@@ -1163,7 +1163,7 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 func (r *Runner) Close() {
 	// nolint:errcheck // ignore
 	r.hm.Close()
-	r.hp.Dialer.Close()
+	r.hp.Close()
 	if r.ratelimiter != nil {
 		r.ratelimiter.Stop()
 	}

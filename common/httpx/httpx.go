@@ -48,6 +48,11 @@ type HTTPX struct {
 	NetworkPolicy    *networkpolicy.NetworkPolicy
 	unsafeDialerOnce sync.Once
 	unsafeDialer     *fastdialer.Dialer
+
+	// ztlsProxyDialers caches dialers that reach targets through a proxy,
+	// used by ZTLSGrab so that the TLS grab follows the proxy of the request.
+	ztlsProxyMu      sync.Mutex
+	ztlsProxyDialers map[string]*fastdialer.Dialer
 }
 
 // New httpx instance
