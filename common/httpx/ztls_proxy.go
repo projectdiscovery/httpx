@@ -2,10 +2,12 @@ package httpx
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,6 +17,20 @@ import (
 	"github.com/projectdiscovery/fastdialer/fastdialer"
 	"golang.org/x/net/proxy"
 )
+
+const defaultMaxConnectHeaderBytes = 10 << 20
+
+type funcDialer struct {
+	dial func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+func (d funcDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+func (d funcDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return d.dial(ctx, network, address)
+}
 
 // Close closes the shared dialer and any cached proxy dialers created for ZTLSGrab.
 func (h *HTTPX) Close() {
@@ -49,25 +65,33 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 		return d, nil
 	}
 
+	var forward proxy.Dialer = proxy.Direct
+	var proxyDial func(ctx context.Context, network, address string) (net.Conn, error)
+	if h.Dialer != nil {
+		proxyDial = h.Dialer.Dial
+		forward = funcDialer{dial: h.Dialer.Dial}
+	}
+
 	var pd proxy.Dialer
 	switch strings.ToLower(proxyURL.Scheme) {
 	case "socks5", "socks5h":
-		pd, err = proxy.FromURL(proxyURL, proxy.Direct)
+		pd, err = proxy.FromURL(proxyURL, forward)
 		if err != nil {
 			return nil, err
 		}
 	case "http", "https":
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig()}
+		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
 	case "":
 		if proxyURL.Host == "" {
 			return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
 		}
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig()}
+		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
 	}
 
 	opts := newFastdialerOptions(h.Options)
+	opts.WithDialerHistory = false
 	opts.ProxyDialer = &pd
 	d, err := fastdialer.NewDialer(opts)
 	if err != nil {
@@ -119,8 +143,10 @@ func (h *HTTPX) proxyForTLSGrab(r *http.Response) (*url.URL, error) {
 
 // httpConnectDialer dials targets through an HTTP or HTTPS proxy with CONNECT.
 type httpConnectDialer struct {
-	proxyURL  *url.URL
-	tlsConfig *tls.Config
+	proxyURL       *url.URL
+	tlsConfig      *tls.Config
+	dialContext    func(ctx context.Context, network, address string) (net.Conn, error)
+	maxHeaderBytes int64
 }
 
 func (d *httpConnectDialer) Dial(network, address string) (net.Conn, error) {
@@ -137,8 +163,12 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		proxyAddress = net.JoinHostPort(d.proxyURL.Hostname(), port)
 	}
 
-	var nd net.Dialer
-	conn, err := nd.DialContext(ctx, "tcp", proxyAddress)
+	dial := d.dialContext
+	if dial == nil {
+		var nd net.Dialer
+		dial = nd.DialContext
+	}
+	conn, err := dial(ctx, "tcp", proxyAddress)
 	if err != nil {
 		return nil, err
 	}
@@ -178,24 +208,34 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		return nil, err
 	}
 
-	br := bufio.NewReader(conn)
+	maxHeaderBytes := d.maxHeaderBytes
+	if maxHeaderBytes <= 0 {
+		maxHeaderBytes = defaultMaxConnectHeaderBytes
+	}
+	br := bufio.NewReader(&io.LimitedReader{R: conn, N: maxHeaderBytes})
 	resp, err := http.ReadResponse(br, connectReq)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
 		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return &bufferedConn{Conn: conn, r: br}, nil
+	if br.Buffered() > 0 {
+		peeked, _ := br.Peek(br.Buffered())
+		buf := append([]byte(nil), peeked...)
+		return &bufferedConn{Conn: conn, r: io.MultiReader(bytes.NewReader(buf), conn)}, nil
+	}
+	return conn, nil
 }
 
 // bufferedConn keeps bytes that were read past the CONNECT response.
 type bufferedConn struct {
 	net.Conn
-	r *bufio.Reader
+	r io.Reader
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
