@@ -806,3 +806,36 @@ func TestEnrichCPEVersionsNoTechnologies(t *testing.T) {
 		t.Fatalf("early-return aliased the input slice; want a copy")
 	}
 }
+
+func TestCPEDetectorExtractPattern(t *testing.T) {
+	d := &CPEDetector{
+		titlePatterns:   make(map[string][]CPEInfo),
+		bodyPatterns:    make(map[string][]CPEInfo),
+		faviconPatterns: make(map[string][]CPEInfo),
+	}
+
+	d.extractPattern(`title=="Admin Panel"`, CPEInfo{Product: "panel", Vendor: "acme"})
+	d.extractPattern(`body=="WordPress Core"`, CPEInfo{Product: "wordpress", Vendor: "wordpress"})
+	d.extractPattern(`icon_hash=="12345"`, CPEInfo{Product: "favapp", Vendor: "acme"})
+	d.extractPattern(`HTTP.TITLE:"Mixed Case"`, CPEInfo{Product: "mixed", Vendor: "acme"})
+	d.extractPattern(`title="title manager"`, CPEInfo{Product: "manager", Vendor: "acme"})
+
+	if got := d.Detect("Admin Panel", "", ""); len(got) != 1 || got[0].Product != "panel" {
+		t.Fatalf("title== detect = %+v, want panel", got)
+	}
+	if got := d.Detect("", "Powered by WordPress Core", ""); len(got) != 1 || got[0].Product != "wordpress" {
+		t.Fatalf("body== detect = %+v, want wordpress", got)
+	}
+	if got := d.Detect("", "", "12345"); len(got) != 1 || got[0].Product != "favapp" {
+		t.Fatalf("icon_hash== detect = %+v, want favapp", got)
+	}
+	if got := d.Detect("Welcome Mixed Case", "", ""); len(got) != 1 || got[0].Product != "mixed" {
+		t.Fatalf("HTTP.TITLE detect = %+v, want mixed", got)
+	}
+	if got := d.Detect("title manager dashboard", "", ""); len(got) != 1 || got[0].Product != "manager" {
+		t.Fatalf("title starting with prefix detect = %+v, want manager", got)
+	}
+	if _, leaked := d.titlePatterns[" manager"]; leaked {
+		t.Fatalf("title prefix was stripped from value: titlePatterns=%v", d.titlePatterns)
+	}
+}

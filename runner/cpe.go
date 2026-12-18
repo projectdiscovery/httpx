@@ -493,18 +493,15 @@ func (d *CPEDetector) extractPattern(query string, info CPEInfo) {
 
 	titlePrefixes := []string{
 		"http.title:",
-		"title=",
 		"title==",
+		"title=",
 		"intitle:",
 		"title:",
-		"title='",
-		`title="`,
 	}
 
 	for _, prefix := range titlePrefixes {
-		if strings.HasPrefix(strings.ToLower(query), strings.ToLower(prefix)) {
-			pattern := extractQuotedValue(strings.TrimPrefix(query, prefix))
-			pattern = strings.TrimPrefix(pattern, prefix[:len(prefix)-1])
+		if strings.HasPrefix(strings.ToLower(query), prefix) {
+			pattern := extractQuotedValue(query[len(prefix):])
 			if pattern != "" {
 				pattern = strings.ToLower(pattern)
 				d.titlePatterns[pattern] = appendUnique(d.titlePatterns[pattern], info)
@@ -515,14 +512,14 @@ func (d *CPEDetector) extractPattern(query string, info CPEInfo) {
 
 	bodyPrefixes := []string{
 		"http.html:",
-		"body=",
 		"body==",
+		"body=",
 		"intext:",
 	}
 
 	for _, prefix := range bodyPrefixes {
-		if strings.HasPrefix(strings.ToLower(query), strings.ToLower(prefix)) {
-			pattern := extractQuotedValue(strings.TrimPrefix(query, prefix))
+		if strings.HasPrefix(strings.ToLower(query), prefix) {
+			pattern := extractQuotedValue(query[len(prefix):])
 			if pattern != "" {
 				pattern = strings.ToLower(pattern)
 				d.bodyPatterns[pattern] = appendUnique(d.bodyPatterns[pattern], info)
@@ -533,13 +530,13 @@ func (d *CPEDetector) extractPattern(query string, info CPEInfo) {
 
 	faviconPrefixes := []string{
 		"http.favicon.hash:",
-		"icon_hash=",
 		"icon_hash==",
+		"icon_hash=",
 	}
 
 	for _, prefix := range faviconPrefixes {
-		if strings.HasPrefix(strings.ToLower(query), strings.ToLower(prefix)) {
-			pattern := extractQuotedValue(strings.TrimPrefix(query, prefix))
+		if strings.HasPrefix(strings.ToLower(query), prefix) {
+			pattern := extractQuotedValue(query[len(prefix):])
 			if pattern != "" {
 				d.faviconPatterns[pattern] = appendUnique(d.faviconPatterns[pattern], info)
 			}

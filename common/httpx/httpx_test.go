@@ -677,6 +677,10 @@ func captureRequestHead(t *testing.T) (string, <-chan string) {
 		head, _, _ := strings.Cut(string(data), "\r\n\r\n")
 		heads <- head
 		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_, _ = io.Copy(io.Discard, conn)
 	}()
 	return ln.Addr().String(), heads
 }

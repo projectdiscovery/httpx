@@ -288,11 +288,15 @@ func metaRefreshURL(content string) string {
 // metaRefreshURLSearch returns what follows the first case-insensitive "url="
 // anywhere in content.
 func metaRefreshURLSearch(content string) string {
-	idx := strings.Index(strings.ToLower(content), "url=")
-	if idx < 0 {
-		return ""
+	for i := 0; i+4 <= len(content); i++ {
+		if (content[i] == 'u' || content[i] == 'U') &&
+			(content[i+1] == 'r' || content[i+1] == 'R') &&
+			(content[i+2] == 'l' || content[i+2] == 'L') &&
+			content[i+3] == '=' {
+			return unquoteRefreshURL(content[i+4:])
+		}
 	}
-	return unquoteRefreshURL(content[idx+4:])
+	return ""
 }
 
 // cutRefreshURLKey strips a leading `url =` (any case, optional whitespace
