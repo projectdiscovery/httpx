@@ -28,6 +28,7 @@ func TestAnalyze_noPlaintextFallbackWithCredentials(t *testing.T) {
 		secretYAML     string
 		expectFallback bool
 		expectHTTPS    bool
+		expectConnect  bool
 	}{
 		{
 			name:           "no credentials falls back to http",
@@ -66,6 +67,19 @@ func TestAnalyze_noPlaintextFallbackWithCredentials(t *testing.T) {
 		{
 			name:           "url userinfo on http port probes http",
 			target:         "user:secret@127.0.0.1:80",
+			expectFallback: true,
+		},
+		{
+			name:           "path on high port tries https first",
+			target:         "127.0.0.1:8443/api",
+			headers:        customheader.CustomHeaders{"Authorization: Bearer secret"},
+			expectFallback: true,
+			expectConnect:  true,
+		},
+		{
+			name:           "query colon port probes http first",
+			target:         "127.0.0.1/path?to=host:8080",
+			headers:        customheader.CustomHeaders{"Authorization: Bearer secret"},
 			expectFallback: true,
 		},
 		{
@@ -187,6 +201,9 @@ static:
 
 			mu.Lock()
 			defer mu.Unlock()
+			if tt.expectConnect {
+				require.NotEmpty(t, connectTargets, "expected https probe first")
+			}
 			if tt.expectHTTPS {
 				require.NotEmpty(t, connectTargets, "expected fallback from http to https")
 				return
@@ -198,6 +215,7 @@ static:
 			}
 			require.Error(t, result.Err)
 			require.Empty(t, plainRequests, "credentials were sent over plain http")
+			require.NotEmpty(t, connectTargets, "expected https probe")
 		})
 	}
 }

@@ -843,4 +843,10 @@ func TestHasHeaderUnsafeMultiline(t *testing.T) {
 		"X-Foo: v\r\nCookie: session=secret": {""},
 	}
 	require.True(t, HasHeader(headers, "Cookie"))
+	headers = map[string][]string{
+		"X-Foo: v\r\nX-Authorization: Bearer secret": {""},
+		"Authorization-Extra: Bearer secret":         {""},
+	}
+	require.False(t, HasHeader(headers, "Authorization"))
+	require.False(t, HasHeader(headers, "Content-Length"))
 }

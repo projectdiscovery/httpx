@@ -839,11 +839,16 @@ func StringBody(s string) io.ReadCloser {
 // line's part before the colon is compared.
 func HasHeader(headers map[string][]string, name string) bool {
 	for key := range headers {
-		for _, line := range strings.Split(key, "\n") {
+		for rest := key; ; {
+			line, next, more := strings.Cut(rest, "\n")
 			line, _, _ = strings.Cut(line, ":")
 			if strings.EqualFold(strings.TrimSpace(line), name) {
 				return true
 			}
+			if !more {
+				break
+			}
+			rest = next
 		}
 	}
 	return false

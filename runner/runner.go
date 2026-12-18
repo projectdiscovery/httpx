@@ -2342,14 +2342,9 @@ func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, 
 	origProtocol := protocol
 	normalizedHost := stringz.NormalizeScheme(target.Host)
 	explicitHTTP := strings.HasPrefix(normalizedHost, httpx.HTTP+"://")
+	explicitHTTPS := strings.HasPrefix(normalizedHost, httpx.HTTPS+"://")
 	if protocol == httpx.HTTPorHTTPS || protocol == httpx.HTTPandHTTPS {
-		schemeTarget := target.Host
-		if !explicitHTTP && !strings.HasPrefix(normalizedHost, httpx.HTTPS+"://") {
-			if parsed, err := r.parseURL(target.Host); err == nil && parsed != nil {
-				schemeTarget = parsed.Host
-			}
-		}
-		protocol = determineMostLikelySchemeOrder(schemeTarget)
+		protocol = determineMostLikelySchemeOrder(target.Host)
 	}
 	retried := false
 	tlsUpgraded := false
@@ -2592,7 +2587,11 @@ retry:
 		splitErr := strings.Split(errString, ":")
 		errString = strings.TrimSpace(splitErr[len(splitErr)-1])
 
-		if !retried && origProtocol == httpx.HTTPorHTTPS && (protocol == httpx.HTTP || explicitHTTP || !hasRequestCredentials(req, URL, authApplied)) {
+		// A path or userinfo can hide an HTTP port from the scheme heuristic, so
+		// check the parsed host before skipping the fallback for credentials.
+		if !retried && origProtocol == httpx.HTTPorHTTPS &&
+			(protocol == httpx.HTTP || explicitHTTP || !hasRequestCredentials(req, URL, authApplied) ||
+				(!explicitHTTPS && URL != nil && determineMostLikelySchemeOrder(URL.Host) == httpx.HTTP)) {
 			// switch protocol and adjust port accordingly
 			if protocol == httpx.HTTPS {
 				protocol = httpx.HTTP
