@@ -215,24 +215,39 @@ func filterNestedValue(value reflect.Value, nested map[string]bool) reflect.Valu
 	}
 }
 
-// filterNestedStruct zeroes the fields of a struct whose Go name or tag
-// matches one of the nested keys.
+// filterNestedStruct zeroes the fields of a struct (including promoted fields
+// of embedded structs) whose Go name or tag matches one of the nested keys.
 func filterNestedStruct(value reflect.Value, nested map[string]bool) {
 	structType := value.Type()
 	for i := 0; i < value.NumField(); i++ {
 		field := structType.Field(i)
-		if !field.IsExported() {
-			continue
-		}
-		matched := false
-		for _, name := range []string{field.Name, tagName(field.Tag.Get("json")), tagName(field.Tag.Get("csv")), tagName(field.Tag.Get("md"))} {
-			if name != "" && nested[strings.ToLower(name)] {
-				matched = true
-				break
+		fieldVal := value.Field(i)
+		if field.IsExported() {
+			matched := false
+			for _, name := range []string{field.Name, tagName(field.Tag.Get("json")), tagName(field.Tag.Get("csv")), tagName(field.Tag.Get("md"))} {
+				if name != "" && nested[strings.ToLower(name)] {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				fieldVal.SetZero()
+				continue
 			}
 		}
-		if matched {
-			value.Field(i).SetZero()
+		if !field.Anonymous {
+			continue
+		}
+		switch fieldVal.Kind() {
+		case reflect.Struct:
+			filterNestedStruct(fieldVal, nested)
+		case reflect.Pointer:
+			if !fieldVal.IsNil() && fieldVal.Elem().Kind() == reflect.Struct && fieldVal.CanSet() {
+				clone := reflect.New(fieldVal.Elem().Type())
+				clone.Elem().Set(fieldVal.Elem())
+				filterNestedStruct(clone.Elem(), nested)
+				fieldVal.Set(clone)
+			}
 		}
 	}
 }
@@ -247,13 +262,18 @@ func tagName(tag string) string {
 	return name
 }
 
-// nestedJSONKey resolves a dotted child naming a field of a struct by its Go
-// name or format tags to the json key that field prints under.
+// nestedJSONKey resolves a dotted child naming a field of a struct (including
+// promoted fields of embedded structs) by its Go name or format tags to the
+// json key that field prints under.
 func nestedJSONKey(fieldType reflect.Type, child string) string {
+	return nestedJSONKeyVisited(fieldType, child, nil)
+}
+
+func nestedJSONKeyVisited(fieldType reflect.Type, child string, visited map[reflect.Type]bool) string {
 	for fieldType.Kind() == reflect.Pointer {
 		fieldType = fieldType.Elem()
 	}
-	if fieldType.Kind() != reflect.Struct {
+	if fieldType.Kind() != reflect.Struct || visited[fieldType] {
 		return ""
 	}
 	for i := 0; i < fieldType.NumField(); i++ {
@@ -269,6 +289,20 @@ func nestedJSONKey(fieldType reflect.Type, child string) string {
 				return jsonKey
 			}
 			return field.Name
+		}
+	}
+	for i := 0; i < fieldType.NumField(); i++ {
+		field := fieldType.Field(i)
+		if !field.Anonymous || strings.Split(field.Tag.Get("json"), ",")[0] != "" {
+			continue
+		}
+		if visited == nil {
+			visited = map[reflect.Type]bool{fieldType: true}
+		} else {
+			visited[fieldType] = true
+		}
+		if key := nestedJSONKeyVisited(field.Type, child, visited); key != "" {
+			return key
 		}
 	}
 	return ""
