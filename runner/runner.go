@@ -621,7 +621,7 @@ func (r *Runner) prepareInputPaths() {
 	if isAbsoluteOrRelativePath && fileutil.FileExists(r.options.RequestURIs) {
 		r.options.requestURIs = fileutilz.LoadFile(r.options.RequestURIs)
 	} else if r.options.RequestURIs != "" {
-		r.options.requestURIs = strings.Split(r.options.RequestURIs, ",")
+		r.options.requestURIs = stringz.SplitByCharAndTrimSpace(r.options.RequestURIs, ",")
 	}
 }
 
