@@ -716,8 +716,11 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		return h.doUnsafeWithOptions(req, unsafeOptions)
 	}
 	last := &lastRedirect{}
-	req.WithContext(context.WithValue(req.Context(), lastRedirectKey{}, last))
-	resp, err = h.client.Do(req)
+	sendReq := *req
+	sendReq.Request = req.Request.WithContext(context.WithValue(req.Context(), lastRedirectKey{}, last))
+	resp, err = h.client.Do(&sendReq)
+	req.Metrics = sendReq.Metrics
+	req.TraceInfo = sendReq.TraceInfo
 	if err != nil && last.resp != nil && req.Context().Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
