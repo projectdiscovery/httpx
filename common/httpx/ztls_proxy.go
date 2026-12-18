@@ -218,7 +218,8 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		_ = conn.Close()
 		return nil, err
 	}
-	_ = resp.Body.Close()
+	// A CONNECT response has no body to drain. Closing the body can wait for
+	// tunnel bytes or consume bytes already read after the headers.
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
 		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)

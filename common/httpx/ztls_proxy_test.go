@@ -269,3 +269,61 @@ func TestHTTPConnectDialerCapsResponseHeaders(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPConnectDialerKeepsTunnelWithBodyFraming(t *testing.T) {
+	payload := "hello"
+	for _, tc := range []struct {
+		name          string
+		header        string
+		waitForTunnel bool
+	}{
+		{name: "content length waits for tunnel", header: "Content-Length: 5\r\n", waitForTunnel: true},
+		{name: "chunked waits for tunnel", header: "Transfer-Encoding: chunked\r\n", waitForTunnel: true},
+		{name: "content length preserves coalesced tunnel", header: "Content-Length: 5\r\n"},
+		{name: "chunked preserves coalesced tunnel", header: "Transfer-Encoding: chunked\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			release := make(chan struct{})
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				_, _ = http.ReadRequest(br)
+				_, _ = c.Write([]byte("HTTP/1.1 200 Connection established\r\n" + tc.header + "\r\n"))
+				if tc.waitForTunnel {
+					<-release
+				}
+				_, _ = c.Write([]byte(payload))
+			}()
+
+			proxyURL, _ := url.Parse("http://" + ln.Addr().String())
+			d := &httpConnectDialer{proxyURL: proxyURL}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			conn, err := d.DialContext(ctx, "tcp", "example.com:443")
+			close(release)
+			if err != nil {
+				t.Fatalf("DialContext: %v", err)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("DialContext waited for the response body: %v", ctx.Err())
+			}
+			defer func() { _ = conn.Close() }()
+			got, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if string(got) != payload {
+				t.Errorf("read %q from tunnel, want %q", got, payload)
+			}
+		})
+	}
+}
