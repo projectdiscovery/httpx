@@ -874,6 +874,7 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 			}
 		}
 		for _, strategy := range h.Options.AuthProvider.LookupURL(parsed.URL) {
+			strategy.Remove(redirectReq)
 			strategy.Apply(redirectReq)
 		}
 		if sameScope {
