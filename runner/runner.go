@@ -239,6 +239,15 @@ func New(options *Options) (*Runner, error) {
 
 	httpxOptions := httpx.DefaultOptions
 	httpxOptions.Trace = options.Trace
+	// A followed redirect is a request too, so it takes a rate-limit slot like
+	// the probe that led to it. The limiter is built further down, so read it
+	// when the redirect happens.
+	httpxOptions.OnRedirect = func(ctx context.Context) error {
+		if runner.ratelimiter == nil {
+			return nil
+		}
+		return runner.ratelimiter.TakeContext(ctx)
+	}
 
 	var np *networkpolicy.NetworkPolicy
 	if options.Networkpolicy != nil {
@@ -621,7 +630,7 @@ func (r *Runner) prepareInputPaths() {
 	if isAbsoluteOrRelativePath && fileutil.FileExists(r.options.RequestURIs) {
 		r.options.requestURIs = fileutilz.LoadFile(r.options.RequestURIs)
 	} else if r.options.RequestURIs != "" {
-		r.options.requestURIs = strings.Split(r.options.RequestURIs, ",")
+		r.options.requestURIs = stringz.SplitByCharAndTrimSpace(r.options.RequestURIs, ",")
 	}
 }
 

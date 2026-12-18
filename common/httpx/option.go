@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -76,6 +77,11 @@ type Options struct {
 	Protocol                  Proto
 	Trace                     bool
 	AuthProvider              authprovider.AuthProvider
+	// OnRedirect is called before each followed redirect is sent, so a caller
+	// that limits its request rate can count the hop as the request it is. It
+	// gets the redirect request's context, and returning an error stops the
+	// redirect.
+	OnRedirect func(ctx context.Context) error
 }
 
 // DefaultOptions contains the default options
