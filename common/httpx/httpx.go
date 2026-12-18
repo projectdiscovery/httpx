@@ -791,9 +791,9 @@ func (h *HTTPX) withRequestDeadline(ctx context.Context) (context.Context, func(
 // keepRedirectResponse keeps the response that redirected to req, so it can be
 // reported if the redirect target cannot be reached. The client closes its
 // body before following, so the body is read first.
-// maxRedirectDrain bounds how much of a redirecting response is read when
-// nothing keeps it.
-const maxRedirectDrain = 1 << 20
+// maxRedirectDrain is how much of a redirecting response is read when nothing
+// keeps it, the same 2KB the client slurps for a body of unknown length.
+const maxRedirectDrain = 2 << 10
 
 // drainRedirectResponse reads and closes the response that redirected req when
 // nothing keeps it, so a slow body cannot hold the send after the slot is taken.
@@ -802,13 +802,17 @@ func (h *HTTPX) drainRedirectResponse(req *http.Request) {
 	if req == nil || req.Response == nil || req.Response.Body == nil || req.Response.Body == http.NoBody {
 		return
 	}
-	limit := int64(maxRedirectDrain)
-	if size := int64(h.Options.MaxResponseBodySizeToRead); size > 0 && size < limit {
-		limit = size
+	resp := req.Response
+	// The client closes a body it knows to be large instead of reading it, and a
+	// stalled one would otherwise hold the send until the probe deadline.
+	if resp.ContentLength > maxRedirectDrain {
+		_ = resp.Body.Close()
+		resp.Body = http.NoBody
+		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(req.Response.Body, limit))
-	_ = req.Response.Body.Close()
-	req.Response.Body = http.NoBody
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRedirectDrain))
+	_ = resp.Body.Close()
+	resp.Body = http.NoBody
 }
 
 func (h *HTTPX) keepRedirectResponse(req *http.Request) {

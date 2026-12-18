@@ -515,3 +515,77 @@ func TestGzipRetryKeepsTheCallerContext(t *testing.T) {
 	require.Nil(t, resp)
 	require.EqualValues(t, 3, calls.Load(), "the gzip retry and the redirect both have to be sent")
 }
+
+// stalledBody blocks until the test releases it, the way a redirect body that
+// never arrives does.
+type stalledBody struct {
+	release chan struct{}
+	closed  atomic.Bool
+}
+
+func (b *stalledBody) Read([]byte) (int, error) {
+	<-b.release
+	return 0, io.EOF
+}
+
+func (b *stalledBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+// A redirect body the probe does not need and the client would skip for its
+// size has to be closed, not read, or a stalled one holds the probe until its
+// deadline and the redirect destination is never reached.
+func TestProbeRedirectDoesNotWaitForALargeBody(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol string
+	}{
+		{"h2c", HTTP},
+		{"direct https", HTTPS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.RetryMax = 0
+			options.Timeout = 5 * time.Second
+			options.FollowRedirects = true
+			options.MaxRedirects = 10
+
+			body := &stalledBody{release: make(chan struct{})}
+			defer close(body.release)
+
+			var closedAtSlot atomic.Bool
+			options.OnRedirect = func(context.Context) error {
+				closedAtSlot.Store(body.closed.Load())
+				return nil
+			}
+
+			ht, err := New(&options)
+			require.NoError(t, err)
+
+			var requests atomic.Int32
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if requests.Add(1) == 1 {
+					resp := testResponse(req, http.StatusFound, "/next", "", "HTTP/1.1")
+					resp.Body = body
+					resp.ContentLength = 1 << 20
+					return resp, nil
+				}
+				if tc.protocol == HTTP {
+					return testResponse(req, http.StatusSwitchingProtocols, "", "", "HTTP/1.1"), nil
+				}
+				return testResponse(req, http.StatusOK, "", "", "HTTP/2.0"), nil
+			})
+			ht.client.HTTPClient.Transport = transport
+			ht.client2.Transport = transport
+
+			start := time.Now()
+			ok := ht.SupportHTTP2(tc.protocol, http.MethodGet, "http://example.invalid/start")
+			require.True(t, ok, "the redirect destination has to be reached")
+			require.Less(t, time.Since(start), 2*time.Second, "a large redirect body must not be read")
+			require.True(t, closedAtSlot.Load(), "the body is closed before the slot is taken")
+			require.EqualValues(t, 2, requests.Load())
+		})
+	}
+}
