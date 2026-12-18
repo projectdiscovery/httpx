@@ -2462,6 +2462,10 @@ retry:
 		case policySendOtherScheme:
 			gologger.Debug().Msgf("Network policy denies %s for %s, trying %s\n", protocol, URL.Hostname(), chosen)
 			protocol, URL.Scheme = chosen, chosen
+			// The other scheme is the one the policy denies, so the sequential
+			// fallback must not send it: it would replay a request that changes
+			// state, on a scheme that is not allowed anyway.
+			retried = true
 		case policySkipAttempt:
 			gologger.Debug().Msgf("Network policy denies %s for %s, this attempt is skipped\n", protocol, URL.Hostname())
 			return Result{Input: origInput}
