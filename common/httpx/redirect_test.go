@@ -502,6 +502,38 @@ func TestUnsafeRedirect_CustomCookieRestoredAfterSecretRemoval(t *testing.T) {
 	require.Equal(t, []string{"session=from-secret"}, next.Values("Cookie"))
 }
 
+func TestUnsafeRedirect_RawCustomCookieRestoredAfterSecretRemoval(t *testing.T) {
+	mockAuth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			"a.example": {
+				authx.NewCookiesAuthStrategy(&authx.Secret{
+					Cookies: []authx.Cookie{{Key: "session", Value: "secret"}},
+				}),
+			},
+		},
+	}
+	options := DefaultOptions
+	options.AuthProvider = mockAuth
+	options.CustomHeaders = map[string][]string{"Cookie: session=custom": {""}}
+	options.parseCustomCookies()
+	require.Len(t, options.customCookies, 1)
+	h := &HTTPX{Options: &options}
+	headers := http.Header{"Cookie: session=custom": {""}}
+	prevA, err := urlutil.ParseURL("http://a.example/one", true)
+	require.NoError(t, err)
+
+	next, _ := h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
+	require.Equal(t, []string{"session=custom"}, next.Values("Cookie"))
+
+	mockAuth.strategies["sub.a.example"] = []authx.AuthStrategy{
+		authx.NewCookiesAuthStrategy(&authx.Secret{
+			Cookies: []authx.Cookie{{Key: "session", Value: "dest"}},
+		}),
+	}
+	next, _ = h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
+	require.Equal(t, []string{"session=dest"}, next.Values("Cookie"))
+}
+
 func TestUnsafeRedirect_DestinationCookieReplacesCustom(t *testing.T) {
 	mockAuth := &mockAuthProvider{
 		strategies: map[string][]authx.AuthStrategy{
