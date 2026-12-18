@@ -2340,6 +2340,7 @@ func pinnedKey(key, ip string) string {
 func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, method string, input targetLine, scanopts *ScanOptions) Result {
 	origInput := input.key()
 	origProtocol := protocol
+	explicitHTTP := strings.HasPrefix(stringz.NormalizeScheme(target.Host), httpx.HTTP+"://")
 	if protocol == httpx.HTTPorHTTPS || protocol == httpx.HTTPandHTTPS {
 		protocol = determineMostLikelySchemeOrder(target.Host)
 	}
@@ -2413,8 +2414,10 @@ retry:
 	// Apply auth strategies if auth provider is configured
 	var queryAuthParams []authx.KV
 	var authHeaders []string
+	var authApplied bool
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
+			authApplied = true
 			before := req.Header.Clone()
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
@@ -2582,7 +2585,7 @@ retry:
 		splitErr := strings.Split(errString, ":")
 		errString = strings.TrimSpace(splitErr[len(splitErr)-1])
 
-		if !retried && origProtocol == httpx.HTTPorHTTPS {
+		if !retried && origProtocol == httpx.HTTPorHTTPS && (protocol == httpx.HTTP || explicitHTTP || !hasRequestCredentials(req, URL, authApplied)) {
 			// switch protocol and adjust port accordingly
 			if protocol == httpx.HTTPS {
 				protocol = httpx.HTTP
@@ -3730,4 +3733,20 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 		out += "#" + fragment
 	}
 	return out
+}
+
+func hasRequestCredentials(req *retryablehttp.Request, u *urlutil.URL, authApplied bool) bool {
+	if authApplied {
+		return true
+	}
+	if u != nil && u.URL != nil && u.User != nil {
+		return true
+	}
+	if req == nil || req.Request == nil {
+		return false
+	}
+	if req.Request.URL != nil && req.Request.URL.User != nil {
+		return true
+	}
+	return httpx.HasHeader(req.Header, "Authorization") || httpx.HasHeader(req.Header, "Cookie")
 }
