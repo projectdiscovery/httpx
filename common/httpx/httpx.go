@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/microcosm-cc/bluemonday"
@@ -44,7 +45,12 @@ type HTTPX struct {
 	CustomHeaders map[string][]string
 	cdn           *cdncheck.Client
 	Dialer        *fastdialer.Dialer
-	NetworkPolicy *networkpolicy.NetworkPolicy
+
+	// ztlsProxyDialers caches dialers that reach targets through a proxy,
+	// used by ZTLSGrab so that the TLS grab follows the proxy of the request.
+	ztlsProxyMu      sync.Mutex
+	ztlsProxyDialers map[string]*fastdialer.Dialer
+	NetworkPolicy    *networkpolicy.NetworkPolicy
 }
 
 // New httpx instance
