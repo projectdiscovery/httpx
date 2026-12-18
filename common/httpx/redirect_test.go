@@ -531,3 +531,26 @@ func TestUnsafeRedirect_DestinationCookieReplacesCustom(t *testing.T) {
 	require.Equal(t, []string{"dest"}, values["session"])
 	require.Equal(t, []string{"dark"}, values["theme"])
 }
+
+func TestUnsafeRedirect_CustomAuthorizationKeptOnReturn(t *testing.T) {
+	mockAuth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			"b.example": {
+				authx.NewBasicAuthStrategy(&authx.Secret{Username: "user", Password: "pass"}),
+			},
+		},
+	}
+	options := DefaultOptions
+	options.AuthProvider = mockAuth
+	options.CustomHeaders = map[string][]string{"Authorization": {"Bearer custom"}}
+	options.parseCustomCookies()
+	h := &HTTPX{Options: &options}
+	headers := http.Header{"Authorization": {"Bearer custom"}}
+	prevA, err := urlutil.ParseURL("http://a.example/one", true)
+	require.NoError(t, err)
+	prevB, err := urlutil.ParseURL("http://b.example/two", true)
+	require.NoError(t, err)
+
+	next, _ := h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL, prevB.URL}, "http://a.example/three")
+	require.Equal(t, []string{"Bearer custom"}, next.Values("Authorization"))
+}

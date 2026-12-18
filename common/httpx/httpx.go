@@ -868,8 +868,11 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 	}
 	if h.Options.AuthProvider != nil {
 		redirectReq := &http.Request{URL: parsed.URL, Header: nextHeaders}
-		for _, prevURL := range previousURLs {
-			for _, strategy := range h.Options.AuthProvider.LookupURL(prevURL) {
+		// The hop headers come from the original request, so only strategies
+		// that matched the initial URL can have left values in them. Removing
+		// later hops' strategies would delete custom headers they never set.
+		if len(previousURLs) > 0 {
+			for _, strategy := range h.Options.AuthProvider.LookupURL(previousURLs[0]) {
 				strategy.Remove(redirectReq)
 			}
 		}
