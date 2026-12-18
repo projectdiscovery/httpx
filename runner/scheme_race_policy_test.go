@@ -125,3 +125,132 @@ func TestProbeSchemesDoesNotSendADeniedPortlessAlternate(t *testing.T) {
 		require.NotContains(t, request, "http://example.invalid/", "the denied alternate reached the proxy")
 	}
 }
+
+// An anchored allow rule matches the bare host, so the hostname has to be
+// validated as it is and the effective port checked separately.
+func TestEndpointAllowedKeepsAnchoredAllowRules(t *testing.T) {
+	np, err := networkpolicy.New(networkpolicy.Options{
+		AllowList:    []string{`^example\.com$`},
+		DenyPortList: []int{80},
+	})
+	require.NoError(t, err)
+
+	parse := func(raw string) *urlutil.URL {
+		u, err := urlutil.ParseURL(raw, false)
+		require.NoError(t, err)
+		return u
+	}
+	r := &Runner{hp: &httpx.HTTPX{Options: &httpx.Options{NetworkPolicy: np}, NetworkPolicy: np}}
+
+	require.True(t, r.endpointAllowed(parse("https://example.com")),
+		"an anchored allow rule has to keep matching the bare host")
+	require.False(t, r.endpointAllowed(parse("http://example.com")),
+		"the effective port is still checked on its own")
+	require.False(t, r.endpointAllowed(parse("https://other.example.org")),
+		"the allow rule still decides which host is reachable")
+}
+
+// decidePolicy is the whole policy decision for one attempt: send, send on the
+// other scheme, skip this attempt, or block the input.
+func TestDecidePolicy(t *testing.T) {
+	deny80, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{80}})
+	require.NoError(t, err)
+	deny443, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{443}})
+	require.NoError(t, err)
+	denyBoth, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{80, 443}})
+	require.NoError(t, err)
+
+	parse := func(raw string) *urlutil.URL {
+		u, err := urlutil.ParseURL(raw, false)
+		require.NoError(t, err)
+		return u
+	}
+
+	for _, tc := range []struct {
+		name        string
+		policy      *networkpolicy.NetworkPolicy
+		protocol    string
+		inputScheme string
+		guessed     bool
+		url         string
+		wantScheme  string
+		want        policyDecision
+	}{
+		{"allowed endpoint is sent", deny80, httpx.HTTPS, "", true, "https://example.com", httpx.HTTPS, policySend},
+		{"guessed scheme denied falls back to the other", deny443, httpx.HTTPS, "", true, "https://example.com", httpx.HTTP, policySendOtherScheme},
+		{"guessed plaintext denied falls back to https", deny80, httpx.HTTP, "", true, "http://example.com", httpx.HTTPS, policySendOtherScheme},
+		{"input that named the denied scheme is blocked", deny443, httpx.HTTPS, httpx.HTTPS, false, "https://example.com", httpx.HTTPS, policyBlockInput},
+		{"a probe attempt on the denied scheme is skipped", deny443, httpx.HTTPS, httpx.HTTP, false, "https://example.com", httpx.HTTPS, policySkipAttempt},
+		{"nothing allowed blocks the input", denyBoth, httpx.HTTPS, "", true, "https://example.com", httpx.HTTPS, policyBlockInput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{hp: &httpx.HTTPX{Options: &httpx.Options{NetworkPolicy: tc.policy}, NetworkPolicy: tc.policy}}
+			scheme, decision := r.decidePolicy(tc.protocol, tc.inputScheme, tc.guessed, parse(tc.url))
+			require.Equal(t, tc.want, decision)
+			require.Equal(t, tc.wantScheme, scheme)
+		})
+	}
+}
+
+// A bare host whose guessed scheme is denied has to be tried on the scheme the
+// policy allows, and an input that names the denied scheme has to be blocked.
+func TestDeniedSchemeFallsBackToTheAllowedOne(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.String())
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	requests := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+
+	// Port 443 is denied, so the guessed https attempt cannot be sent and the
+	// plaintext one is what the input gets.
+	_, _ = scanTargetsWith(t, []string{"example.invalid"}, 2, func(o *Options) {
+		o.Proxy = proxy.URL
+		o.Exclude = []string{"443"}
+	})
+	for _, request := range requests() {
+		require.NotContains(t, request, "CONNECT", "the denied https attempt was sent")
+	}
+	require.NotEmpty(t, requests(), "the allowed plaintext attempt has to be sent")
+
+	mu.Lock()
+	seen = nil
+	mu.Unlock()
+
+	mu.Lock()
+	seen = nil
+	mu.Unlock()
+
+	// -probe sends the same input on both schemes. The denied https attempt is
+	// skipped and the allowed plaintext one still reports, which is the case a
+	// bare 127.0.0.1 with -exclude 443 covers.
+	_, _ = scanTargetsWith(t, []string{"example.invalid"}, 2, func(o *Options) {
+		o.Proxy = proxy.URL
+		o.Exclude = []string{"443"}
+		o.NoFallback = true
+	})
+	for _, request := range requests() {
+		require.NotContains(t, request, "CONNECT", "the denied https attempt was sent")
+	}
+	require.NotEmpty(t, requests(), "the allowed plaintext attempt has to be sent")
+
+	mu.Lock()
+	seen = nil
+	mu.Unlock()
+
+	// The input names https, which the policy denies: nothing may be sent.
+	_, _ = scanTargetsWith(t, []string{"https://example.invalid"}, 2, func(o *Options) {
+		o.Proxy = proxy.URL
+		o.Exclude = []string{"443"}
+	})
+	require.Empty(t, requests(), "an input whose own scheme is denied must not be sent")
+}
