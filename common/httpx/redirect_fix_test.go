@@ -42,6 +42,72 @@ func testResponse(req *http.Request, status int, location, body, proto string) *
 	}
 }
 
+// A request that timed out can be sent again with a fresh deadline.
+func TestDoReusedRequestAfterTimeoutGetsFreshDeadline(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = 50 * time.Millisecond
+	options.ClientTimeout = 500 * time.Millisecond
+	options.FollowRedirects = true
+	options.MaxRedirects = 10
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	var calls atomic.Int32
+	ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return testResponse(req, http.StatusOK, "", "ok", "HTTP/1.1"), nil
+	})
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.invalid/start", nil)
+	require.NoError(t, err)
+	_, err = ht.Do(req, UnsafeOptions{})
+	require.Error(t, err)
+
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.EqualValues(t, 2, calls.Load())
+}
+
+// A redirect target that times out returns the saved redirecting response.
+func TestRedirectTargetTimeoutReturnsSavedResponse(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = 50 * time.Millisecond
+	options.ClientTimeout = 300 * time.Millisecond
+	options.FollowRedirects = true
+	options.MaxRedirects = 10
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	var calls atomic.Int32
+	ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return testResponse(req, http.StatusFound, "/next", "moved", "HTTP/1.1"), nil
+		}
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://example.invalid/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "moved", string(resp.Data))
+	require.EqualValues(t, 2, calls.Load())
+}
+
 // A zero timeout means no timeout, even when redirect headroom is configured.
 func TestNewKeepsZeroTimeoutUnlimited(t *testing.T) {
 	options := DefaultOptions

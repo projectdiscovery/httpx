@@ -451,18 +451,19 @@ func newFastdialerOptions(options *Options) fastdialer.Options {
 // Do http request
 func (h *HTTPX) Do(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*Response, error) {
 	timeStart := time.Now()
+	// Every send replaces the request's context with an internal deadline, and a
+	// deadline that has been stopped reports no error. Keep the context this call
+	// was given: the gzip retry starts from it, and it is the one that says
+	// whether the caller gave up.
+	callerCtx := req.Context()
 	defer func() {
 		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
 			deadline.stop()
 		}
+		req.WithContext(callerCtx)
 	}()
 
 	var gzipRetry bool
-	// Every send replaces the request's context with an internal deadline, and a
-	// deadline that has been stopped reports no error. Keep the context this call
-	// was given so the gzip retry below starts from it rather than from the
-	// stopped deadline, which would hide a caller that has since cancelled.
-	callerCtx := req.Context()
 get_response:
 	httpresp, err := h.getResponse(req, unsafeOptions, callerCtx)
 	if httpresp == nil && err != nil {
@@ -692,7 +693,10 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		release()
 		return nil, last.err
 	}
-	if err != nil && last.resp != nil && caller.Err() == nil && req.Context().Err() == nil {
+	// A redirect target that failed still leaves the redirecting response to
+	// report, unless the caller itself gave up: the internal deadline expiring is
+	// a timeout to fall back from, a cancelled caller is not.
+	if err != nil && last.resp != nil && caller.Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
 		release()
