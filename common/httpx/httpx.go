@@ -771,6 +771,13 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	if headers != nil {
 		headers = headers.Clone()
 	}
+	initialHost := ""
+	if initialURL, parseErr := urlutil.ParseURL(targetURL, true); parseErr == nil {
+		initialHost = initialURL.Hostname()
+		if initialHost == "" {
+			initialHost = initialURL.Host
+		}
+	}
 	opts := *rawhttp.DefaultOptions
 	opts.Timeout = h.Options.Timeout
 	callerFastDialer := opts.FastDialer
@@ -787,13 +794,18 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	opts.FollowHostRedirects = false
 
 	currentURL := targetURL
+	hopHeaders := headers.Clone()
+	if hopHeaders == nil {
+		hopHeaders = http.Header{}
+	}
+	var previousURLs []*url.URL
 	for hops := 0; ; hops++ {
 		if callerFastDialer == nil && isHTTPSURL(currentURL) {
 			opts.FastDialer = h.getUnsafeDialer()
 		} else {
 			opts.FastDialer = callerFastDialer
 		}
-		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, headers, body, &opts)
+		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
 		if err != nil {
 			return nil, err
 		}
@@ -825,7 +837,120 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 				return nil, err
 			}
 		}
+		if currentParsed, parseErr := urlutil.ParseURL(currentURL, true); parseErr == nil {
+			previousURLs = append(previousURLs, currentParsed.URL)
+		}
+		hopHeaders, nextURL = h.unsafeRedirectHeaders(headers, initialHost, previousURLs, nextURL)
 		currentURL = nextURL
+	}
+}
+
+// unsafeRedirectHeaders builds the headers for the next redirect hop and
+// returns the URL to request. Custom headers leave the initial host scope on a
+// redirect to another host, and secret-file strategies follow the next URL.
+func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, previousURLs []*url.URL, nextURL string) (http.Header, string) {
+	nextHeaders := headers.Clone()
+	if nextHeaders == nil {
+		nextHeaders = http.Header{}
+	}
+	parsed, err := urlutil.ParseURL(nextURL, true)
+	if err != nil {
+		return nextHeaders, nextURL
+	}
+	nextHost := parsed.Hostname()
+	if nextHost == "" {
+		nextHost = parsed.Host
+	}
+	sameScope := isSameHostOrSubdomain(nextHost, initialHost)
+	if !sameScope {
+		deleteUnsafeHeader(nextHeaders, "Cookie")
+		deleteUnsafeHeader(nextHeaders, "Authorization")
+	}
+	if h.Options.AuthProvider != nil {
+		mergeUnsafeCookieHeaders(nextHeaders)
+		redirectReq := &http.Request{URL: parsed.URL, Header: nextHeaders}
+		// The hop headers come from the original request, so only strategies
+		// that matched the initial URL can have left values in them. Removing
+		// later hops' strategies would delete custom headers they never set.
+		if len(previousURLs) > 0 {
+			for _, strategy := range h.Options.AuthProvider.LookupURL(previousURLs[0]) {
+				strategy.Remove(redirectReq)
+			}
+		}
+		for _, strategy := range h.Options.AuthProvider.LookupURL(parsed.URL) {
+			strategy.Remove(redirectReq)
+			strategy.Apply(redirectReq)
+		}
+		dropRawHeaderDuplicates(redirectReq.Header, "Authorization")
+		dropRawHeaderDuplicates(redirectReq.Header, "Cookie")
+		if sameScope {
+			h.setCustomCookies(redirectReq)
+		}
+		nextURL = redirectReq.URL.String()
+	}
+	return nextHeaders, nextURL
+}
+
+// deleteUnsafeHeader removes name in any case, including the raw "Name: value"
+// keys that unsafe mode keeps for -H lines.
+func deleteUnsafeHeader(headers http.Header, name string) {
+	for key := range headers {
+		headerName, _, _ := strings.Cut(key, ":")
+		if strings.EqualFold(strings.TrimSpace(headerName), name) {
+			delete(headers, key)
+		}
+	}
+}
+
+// mergeUnsafeCookieHeaders moves raw "Cookie: ..." keys into the canonical
+// Cookie header so strategies can remove and replace cookies by name.
+func mergeUnsafeCookieHeaders(headers http.Header) {
+	var lines []string
+	found := false
+	for key, values := range headers {
+		name, rest, hasColon := strings.Cut(key, ":")
+		if !strings.EqualFold(strings.TrimSpace(name), "Cookie") {
+			continue
+		}
+		found = true
+		delete(headers, key)
+		if hasColon {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				lines = append(lines, rest)
+			}
+		}
+		for _, value := range values {
+			if value = strings.TrimSpace(value); value != "" {
+				lines = append(lines, value)
+			}
+		}
+	}
+	if !found {
+		return
+	}
+	if len(lines) > 0 {
+		headers.Set("Cookie", strings.Join(lines, "; "))
+	}
+}
+
+// dropRawHeaderDuplicates removes raw "Name: value" keys when name is also
+// present as a regular header entry.
+func dropRawHeaderDuplicates(headers http.Header, name string) {
+	hasRegular := false
+	for key := range headers {
+		if !strings.Contains(key, ":") && strings.EqualFold(key, name) {
+			hasRegular = true
+			break
+		}
+	}
+	if !hasRegular {
+		return
+	}
+	for key := range headers {
+		headerName, _, hasColon := strings.Cut(key, ":")
+		if hasColon && strings.EqualFold(strings.TrimSpace(headerName), name) {
+			delete(headers, key)
+		}
 	}
 }
 

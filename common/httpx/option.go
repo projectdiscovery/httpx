@@ -106,11 +106,23 @@ var DefaultOptions = Options{
 }
 
 func (options *Options) parseCustomCookies() {
-	// parse and fill the custom field across all case-variant Cookie headers
+	// parse and fill the custom field across all case-variant Cookie headers,
+	// including the raw "Cookie: ..." keys unsafe mode uses for -H lines
 	var rawCookies []string
-	for k, v := range options.CustomHeaders {
-		if strings.EqualFold(k, "cookie") {
-			rawCookies = append(rawCookies, v...)
+	for k, values := range options.CustomHeaders {
+		name, rest, hasColon := strings.Cut(k, ":")
+		if !strings.EqualFold(strings.TrimSpace(name), "cookie") {
+			continue
+		}
+		if hasColon {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				rawCookies = append(rawCookies, rest)
+			}
+		}
+		for _, value := range values {
+			if value = strings.TrimSpace(value); value != "" {
+				rawCookies = append(rawCookies, value)
+			}
 		}
 	}
 	if len(rawCookies) == 0 {
