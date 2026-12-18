@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -486,9 +489,8 @@ get_response:
 	// 304 - Not Modified => no body the response terminates with latest header newline
 	shouldSkipBodyRead := generic.EqualsAny(httpresp.StatusCode, http.StatusSwitchingProtocols, http.StatusNotModified)
 
-	// the body is capped before dumping the response to avoid loading unbounded
-	// bodies (or infinite streams) in memory
-	bodyTruncated := h.Options.MaxResponseBodySizeToRead > 0 && httpresp.ContentLength > h.Options.MaxResponseBodySizeToRead
+	// the body is capped before reading it to avoid loading unbounded bodies
+	// (or infinite streams) in memory
 	if h.Options.MaxResponseBodySizeToRead > 0 {
 		origBody := httpresp.Body
 		httpresp.Body = &readCloser{
@@ -505,32 +507,32 @@ get_response:
 				_ = httpresp.Body.Close()
 			}()
 		}
-	} else if shouldSkipBodyRead {
+	} else {
 		defer func() {
 			_ = httpresp.Body.Close()
 		}()
 	}
 
-	// httputil.DumpResponse does not handle websockets
-	headers, rawResp, err := pdhttputil.DumpResponseHeadersAndRaw(httpresp)
+	// The headers are dumped on their own and the raw response is assembled
+	// from them and the body read below: that is the form the full-response
+	// dump produced anyway, as it wrote the headers and then the body. Reading
+	// the body once instead of once per dump keeps a response to a single copy
+	// of it, where the full dump made two more.
+	headers, err := dumpResponseHeaders(httpresp)
 	if err != nil {
 		if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
 			shouldIgnoreErrors = true
 			shouldIgnoreBodyErrors = true
 		}
-
-		// Serializing a response whose body was capped fails with "ContentLength=x with
-		// Body length y", although headers and the truncated body are dumped correctly.
-		// An intentional truncation must not turn a valid response into a failed one.
-		if bodyTruncated && stringsutil.ContainsAny(err.Error(), "with Body length") {
-			shouldIgnoreErrors = true
-		}
-
 		// Edge case - some servers respond with gzip encoding header but uncompressed body, in this case the standard library configures the reader as gzip, triggering an error when read.
 		// The bytes slice is not accessible because of abstraction, therefore we need to perform the request again tampering the Accept-Encoding header
 		if !gzipRetry && strings.Contains(err.Error(), "gzip: invalid header") {
 			gzipRetry = true
 			req.Header.Set("Accept-Encoding", "identity")
+			_ = httpresp.Body.Close()
+			// The retry is a send of its own: it starts from the context this
+			// call was given, not from the stopped deadline the first send
+			// left on the request.
 			req.WithContext(callerCtx)
 			goto get_response
 		}
@@ -538,16 +540,66 @@ get_response:
 			return nil, err
 		}
 	}
-	resp.Raw = string(rawResp)
-	resp.RawHeaders = string(headers)
 	var respbody []byte
 	if !shouldSkipBodyRead {
-		var err error
-		respbody, err = io.ReadAll(io.LimitReader(httpresp.Body, h.Options.MaxResponseBodySizeToRead))
-		if err != nil && !shouldIgnoreBodyErrors {
-			return nil, err
+		respbody, err = readResponseBody(httpresp.Body, bodySizeHint(req.Method, httpresp.ContentLength), h.Options.MaxResponseBodySizeToRead)
+		// A body short of an advertised Content-Length is not a response: the
+		// dump failed it with "ContentLength=x with Body length y" and the
+		// response was not reported. A body the configured cap cut is the one
+		// exception, and a HEAD response announces the length of a body it never
+		// sends. The check runs on a clean read too, because rawhttp reads through
+		// a LimitReader, so a body that ends early there reads as EOF rather than
+		// as the error the standard library reports.
+		bodyCapped := h.Options.MaxResponseBodySizeToRead > 0 &&
+			(int64(len(respbody)) >= h.Options.MaxResponseBodySizeToRead ||
+				httpresp.ContentLength > h.Options.MaxResponseBodySizeToRead)
+		shortOfAdvertisedLength := httpresp.ContentLength > 0 &&
+			int64(len(respbody)) < httpresp.ContentLength && !bodyCapped &&
+			req.Method != http.MethodHead
+		if err != nil {
+			if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
+				shouldIgnoreErrors = true
+				shouldIgnoreBodyErrors = true
+			}
+
+			// Edge case - some servers respond with gzip encoding header but uncompressed body, in this case the standard library configures the reader as gzip, triggering an error when read.
+			// The bytes slice is not accessible because of abstraction, therefore we need to perform the request again tampering the Accept-Encoding header
+			if !gzipRetry && strings.Contains(err.Error(), "gzip: invalid header") {
+				gzipRetry = true
+				req.Header.Set("Accept-Encoding", "identity")
+				_ = httpresp.Body.Close()
+				goto get_response
+			}
+			// A body that ends before its framing does, such as a chunked one
+			// closed before the last chunk or one cut by the client timeout,
+			// still carries everything the server sent. The full dump kept those
+			// bytes and the response with them, and a body read that stops at
+			// -timeout is what an SSE stream or a slow download looks like.
+			if len(respbody) > 0 && !shortOfAdvertisedLength {
+				gologger.Debug().Msgf("Read %d bytes of a response that ended early: %s\n", len(respbody), err)
+				err = nil
+			}
+			if err != nil && !shouldIgnoreBodyErrors {
+				return nil, err
+			}
+		}
+		if err == nil && shortOfAdvertisedLength {
+			return nil, fmt.Errorf("ContentLength=%d with Body length %d", httpresp.ContentLength, len(respbody))
 		}
 	}
+	resp.RawHeaders = string(headers)
+	// a response that carries no body section, a HEAD one above all, is its
+	// headers alone: the dump wrote no framing for it, and chunk framing added
+	// to it would be bytes the server never sent
+	noBodySection := shouldSkipBodyRead || req.Method == http.MethodHead
+	chunked := isChunked(httpresp) && !noBodySection
+	rawHeaders := headers
+	if chunked {
+		// reading the body adds the trailers it did not declare, and the dump
+		// named all of them in the header section it wrote after the read
+		rawHeaders = withTrailerDeclaration(headers, httpresp.Trailer)
+	}
+	resp.Raw = buildRawResponse(rawHeaders, respbody, chunked, httpresp.Trailer)
 
 	closeErr := httpresp.Body.Close()
 	if closeErr != nil && !shouldIgnoreBodyErrors {
@@ -634,6 +686,136 @@ get_response:
 	resp.Duration = time.Since(timeStart)
 
 	return &resp, nil
+}
+
+// maxPreallocSize bounds the buffer a response body reserves up front from the
+// length the server advertised: a server that advertises a huge body can still
+// make the client reserve this much before it sends a byte, so it is kept to a
+// size that covers typical pages. A larger body grows the buffer as it arrives.
+const maxPreallocSize = 1 << 20
+
+// dumpResponseHeaders returns the status line and headers of resp, in the form
+// a raw response dump starts with.
+func dumpResponseHeaders(resp *http.Response) ([]byte, error) {
+	// httputil.DumpResponse does not handle websockets and informational
+	// responses, which keep the plain form the full-response dump gave them.
+	if resp.StatusCode >= http.StatusContinue && resp.StatusCode <= http.StatusEarlyHints {
+		var raw strings.Builder
+		raw.WriteString(resp.Status + "\n")
+		for h, v := range resp.Header {
+			fmt.Fprintf(&raw, "%s: %s\n", h, v)
+		}
+		return []byte(raw.String()), nil
+	}
+	return httputil.DumpResponse(resp, false)
+}
+
+// bodySizeHint returns the length to reserve for the body of a response, which
+// is the advertised one except for a HEAD response: it carries no body, so
+// reserving the announced length would hold it for nothing.
+func bodySizeHint(method string, contentLength int64) int64 {
+	if method == http.MethodHead {
+		return 0
+	}
+	return contentLength
+}
+
+// readResponseBody reads body into a buffer reserved from the advertised length
+// when there is one: bytes.Buffer.ReadFrom doubles the buffer as it grows, so a
+// body of a known length costs up to twice its size without it. maxSize is the
+// cap the caller applies to the reader, and only limits what is reserved here.
+func readResponseBody(body io.Reader, size, maxSize int64) ([]byte, error) {
+	if maxSize > 0 && size > maxSize {
+		size = maxSize
+	}
+	if size > maxPreallocSize {
+		size = maxPreallocSize
+	}
+	var buf bytes.Buffer
+	if size > 0 {
+		// the extra MinRead keeps ReadFrom from growing the buffer again for
+		// the first read it does
+		buf.Grow(int(size) + bytes.MinRead)
+	}
+	_, err := buf.ReadFrom(body)
+	return buf.Bytes(), err
+}
+
+// isChunked reports whether resp announced chunked framing, which its raw dump
+// has to keep: the headers say chunked, so the body that follows is framed that
+// way rather than appended as plain bytes.
+func isChunked(resp *http.Response) bool {
+	return slices.Contains(resp.TransferEncoding, "chunked")
+}
+
+// buildRawResponse assembles the response as it was received: the dumped headers
+// followed by the body, the bytes the full-response dump wrote, the trailer
+// values after the last chunk of a chunked one.
+func buildRawResponse(headers, body []byte, chunked bool, trailer http.Header) string {
+	var raw strings.Builder
+	raw.Grow(len(headers) + len(body) + chunkOverhead(len(body)))
+	raw.Write(headers)
+	if !chunked {
+		raw.Write(body)
+		return raw.String()
+	}
+	// the dump rewound the body into a bytes.Reader, which writes itself to the
+	// chunked writer in one call: the body is a single payload chunk, so a match
+	// that spans a chunk boundary still sees it whole
+	if len(body) > 0 {
+		raw.WriteString(strconv.FormatInt(int64(len(body)), 16))
+		raw.WriteString("\r\n")
+		raw.Write(body)
+		raw.WriteString("\r\n")
+	}
+	raw.WriteString("0\r\n")
+	// the trailer values follow the last chunk, where the dump wrote them
+	keys := slices.Sorted(maps.Keys(trailer))
+	for _, key := range keys {
+		for _, value := range trailer[key] {
+			raw.WriteString(key)
+			raw.WriteString(": ")
+			raw.WriteString(value)
+			raw.WriteString("\r\n")
+		}
+	}
+	raw.WriteString("\r\n")
+	return raw.String()
+}
+
+// chunkOverhead is an upper bound on the framing chunked adds to a body of size
+// bytes: its size line, the terminator around it and the last chunk.
+func chunkOverhead(size int) int {
+	return len(strconv.FormatInt(int64(size), 16)) + 2 + 2 + 5
+}
+
+// withTrailerDeclaration returns the dumped headers with the Trailer header
+// naming every trailer the response sent. Reading the body adds the trailers it
+// did not declare, and the dump wrote the header section after the read, so it
+// named them all, sorted and comma-joined without a space.
+func withTrailerDeclaration(headers []byte, trailer http.Header) []byte {
+	if len(trailer) == 0 {
+		return headers
+	}
+	keys := slices.Sorted(maps.Keys(trailer))
+	line := "Trailer: " + strings.Join(keys, ",") + "\r\n"
+
+	text := string(headers)
+	if idx := strings.Index(text, "\r\nTrailer: "); idx >= 0 {
+		rest := text[idx+len("\r\n"):]
+		if end := strings.Index(rest, "\r\n"); end >= 0 {
+			return []byte(text[:idx+len("\r\n")] + line + rest[end+len("\r\n"):])
+		}
+	}
+	// nothing declared: the dump wrote the line right after Transfer-Encoding,
+	// before the headers the server sent
+	if idx := strings.Index(text, "\r\nTransfer-Encoding: "); idx >= 0 {
+		rest := text[idx+len("\r\n"):]
+		if end := strings.Index(rest, "\r\n"); end >= 0 {
+			return []byte(text[:idx+len("\r\n")] + rest[:end+len("\r\n")] + line + rest[end+len("\r\n"):])
+		}
+	}
+	return headers
 }
 
 // RequestOverride contains the URI path to override the request

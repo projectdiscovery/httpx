@@ -3,8 +3,8 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -33,7 +34,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/corona10/goimagehash"
-	"github.com/gocarina/gocsv"
 	"github.com/happyhackingspace/dit"
 	"github.com/mfonda/simhash"
 	asnmap "github.com/projectdiscovery/asnmap/libs"
@@ -46,7 +46,6 @@ import (
 	"github.com/projectdiscovery/mapcidr/asn"
 	"github.com/projectdiscovery/networkpolicy"
 	osutil "github.com/projectdiscovery/utils/os"
-	"github.com/projectdiscovery/utils/structs"
 
 	"github.com/projectdiscovery/gcache"
 	"github.com/logrusorgru/aurora"
@@ -104,11 +103,16 @@ type Runner struct {
 	simHashes          gcache.Cache[uint64, []string]
 	httpApiEndpoint    *Server
 	authProvider       authprovider.AuthProvider
+	// storeNamer remembers the next free suffix per stored response path, so a
+	// repeated response for one URL does not reopen every name already taken.
+	storeNamer storedResponseNamer
 	interruptCh        chan struct{}
 	interruptOnce      sync.Once
 	pinnedProxyWarning sync.Once
 	outputErrMu        sync.Mutex
 	outputErr          error
+	inputErrMu         sync.Mutex
+	inputErr           error
 }
 
 func (r *Runner) HTTPX() *httpx.HTTPX {
@@ -145,6 +149,27 @@ func (r *Runner) setOutputError(err error) {
 	}
 	r.outputErrMu.Unlock()
 	r.Interrupt()
+}
+
+// InputErr returns the first error that ended the input before it was read to
+// its end. Streamed input is read by a goroutine, so its failures cannot be
+// returned by RunEnumeration: they are recorded here for the caller to report.
+func (r *Runner) InputErr() error {
+	r.inputErrMu.Lock()
+	defer r.inputErrMu.Unlock()
+	return r.inputErr
+}
+
+// setInputError records an error that ended the input early. The targets it
+// left unread were never scanned, so the run must not end as a success: the
+// error is kept for the caller rather than only logged, which -silent hides.
+func (r *Runner) setInputError(err error) {
+	gologger.Error().Msgf("%s", err)
+	r.inputErrMu.Lock()
+	if r.inputErr == nil {
+		r.inputErr = err
+	}
+	r.inputErrMu.Unlock()
 }
 
 // picked based on try-fail but it seems to close to one it's used https://www.hackerfactor.com/blog/index.php?/archives/432-Looks-Like-It.html#c1992
@@ -648,13 +673,13 @@ func (r *Runner) prepareInput() {
 			}
 			expandedTarget, err := r.countTargetFromRawTarget(target)
 			if err == nil && expandedTarget > 0 {
-				numHosts += expandedTarget
+				numHosts += r.countProbeAllIPs(target, expandedTarget)
 				r.hm.Set(target, []byte("1")) //nolint
 			} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 				if v, ok := r.hm.Get(target); ok {
 					cnt, _ := strconv.Atoi(string(v))
 					_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-					numHosts += 1
+					numHosts += r.countProbeAllIPs(target, 1)
 				}
 			}
 		}
@@ -760,6 +785,16 @@ func (r *Runner) duplicate(result *Result) bool {
 
 	_ = r.simHashes.Set(respSimHash, []string{ip})
 	return false
+}
+
+// responseBodyString returns the body of resp as a string, undecoded when the
+// caller asked for the raw bytes. It copies the body, so it is called only
+// where a string is read.
+func responseBodyString(resp *httpx.Response, noDecode bool) string {
+	if noDecode {
+		return string(resp.RawData)
+	}
+	return string(resp.Data)
 }
 
 func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[string]any {
@@ -914,7 +949,11 @@ func (r *Runner) streamInput() (chan string, error) {
 				}
 			} else {
 				for item, err := range inputFileLines(r.options.InputFile) {
-					if err != nil || !sendLine(item) {
+					if err != nil {
+						r.setInputError(fmt.Errorf("could not read input file '%s': %w", r.options.InputFile, err))
+						return
+					}
+					if !sendLine(item) {
 						return
 					}
 				}
@@ -926,15 +965,23 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 			for _, file := range files {
 				for item, err := range inputFileLines(file) {
-					if err != nil || !sendLine(item) {
+					if err != nil {
+						r.setInputError(fmt.Errorf("could not read input file '%s': %w", file, err))
+						return
+					}
+					if !sendLine(item) {
 						return
 					}
 				}
 			}
 		}
 		if r.readsStdin() {
-			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin)) {
-				if err != nil || !sendLine(item) {
+			for item, err := range fileutil.LinesReader(decodeInput(os.Stdin), fileutil.WithBufferSize(inputScanBufferSize)) {
+				if err != nil {
+					r.setInputError(fmt.Errorf("could not read input from stdin: %w", err))
+					return
+				}
+				if !sendLine(item) {
 					return
 				}
 			}
@@ -945,6 +992,7 @@ func (r *Runner) streamInput() (chan string, error) {
 
 func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 	scanner := bufio.NewScanner(decodeInput(finput))
+	scanner.Buffer(make([]byte, 64*1024), inputScanBufferSize)
 	for scanner.Scan() {
 		target, ok := r.readInputLine(scanner.Text())
 		if !ok {
@@ -953,15 +1001,21 @@ func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 		// Used just to get the exact number of targets
 		expandedTarget, err := r.countTargetFromRawTarget(target)
 		if err == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
+	}
+	// a line longer than the buffer ends the scan: returning it keeps the rest
+	// of the input from being dropped without a word
+	if scanErr := scanner.Err(); scanErr != nil {
+		_ = finput.Close()
+		return numTargets, scanErr
 	}
 	err = finput.Close()
 	return numTargets, err
@@ -983,7 +1037,7 @@ func inputFileLines(name string) iter.Seq2[string, error] {
 			return
 		}
 		defer f.Close() //nolint:errcheck
-		for line, err := range fileutil.LinesReader(decodeInput(f)) {
+		for line, err := range fileutil.LinesReader(decodeInput(f), fileutil.WithBufferSize(inputScanBufferSize)) {
 			if !yield(line, err) {
 				return
 			}
@@ -1002,13 +1056,13 @@ func (r *Runner) loadFromFormat(filePath string, format inputformats.Format) (nu
 		target = strings.TrimSpace(target)
 		expandedTarget, countErr := r.countTargetFromRawTarget(target)
 		if countErr == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(countErr, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
 		return true
@@ -1043,6 +1097,33 @@ func (r *Runner) countTargetFromRawTarget(rawTarget string) (numTargets int, err
 		expandedTarget = 1
 	}
 	return expandedTarget, nil
+}
+
+// countProbeAllIPs raises count to the number of addresses target resolves to
+// when -pa probes each of them as a host of its own.
+func (r *Runner) countProbeAllIPs(target string, count int) int {
+	if !r.options.ProbeAllIPS || count != 1 || stringsutil.HasPrefixAny(target, "*", ".") || asn.IsASN(target) || iputil.IsCIDR(target) {
+		return count
+	}
+	// The count only feeds the statistics, so an interrupted run does not wait
+	// out a resolver for inputs it will never send, and a run without -stats
+	// does not look any of them up. Returning the count as it came in keeps the
+	// input bookkeeping below untouched either way.
+	if r.IsInterrupted() || !r.options.ShowStatistics {
+		return count
+	}
+	if line, ok := r.inputOf(target); ok && line.IP != "" {
+		return count
+	}
+	URL, err := r.parseURL(target)
+	if err != nil {
+		return count
+	}
+	ips, _, _, err := getDNSData(r.hp, URL.Hostname())
+	if err != nil || len(ips) == 0 {
+		return count
+	}
+	return len(ips)
 }
 
 var (
@@ -1179,6 +1260,11 @@ func (r *Runner) RunEnumeration() {
 
 		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *os.File
 		markdownHeaderWritten := false // guard to prevent writing the header multiple times
+		exclusions := newFieldExclusions(r.options.ExcludeOutputFields)
+		var droppedCSVColumns []int
+		// A resumed scan appends to the files of the earlier run, so a header
+		// written unconditionally lands in the middle of them as data.
+		var csvFileHasContent, mdFileHasContent bool
 
 		if r.options.Output != "" && r.options.OutputAll {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
@@ -1187,42 +1273,51 @@ func (r *Runner) RunEnumeration() {
 			defer r.closeOutput(jsonFile)
 			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+".csv")
 			defer r.closeOutput(csvFile)
+			csvFileHasContent = r.options.Resume && hasContent(r.options.Output+".csv")
 			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+".md")
 			defer r.closeOutput(mdFile)
+			mdFileHasContent = r.options.Resume && hasContent(r.options.Output+".md")
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
-		jsonAndCsvAndMD := (r.options.JSONOutput && r.options.CSVOutput && r.options.MarkDownOutput)
+		// One structured format keeps the exact -o path. When several write,
+		// each gets its own extension, because two writers on one path
+		// truncate and interleave each other's lines.
+		structuredFormats := 0
+		for _, enabled := range []bool{r.options.JSONOutput, r.options.CSVOutput, r.options.MarkDownOutput} {
+			if enabled {
+				structuredFormats++
+			}
+		}
+		multipleStructuredFormats := structuredFormats > 1
+		formatExt := func(ext string) string {
+			if multipleStructuredFormats {
+				return ext
+			}
+			return ""
+		}
 		if r.options.Output != "" && plainFile == nil && !jsonOrCsvOrMD {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
 			defer r.closeOutput(plainFile)
 		}
 
 		if r.options.Output != "" && r.options.JSONOutput && jsonFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".json"
-			}
-			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+formatExt(".json"))
 			defer r.closeOutput(jsonFile)
 		}
 
 		if r.options.Output != "" && r.options.CSVOutput && csvFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".csv"
-			}
-			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".csv")
+			csvFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(csvFile)
+			csvFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.Output != "" && r.options.MarkDownOutput && mdFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".md"
-			}
-			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".md")
+			mdFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(mdFile)
+			mdFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.CSVOutput {
@@ -1230,16 +1325,23 @@ func (r *Runner) RunEnumeration() {
 			switch outEncoding {
 			case "": // no encoding do nothing
 			case "utf-8", "utf8":
-				r.writeOutput(&csvFile, "\xEF\xBB\xBF")
+				if !csvFileHasContent {
+					r.writeOutput(&csvFile, "\xEF\xBB\xBF")
+				}
 			default: // unknown encoding
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
 			headers := Result{}.CSVHeader()
-			if !r.options.OutputAll && !jsonAndCsvAndMD {
+			if exclusions != nil {
+				headers, droppedCSVColumns = exclusions.dropCSVHeader(headers)
+			}
+			if !r.options.OutputAll && !multipleStructuredFormats {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
 
-			r.writeOutput(&csvFile, headers+"\n")
+			if !csvFileHasContent {
+				r.writeOutput(&csvFile, headers+"\n")
+			}
 		}
 		if r.options.StoreResponseDir != "" {
 			var err error
@@ -1457,7 +1559,7 @@ func (r *Runner) RunEnumeration() {
 				continue
 			}
 
-			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
+			if !r.options.DisableStdout && (!jsonOrCsvOrMD || multipleStructuredFormats || r.options.OutputAll) {
 				gologger.Silent().Msgf("%s\n", resp.str)
 			}
 
@@ -1466,7 +1568,6 @@ func (r *Runner) RunEnumeration() {
 				// unsafe results keep the path sent on the wire, which may not be RFC compliant
 				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
-				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
 				domainResponseBaseDir := filepath.Join(r.options.StoreResponseDir, "response")
 				domainScreenshotBaseDir := filepath.Join(r.options.StoreResponseDir, "screenshot")
@@ -1475,7 +1576,9 @@ func (r *Runner) RunEnumeration() {
 
 				var responsePath, screenshotPath, screenshotPathRel string
 				// store response
-				if r.scanopts.StoreResponse || r.scanopts.StoreChain {
+				// A response the analyze step already stored carries its path, and
+				// storing it again would write the same bytes a second time.
+				if (r.scanopts.StoreResponse || r.scanopts.StoreChain) && resp.StoredResponsePath == "" {
 					if r.scanopts.OmitBody && resp.Response != nil {
 						resp.Raw = resp.Response.RawHeaders
 					}
@@ -1494,13 +1597,19 @@ func (r *Runner) RunEnumeration() {
 					data = append(data, respRaw...)
 					data = append(data, []byte("\n\n\n")...)
 					data = append(data, []byte(resp.URL)...)
-					if err := writeResultFile(responseBaseDir, responsePath, data); err != nil {
+					if storedPath, err := writeUniqueResultFile(responseBaseDir, responsePath, data, &r.storeNamer); err != nil {
 						r.setOutputError(err)
+					} else {
+						resp.StoredResponsePath = storedPath
+						// A suffixed name means an earlier response of this target
+						// already took the plain one, so the screenshot has to
+						// follow it instead of overwriting the earlier one.
+						resp.FileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
 					}
-					resp.StoredResponsePath = responsePath
 				}
 
 				if r.scanopts.Screenshot {
+					screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 					screenshotPath = fileutilz.AbsPathOrDefault(filepath.Join(screenshotBaseDir, screenshotResponseFile))
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
 					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
@@ -1514,7 +1623,9 @@ func (r *Runner) RunEnumeration() {
 					}
 				}
 
-				if indexFile != nil {
+				// A response whose storage failed has no path, and a record without
+				// one is a row with an empty field that a later run keeps.
+				if indexFile != nil && resp.StoredResponsePath != "" {
 					indexData := fmt.Sprintf("%s %s (%d %s)\n", resp.StoredResponsePath, resp.URL, resp.StatusCode, http.StatusText(resp.StatusCode))
 					r.writeOutput(&indexFile, indexData)
 				}
@@ -1549,11 +1660,7 @@ func (r *Runner) RunEnumeration() {
 				r.writeOutput(&plainFile, handleStripAnsiCharacters(resp.str, r.options.NoColor)+"\n")
 			}
 
-			if len(r.options.ExcludeOutputFields) > 0 {
-				if filteredData, err := structs.FilterStruct(resp, nil, r.options.ExcludeOutputFields); err == nil {
-					resp = filteredData
-				}
-			}
+			resp = exclusions.filterResult(resp)
 
 			// call the callback function if any
 			// be careful and check for result.Err
@@ -1563,8 +1670,11 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.JSONOutput {
 				row := resp.JSON(&r.scanopts)
+				if exclusions != nil {
+					row = string(exclusions.dropJSON([]byte(row)))
+				}
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1573,8 +1683,11 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.CSVOutput {
 				row := resp.CSVRow(&r.scanopts)
+				if exclusions != nil {
+					row = dropCSVCells(row, droppedCSVColumns)
+				}
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1584,16 +1697,25 @@ func (r *Runner) RunEnumeration() {
 			if r.options.MarkDownOutput || r.options.OutputAll {
 				if !markdownHeaderWritten {
 					header := resp.MarkdownHeader()
-					if !r.options.OutputAll {
+					if exclusions != nil {
+						header = exclusions.dropMarkdownColumns(header)
+					}
+					if !r.options.OutputAll && !multipleStructuredFormats {
 						gologger.Silent().Msgf("%s", header)
 					}
-					r.writeOutput(&mdFile, header)
+					// A file the earlier run already filled keeps its header.
+					if !mdFileHasContent {
+						r.writeOutput(&mdFile, header)
+					}
 					markdownHeaderWritten = true
 				}
 
 				row := resp.MarkdownRow(&r.scanopts)
+				if exclusions != nil {
+					row = exclusions.dropMarkdownColumns(row)
+				}
 
-				if !r.options.OutputAll {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s", row)
 				}
 				r.writeOutput(&mdFile, row)
@@ -1818,6 +1940,14 @@ func openOrCreateFile(resume bool, filename string) *os.File {
 	return f
 }
 
+// hasContent reports whether a file that was opened for appending already held
+// bytes from an earlier run. A header written into such a file lands in the
+// middle of it as data, so the writers only write a header into an empty file.
+func hasContent(filename string) bool {
+	info, err := os.Stat(filename)
+	return err == nil && info.Size() > 0
+}
+
 func (r *Runner) writeOutput(file **os.File, data string) {
 	if *file == nil {
 		return
@@ -1844,6 +1974,119 @@ func writeResultFile(dir, path string, data []byte) error {
 	return nil
 }
 
+// storedResponseSuffixCacheSize bounds how many base paths the namer remembers.
+// A path only earns an entry once a name was already taken, so a scan that
+// stores one response per target keeps none; the bound is what a scan full of
+// duplicates cannot grow past.
+const storedResponseSuffixCacheSize = 1024
+
+// storedResponseNamer hands out the next suffix to try for a base path, so the
+// k-th stored response for one URL does not re-open the k-1 names already taken.
+// It only hints where to start: the exclusive open still picks the name, so two
+// concurrent responses can never land in one file, and a path the cache has
+// dropped falls back to trying from the start, which costs failed opens and
+// never overwrites.
+type storedResponseNamer struct {
+	mu    sync.Mutex
+	order *list.List // most recently used first
+	next  map[string]*list.Element
+}
+
+// suffixEntry is one remembered base path and the suffix to try next for it.
+type suffixEntry struct {
+	basePath string
+	next     int
+}
+
+// start is the suffix to try first for basePath.
+func (n *storedResponseNamer) start(basePath string) int {
+	if n == nil {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if el, ok := n.next[basePath]; ok {
+		n.order.MoveToFront(el)
+		return el.Value.(*suffixEntry).next
+	}
+	return 0
+}
+
+// advance records that every suffix below idx is taken for basePath. A path
+// whose first name was free is not remembered: there is nothing to skip for it
+// until a second response for it collides.
+func (n *storedResponseNamer) advance(basePath string, idx int) {
+	if n == nil || idx < 2 {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.next == nil {
+		n.next = map[string]*list.Element{}
+		n.order = list.New()
+	}
+	if el, ok := n.next[basePath]; ok {
+		if entry := el.Value.(*suffixEntry); idx > entry.next {
+			entry.next = idx
+		}
+		n.order.MoveToFront(el)
+		return
+	}
+	n.next[basePath] = n.order.PushFront(&suffixEntry{basePath: basePath, next: idx})
+	for len(n.next) > storedResponseSuffixCacheSize {
+		oldest := n.order.Back()
+		if oldest == nil {
+			return
+		}
+		n.order.Remove(oldest)
+		delete(n.next, oldest.Value.(*suffixEntry).basePath)
+	}
+}
+
+// writeUniqueResultFile writes data to path, or to path_1, path_2 ... when the
+// name is taken, and returns the path it wrote. It never replaces an existing
+// file, so two responses for one target (the same target listed twice with -sd,
+// or a repeated scan into the same directory) each keep their own file.
+func writeUniqueResultFile(dir, path string, data []byte, namer *storedResponseNamer) (string, error) {
+	if err := fileutil.CreateFolder(dir); err != nil {
+		return "", fmt.Errorf("could not create directory '%s': %w", dir, err)
+	}
+
+	basePath := strings.TrimSuffix(path, ".txt")
+	// Start where the last response for this base path stopped instead of at
+	// zero: every taken name costs one failed open, so a repeated response that
+	// rescanned them all would cost the square of the repeat count. O_EXCL still
+	// decides the name, so a file another scan left behind is skipped as before.
+	for idx := namer.start(basePath); ; idx++ {
+		targetPath := path
+		if idx > 0 {
+			targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
+		}
+
+		f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if err == nil {
+			_, writeErr := f.Write(data)
+			closeErr := f.Close()
+			if writeErr != nil || closeErr != nil {
+				// The file is this call's own, and it is not the response: drop it so
+				// a retry does not leave a truncated copy next to the good one.
+				_ = os.Remove(targetPath)
+			}
+			if writeErr != nil {
+				return "", fmt.Errorf("could not write file '%s': %w", targetPath, writeErr)
+			}
+			if closeErr != nil {
+				return "", fmt.Errorf("could not close file '%s': %w", targetPath, closeErr)
+			}
+			namer.advance(basePath, idx+1)
+			return targetPath, nil
+		}
+		if !os.IsExist(err) {
+			return "", fmt.Errorf("could not create file '%s': %w", targetPath, err)
+		}
+	}
+}
+
 func (r *Runner) GetScanOpts() ScanOptions {
 	return r.scanopts
 }
@@ -1863,31 +2106,76 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
-	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
-		if r.Err() != nil {
-			return
-		}
 		wg.Add()
 		go func() {
 			defer wg.Done()
-			if r.Err() != nil {
-				return
-			}
 			work()
 		}()
-	}, hp, protocol, scanopts, output)
+	}, hp, protocol, scanopts, output, func() {
+		if r.options.ShowStatistics {
+			r.stats.IncrementCounter("hosts", 1)
+		}
+	})
+}
+
+// hostCounter reports a host once the probes it dispatched have finished: the
+// work pool takes them long before they are sent, so a count taken when they are
+// handed over says 100% while most of the scan has not started. report is nil
+// for the probes derived from a host, which are not hosts of their own.
+//
+// pending starts at one for the dispatch loop, so it cannot reach zero while
+// probes are still being handed over.
+type hostCounter struct {
+	pending atomic.Int64
+	report  func()
+}
+
+func newHostCounter(report func()) *hostCounter {
+	counter := &hostCounter{report: report}
+	counter.pending.Store(1)
+	return counter
+}
+
+// dispatched records one probe handed to the work pool.
+func (c *hostCounter) dispatched() {
+	c.pending.Add(1)
+}
+
+// finished records one probe that has run, or the dispatch loop handing over the
+// last one, and reports the host when the count reaches zero.
+func (c *hostCounter) finished() {
+	if c.pending.Add(-1) == 0 && c.report != nil {
+		c.report()
+	}
 }
 
 // processWith probes line, handing each probe to run: the work pool runs it in
 // a goroutine of its own, a probe found in a response runs it inline.
-func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result, countHost func()) {
 	protocols := []string{protocol}
 	if scanopts.NoFallback || protocol == httpx.HTTPandHTTPS {
 		protocols = []string{httpx.HTTPS, httpx.HTTP}
 	}
 
 	for target := range r.targetsOf(hp, line) {
+		// the probes of this target are counted as one host, whether it is an
+		// input line, one of the addresses of a range or one path of a line
+		counter := newHostCounter(countHost)
+		runTarget := func(work func()) {
+			counter.dispatched()
+			run(func() {
+				// a probe skipped after an output failure still completes the
+				// host it belongs to
+				defer counter.finished()
+				// an interrupted target still counts as done, as the resume
+				// checkpoint counts it; an output failure saves no checkpoint
+				if r.Err() != nil {
+					return
+				}
+				work()
+			})
+		}
 		// if no custom ports specified then test the default ones
 		if len(customport.Ports) == 0 {
 			for _, method := range scanopts.Methods {
@@ -1897,7 +2185,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					run(func() {
+					runTarget(func() {
 						result := r.analyze(hp, prot, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
@@ -1931,7 +2219,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					target := target
-					run(func() {
+					runTarget(func() {
 						if urlx, err := r.parseURL(target.Host); err != nil {
 							gologger.Warning().Msgf("failed to update port of %v got %v", target.Host, err)
 						} else {
@@ -1947,9 +2235,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 				}
 			}
 		}
-		if r.options.ShowStatistics {
-			r.stats.IncrementCounter("hosts", 1)
-		}
+		counter.finished()
 	}
 }
 
@@ -1964,7 +2250,7 @@ func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, 
 			return
 		}
 		if r.testAndSet(name) {
-			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output)
+			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output, nil)
 		}
 	}
 }
@@ -1983,7 +2269,7 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 			return
 		}
 		if r.testAndSet(domain) {
-			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output)
+			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
 	}
 }
@@ -2282,7 +2568,7 @@ retry:
 	}
 	if (r.options.Debug || r.options.DebugResponse) && resp != nil {
 		gologger.Info().Msgf("Dumped HTTP response for %s\n\n", fullURL)
-		gologger.Print().Msgf("%s", string(resp.Raw))
+		gologger.Print().Msgf("%s", resp.Raw)
 	}
 
 	builder := &strings.Builder{}
@@ -2487,18 +2773,20 @@ retry:
 		responseHeaders = normalizeHeaders(resp.Headers)
 	}
 
-	respData := string(resp.Data)
-	if r.options.NoDecode {
-		respData = string(resp.RawData)
+	// The body is only copied into a string where one is read: the copy costs
+	// the whole body, and the common path never needs it.
+	var respData string
+	if r.ditClassifier != nil {
+		respData = responseBodyString(resp, r.options.NoDecode)
 	}
 
 	if scanopts.ResponseInStdout || r.options.OutputMatchCondition != "" || r.options.OutputFilterCondition != "" {
-		serverResponseRaw = string(respData)
+		serverResponseRaw = responseBodyString(resp, r.options.NoDecode)
 		request = string(requestDump)
 		responseHeaders = normalizeHeaders(resp.Headers)
 		rawResponseHeaders = resp.RawHeaders
 	} else if scanopts.Base64ResponseInStdout {
-		serverResponseRaw = stringz.Base64([]byte(respData))
+		serverResponseRaw = stringz.Base64([]byte(responseBodyString(resp, r.options.NoDecode)))
 		request = stringz.Base64(requestDump)
 		responseHeaders = normalizeHeaders(resp.Headers)
 		rawResponseHeaders = stringz.Base64([]byte(resp.RawHeaders))
@@ -2837,7 +3125,6 @@ retry:
 			if r.options.OmitBody {
 				resp.Raw = resp.RawHeaders
 			}
-			responsePath = fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
 			// URL.EscapedString returns that can be used as filename
 			respRaw := resp.Raw
 			reqRaw := requestDump
@@ -2851,32 +3138,16 @@ retry:
 			data = append(data, respRaw...)
 			data = append(data, []byte("\n\n\n")...)
 			data = append(data, []byte(fullURL)...)
-			_ = fileutil.CreateFolder(responseBaseDir)
-
-			basePath := strings.TrimSuffix(responsePath, ".txt")
-			var idx int
-			for idx = 0; ; idx++ {
-				targetPath := responsePath
-				if idx > 0 {
-					targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
-				}
-				f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-				if err == nil {
-					_, writeErr := f.Write(data)
-					_ = f.Close()
-					if writeErr != nil {
-						gologger.Error().Msgf("Could not write to '%s': %s", targetPath, writeErr)
-					}
-					break
-				}
-				if !os.IsExist(err) {
-					gologger.Error().Msgf("Failed to create file '%s': %s", targetPath, err)
-					break
-				}
-			}
-
-			if idx > 0 {
-				fileNameHash = fmt.Sprintf("%s_%d", hash, idx)
+			// responsePath stays empty unless the write succeeds: the output loop
+			// reads it to know the response is on disk, and a path for a file that
+			// was never written would hide the failure from it.
+			requestedPath := fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
+			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, requestedPath, data, &r.storeNamer)
+			if storeErr != nil {
+				gologger.Error().Msgf("%s", storeErr)
+			} else {
+				fileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
+				responsePath = storedPath
 			}
 		}
 	}
@@ -3075,6 +3346,9 @@ retry:
 		result.Fqdns = resp.BodyDomains.Fqdns
 		result.Domains = resp.BodyDomains.Domains
 	}
+	// The analyze step stored the response itself when no matcher or filter was
+	// active; the output loop reads this to know it must not store it again.
+	result.StoredResponsePath = responsePath
 	if r.options.Trace {
 		result.Trace = req.TraceInfo
 	}
@@ -3364,14 +3638,7 @@ func (r Result) JSON(scanopts *ScanOptions) string { //nolint
 
 // CSVHeader the CSV headers
 func (r Result) CSVHeader() string { //nolint
-	var header string
-
-	if h, err := gocsv.MarshalString([]Result{}); err == nil {
-		header = h
-	}
-	header = strings.TrimSpace(header)
-
-	return header
+	return csvHeader()
 }
 
 // csvPlainNumber matches a signed decimal number. It cannot run as a formula,
@@ -3380,39 +3647,11 @@ var csvPlainNumber = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
 
 // CSVRow the CSV Row
 func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
-	var res string
-
 	if scanopts != nil && len(r.ResponseBody) > scanopts.MaxResponseBodySizeToSave {
 		r.ResponseBody = r.ResponseBody[:scanopts.MaxResponseBodySizeToSave]
 	}
 
-	if row, err := gocsv.MarshalStringWithoutHeaders([]Result{r}); err == nil {
-		reader := csv.NewReader(strings.NewReader(row))
-		records, err := reader.ReadAll()
-		if err == nil && len(records) > 0 {
-			buf := &bytes.Buffer{}
-			writer := csv.NewWriter(buf)
-			for _, record := range records {
-				for i, field := range record {
-					if len(field) > 0 {
-						firstChar := field[0]
-						// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-						if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@') && !csvPlainNumber.MatchString(field) {
-							record[i] = "'" + field
-						}
-					}
-				}
-				_ = writer.Write(record) //nolint
-			}
-			writer.Flush()
-			res = buf.String()
-		} else {
-			res = row
-		}
-		res = strings.TrimSpace(res)
-	}
-
-	return res
+	return r.csvRow()
 }
 
 // skipCDNPort reports whether a target is skipped as its ip is a CDN ip and
