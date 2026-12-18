@@ -80,7 +80,7 @@ func TestZTLSGrabGoesThroughProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("httpx.New: %v", err)
 	}
-	t.Cleanup(h.Dialer.Close)
+	t.Cleanup(h.Close)
 
 	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL, nil)
 	if err != nil {

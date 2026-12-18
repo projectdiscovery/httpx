@@ -16,6 +16,22 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+// Close closes the shared dialer and any cached proxy dialers created for ZTLSGrab.
+func (h *HTTPX) Close() {
+	if h.Dialer != nil {
+		h.Dialer.Close()
+	}
+	h.ztlsProxyMu.Lock()
+	dialers := h.ztlsProxyDialers
+	h.ztlsProxyDialers = nil
+	h.ztlsProxyMu.Unlock()
+	for _, d := range dialers {
+		if d != nil {
+			d.Close()
+		}
+	}
+}
+
 // ztlsGrabDialer returns the dialer ZTLSGrab should use for r. When a proxy
 // applies to the request, it returns a dialer that reaches the target through
 // that proxy, so the TLS grab takes the same route as the request itself.
@@ -41,7 +57,12 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 			return nil, err
 		}
 	case "http", "https":
-		pd = &httpConnectDialer{proxyURL: proxyURL}
+		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig()}
+	case "":
+		if proxyURL.Host == "" {
+			return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+		}
+		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig()}
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
 	}
@@ -57,6 +78,20 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 	}
 	h.ztlsProxyDialers[key] = d
 	return d, nil
+}
+
+// proxyTLSConfig clones the HTTP transport's base TLS config for HTTPS proxy
+// handshakes, falling back to the package's shared probing TLS config.
+func (h *HTTPX) proxyTLSConfig() *tls.Config {
+	if h.client != nil && h.client.HTTPClient != nil {
+		if tr, ok := h.client.HTTPClient.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+			cfg := tr.TLSClientConfig.Clone()
+			cfg.ServerName = ""
+			cfg.NextProtos = nil
+			return cfg
+		}
+	}
+	return insecureProbeTLSConfig.Clone()
 }
 
 // proxyForTLSGrab returns the proxy that the HTTP transport uses for the
@@ -84,7 +119,8 @@ func (h *HTTPX) proxyForTLSGrab(r *http.Response) (*url.URL, error) {
 
 // httpConnectDialer dials targets through an HTTP or HTTPS proxy with CONNECT.
 type httpConnectDialer struct {
-	proxyURL *url.URL
+	proxyURL  *url.URL
+	tlsConfig *tls.Config
 }
 
 func (d *httpConnectDialer) Dial(network, address string) (net.Conn, error) {
@@ -95,7 +131,7 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 	proxyAddress := d.proxyURL.Host
 	if _, _, err := net.SplitHostPort(proxyAddress); err != nil {
 		port := "80"
-		if d.proxyURL.Scheme == "https" {
+		if strings.EqualFold(d.proxyURL.Scheme, "https") {
 			port = "443"
 		}
 		proxyAddress = net.JoinHostPort(d.proxyURL.Hostname(), port)
@@ -110,11 +146,15 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		_ = conn.SetDeadline(deadline)
 	}
 
-	if d.proxyURL.Scheme == "https" {
-		tlsConn := tls.Client(conn, &tls.Config{
-			ServerName:         d.proxyURL.Hostname(),
-			InsecureSkipVerify: true,
-		})
+	if strings.EqualFold(d.proxyURL.Scheme, "https") {
+		var tlsCfg *tls.Config
+		if d.tlsConfig != nil {
+			tlsCfg = d.tlsConfig.Clone()
+		} else {
+			tlsCfg = insecureProbeTLSConfig.Clone()
+		}
+		tlsCfg.ServerName = d.proxyURL.Hostname()
+		tlsConn := tls.Client(conn, tlsCfg)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = conn.Close()
 			return nil, err
