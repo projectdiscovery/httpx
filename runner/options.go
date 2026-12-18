@@ -40,6 +40,14 @@ import (
 )
 
 const (
+	// maxInputLineSize is the longest input line httpx reads; bufio's 64 KiB
+	// default is too short for long URLs and JSON targets.
+	maxInputLineSize = 1 << 20
+	// inputScanBufferSize is the buffer every reader of input lines is given: the
+	// scanner's limit counts the line terminator as well, so a line of exactly
+	// maxInputLineSize needs two more bytes to be read.
+	inputScanBufferSize = maxInputLineSize + 2
+
 	two                    = 2
 	defaultThreads         = 50
 	DefaultResumeFile      = "resume.cfg"
@@ -163,6 +171,7 @@ func (s *ScanOptions) Clone() *ScanOptions {
 		ChainInStdout:             s.ChainInStdout,
 		TLSProbe:                  s.TLSProbe,
 		CSPProbe:                  s.CSPProbe,
+		VHostInput:                s.VHostInput,
 		OutputContentType:         s.OutputContentType,
 		Unsafe:                    s.Unsafe,
 		Pipeline:                  s.Pipeline,
@@ -179,10 +188,13 @@ func (s *ScanOptions) Clone() *ScanOptions {
 		CPEDetect:                 s.CPEDetect,
 		WordPress:                 s.WordPress,
 		StoreChain:                s.StoreChain,
+		StoreVisionReconClusters:  s.StoreVisionReconClusters,
 		OutputExtractRegex:        s.OutputExtractRegex,
 		MaxResponseBodySizeToSave: s.MaxResponseBodySizeToSave,
 		MaxResponseBodySizeToRead: s.MaxResponseBodySizeToRead,
+		ExcludeCDN:                s.ExcludeCDN,
 		HostMaxErrors:             s.HostMaxErrors,
+		ProbeAllIPS:               s.ProbeAllIPS,
 		Favicon:                   s.Favicon,
 		extractRegexps:            s.extractRegexps,
 		LeaveDefaultPorts:         s.LeaveDefaultPorts,
@@ -191,6 +203,7 @@ func (s *ScanOptions) Clone() *ScanOptions {
 		Hashes:                    s.Hashes,
 		Screenshot:                s.Screenshot,
 		UseInstalledChrome:        s.UseInstalledChrome,
+		DisableStdin:              s.DisableStdin,
 		NoScreenshotBytes:         s.NoScreenshotBytes,
 		NoHeadlessBody:            s.NoHeadlessBody,
 		NoScreenshotFullPage:      s.NoScreenshotFullPage,
@@ -503,7 +516,7 @@ func ParseOptions() *Options {
 		flagSet.StringVarP(&options.OutputFilterCondition, "filter-condition", "fdc", "", "filter response with dsl expression condition"),
 		flagSet.DynamicVar(&options.StripFilter, "strip", "html", "strips all tags in response. supported formats: html,xml"),
 		flagSet.BoolVarP(&options.ListOutputFields, "list-output-fields", "lof", false, "list of fields to output (comma separated)"),
-		flagSet.StringSliceVarP(&options.ExcludeOutputFields, "exclude-output-fields", "eof", nil, "exclude output fields output based on a condition", goflags.NormalizedOriginalStringSliceOptions),
+		flagSet.StringSliceVarP(&options.ExcludeOutputFields, "exclude-output-fields", "eof", nil, "exclude output fields, matched by Go field name, json key, csv column or markdown column; a dotted name such as wordpress.plugins drops that one key inside an object", goflags.NormalizedOriginalStringSliceOptions),
 	)
 
 	flagSet.CreateGroup("rate-limit", "Rate-Limit",
