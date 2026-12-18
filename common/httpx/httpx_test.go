@@ -521,6 +521,7 @@ func TestDoUnsafe_bodyFramedAcrossRedirect(t *testing.T) {
 			options.Timeout = 2 * time.Second
 			options.RetryMax = 0
 			options.Unsafe = true
+			options.FollowRedirects = true
 			ht, err := New(&options)
 			require.NoError(t, err)
 
@@ -856,6 +857,7 @@ func TestDoUnsafe_OnRedirectCalledPerHop(t *testing.T) {
 	options.Timeout = 2 * time.Second
 	options.RetryMax = 0
 	options.Unsafe = true
+	options.FollowRedirects = true
 	options.OnRedirect = func(ctx context.Context) error {
 		hookCalls.Add(1)
 		return nil
@@ -892,6 +894,7 @@ func TestDoUnsafe_OnRedirectErrorStopsRedirect(t *testing.T) {
 	options.Timeout = 2 * time.Second
 	options.RetryMax = 0
 	options.Unsafe = true
+	options.FollowRedirects = true
 	options.OnRedirect = func(ctx context.Context) error {
 		return context.Canceled
 	}
@@ -919,6 +922,7 @@ func TestDoUnsafe_MaxRedirectsStopsHook(t *testing.T) {
 	options.RetryMax = 0
 	options.MaxRedirects = 2
 	options.Unsafe = true
+	options.FollowRedirects = true
 	options.OnRedirect = func(ctx context.Context) error {
 		hookCalls.Add(1)
 		return nil
@@ -935,6 +939,53 @@ func TestDoUnsafe_MaxRedirectsStopsHook(t *testing.T) {
 	require.Equal(t, int32(2), hookCalls.Load())
 }
 
+func TestDoUnsafe_RedirectsFollowConfiguredOptions(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/hop0" {
+			http.Redirect(w, r, "/hop1", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("done"))
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name            string
+		followRedirects bool
+		followHost      bool
+		wantStatus      int
+		wantHits        int32
+	}{
+		{name: "no flags", wantStatus: http.StatusFound, wantHits: 1},
+		{name: "follow redirects", followRedirects: true, wantStatus: http.StatusOK, wantHits: 2},
+		{name: "follow host redirects", followHost: true, wantStatus: http.StatusOK, wantHits: 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 2 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = true
+			options.FollowRedirects = tc.followRedirects
+			options.FollowHostRedirects = tc.followHost
+			ht, err := New(&options)
+			require.NoError(t, err)
+			defer ht.Dialer.Close()
+
+			hits.Store(0)
+			req, err := ht.NewRequest(http.MethodGet, ts.URL+"/hop0")
+			require.NoError(t, err)
+			resp, err := ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.wantHits, hits.Load())
+		})
+	}
+}
+
 func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -944,15 +995,6 @@ func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
 		{name: "FollowRedirects_true", followRedirects: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			origFollow := rawhttp.DefaultOptions.FollowRedirects
-			origFollowHost := rawhttp.DefaultOptions.FollowHostRedirects
-			t.Cleanup(func() {
-				rawhttp.DefaultOptions.FollowRedirects = origFollow
-				rawhttp.DefaultOptions.FollowHostRedirects = origFollowHost
-			})
-			rawhttp.DefaultOptions.FollowRedirects = tc.followRedirects
-			rawhttp.DefaultOptions.FollowHostRedirects = true
-
 			var otherHit atomic.Bool
 			otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				otherHit.Store(true)
@@ -978,6 +1020,8 @@ func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
 			options.Timeout = 2 * time.Second
 			options.RetryMax = 0
 			options.Unsafe = true
+			options.FollowRedirects = tc.followRedirects
+			options.FollowHostRedirects = true
 			options.OnRedirect = func(ctx context.Context) error {
 				hookCalls.Add(1)
 				return nil
@@ -1093,6 +1137,7 @@ func TestDoUnsafe_PlainHTTPSkipsFastDialer(t *testing.T) {
 	options.Timeout = 2 * time.Second
 	options.RetryMax = 0
 	options.Unsafe = true
+	options.FollowRedirects = true
 	ht, err := New(&options)
 	require.NoError(t, err)
 	defer ht.Dialer.Close()
