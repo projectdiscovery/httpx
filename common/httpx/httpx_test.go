@@ -1053,6 +1053,80 @@ func TestDoUnsafe_ReusesPerHTTPXFastDialer(t *testing.T) {
 	require.Same(t, firstDialer, ht.unsafeDialer, "subsequent -unsafe HTTPS requests must reuse the same per-HTTPX fastdialer")
 }
 
+func TestDoUnsafe_PlainHTTPSkipsFastDialer(t *testing.T) {
+	origFastDialer := rawhttp.DefaultOptions.FastDialer
+	origFollow := rawhttp.DefaultOptions.FollowRedirects
+	origFollowHost := rawhttp.DefaultOptions.FollowHostRedirects
+	t.Cleanup(func() {
+		rawhttp.DefaultOptions.FastDialer = origFastDialer
+		rawhttp.DefaultOptions.FollowRedirects = origFollow
+		rawhttp.DefaultOptions.FollowHostRedirects = origFollowHost
+	})
+	rawhttp.DefaultOptions.FastDialer = nil
+	rawhttp.DefaultOptions.FollowRedirects = true
+	rawhttp.DefaultOptions.FollowHostRedirects = false
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/done", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("plain-ok"))
+	}))
+	defer httpSrv.Close()
+
+	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/to-http" {
+			http.Redirect(w, r, httpSrv.URL+"/done", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("tls-ok"))
+	}))
+	defer httpsSrv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+	t.Cleanup(func() {
+		if ht.unsafeDialer != nil {
+			ht.unsafeDialer.Close()
+		}
+	})
+
+	req, err := ht.NewRequest(http.MethodGet, httpSrv.URL+"/start")
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "plain-ok", string(resp.Data))
+	require.Nil(t, ht.unsafeDialer, "plain http:// unsafe probes must not initialize fastdialer")
+	require.Nil(t, rawhttp.DefaultOptions.FastDialer)
+
+	// Redirecting from https:// to http:// initializes unsafeDialer for the TLS hop
+	// and completes the plain HTTP hop cleanly without mutating DefaultOptions.
+	req2, err := ht.NewRequest(http.MethodGet, httpsSrv.URL+"/to-http")
+	require.NoError(t, err)
+	resp2, err := ht.Do(req2, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	require.Equal(t, "plain-ok", string(resp2.Data))
+	require.NotNil(t, ht.unsafeDialer)
+	require.Nil(t, rawhttp.DefaultOptions.FastDialer)
+}
+
+func TestIsHTTPSURL(t *testing.T) {
+	require.True(t, isHTTPSURL("https://example.com"))
+	require.True(t, isHTTPSURL("HTTPS://example.com:8443/path"))
+	require.False(t, isHTTPSURL("http://example.com"))
+	require.False(t, isHTTPSURL("http://https://example.com"))
+	require.False(t, isHTTPSURL(""))
+}
+
 func TestSameUnsafeOrigin(t *testing.T) {
 	require.True(t, sameUnsafeOrigin("http://example.com/a", "http://example.com:80/b"))
 	require.True(t, sameUnsafeOrigin("https://EXAMPLE.COM:443/a", "https://example.com/b"))

@@ -589,9 +589,7 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	}
 	opts := *rawhttp.DefaultOptions
 	opts.Timeout = h.Options.Timeout
-	if opts.FastDialer == nil {
-		opts.FastDialer = h.getUnsafeDialer()
-	}
+	callerFastDialer := opts.FastDialer
 	follow := opts.FollowRedirects || opts.FollowHostRedirects
 	hostOnly := opts.FollowHostRedirects
 	maxRedirects := opts.MaxRedirects
@@ -606,6 +604,11 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 
 	currentURL := targetURL
 	for hops := 0; ; hops++ {
+		if callerFastDialer == nil && isHTTPSURL(currentURL) {
+			opts.FastDialer = h.getUnsafeDialer()
+		} else {
+			opts.FastDialer = callerFastDialer
+		}
 		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, headers, body, &opts)
 		if err != nil {
 			return nil, err
@@ -654,6 +657,10 @@ func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 		}
 	})
 	return h.unsafeDialer
+}
+
+func isHTTPSURL(rawURL string) bool {
+	return len(rawURL) >= len("https://") && asciiEqualFold(rawURL[:len("https://")], "https://")
 }
 
 func isUnsafeRedirect(statusCode int) bool {
