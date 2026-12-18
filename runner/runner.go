@@ -259,11 +259,27 @@ func New(options *Options) (*Runner, error) {
 		return nil, err
 	}
 	httpxOptions.NetworkPolicy = np
+	// The HTTP/2 probe's client follows redirects of its own and waits for a
+	// rate-limit slot on each, so it needs the same per-hop headroom the main
+	// client gets from ClientTimeout.
+	httpxOptions.RedirectHeadroom = rateLimitInterval(options)
 	httpxOptions.CDNCheckClient = options.CDNCheckClient
 
 	// Enables automatically tlsgrab if tlsprobe is requested
 	httpxOptions.TLSGrab = options.TLSGrab || options.TLSProbe
 	httpxOptions.Timeout = time.Duration(options.Timeout) * time.Second
+	// A redirect takes its slot inside the request, and the client's total
+	// timeout covers every hop of the chain, so it also has to cover the queueing
+	// of all the hops the client may follow. Without the headroom a slow limiter
+	// spends the destination's timeout on the wait. Only the client deadline
+	// grows: the plain timeout is what the pipeline probe and the unsafe client
+	// use, and neither follows redirects. A zero timeout means no timeout and
+	// keeps no headroom.
+	if httpxOptions.Timeout > 0 {
+		if headroom := rateLimitRedirectHeadroom(options); headroom > 0 {
+			httpxOptions.ClientTimeout = httpxOptions.Timeout + headroom
+		}
+	}
 	httpxOptions.RetryMax = options.Retries
 	httpxOptions.FollowRedirects = options.FollowRedirects
 	httpxOptions.FollowHostRedirects = options.FollowHostRedirects
@@ -3562,6 +3578,54 @@ func extractPotentialFavIconsURLs(resp []byte) (candidates []string, baseHref st
 	})
 
 	return candidates, baseHref, nil
+}
+
+// rateLimitRedirectHeadroom is the queueing one request can see before its last
+// redirect is sent: every hop the client may follow waits for its own slot, so
+// the slack has to scale with the number of hops. It is zero when the limiter is
+// unlimited or redirects are not followed, so a plain probe keeps the timeout
+// the user asked for.
+func rateLimitRedirectHeadroom(options *Options) time.Duration {
+	if !options.FollowRedirects && !options.FollowHostRedirects {
+		return 0
+	}
+	interval := rateLimitInterval(options)
+	if interval == 0 {
+		return 0
+	}
+	// runner.New keeps the client default when this option is not positive.
+	hops := options.MaxRedirects
+	if hops <= 0 {
+		hops = httpx.DefaultOptions.MaxRedirects
+	}
+	return interval * time.Duration(hops)
+}
+
+// rateLimitInterval is the longest a single rate-limit take can wait, which is
+// what a followed redirect may have to wait for its slot. The limiter hands out
+// its whole burst at once and refills it once per period, so a take on an empty
+// bucket waits for the next tick, not for one slot's share of it. Other workers
+// may already be queued ahead, and every refill serves one burst across the
+// whole queue.
+func rateLimitInterval(options *Options) time.Duration {
+	var period time.Duration
+	var burst int
+	if options.RateLimitMinute > 0 {
+		period = time.Minute
+		burst = options.RateLimitMinute
+	} else if options.RateLimit > 0 {
+		period = time.Second
+		burst = options.RateLimit
+	}
+	if burst <= 0 {
+		return 0
+	}
+	waiters := options.Threads
+	if waiters < 1 {
+		waiters = 1
+	}
+	periods := (waiters + burst - 1) / burst
+	return period * time.Duration(periods)
 }
 
 // SaveResumeConfig to file
