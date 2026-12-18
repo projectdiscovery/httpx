@@ -539,7 +539,12 @@ get_response:
 
 	if !h.Options.Unsafe && h.Options.TLSGrab {
 		if h.Options.ZTLS {
-			resp.TLSData = h.ZTLSGrab(httpresp)
+			// ZTLSGrab opens its own TLS connection, so only run it when the
+			// response came over HTTPS. Responses received through the ztls
+			// dialer have no resp.TLS, so check the scheme of the request.
+			if httpresp.Request != nil && httpresp.Request.URL != nil && httpresp.Request.URL.Scheme == "https" {
+				resp.TLSData = h.ZTLSGrab(httpresp)
+			}
 		} else {
 			// extracts TLS data if any
 			resp.TLSData = h.TLSGrab(httpresp)
