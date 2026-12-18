@@ -774,8 +774,8 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	opts := *rawhttp.DefaultOptions
 	opts.Timeout = h.Options.Timeout
 	callerFastDialer := opts.FastDialer
-	follow := opts.FollowRedirects || opts.FollowHostRedirects
-	hostOnly := opts.FollowHostRedirects
+	follow := h.Options.FollowRedirects || h.Options.FollowHostRedirects
+	hostOnly := h.Options.FollowHostRedirects
 	maxRedirects := opts.MaxRedirects
 	if h.Options.MaxRedirects > 0 {
 		maxRedirects = h.Options.MaxRedirects
