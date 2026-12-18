@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -310,7 +311,7 @@ func TestCallerCancellationStopsBodyRead(t *testing.T) {
 	defer cancel()
 	req.WithContext(callerCtx)
 
-	resp, err := ht.getResponse(req, UnsafeOptions{})
+	resp, err := ht.getResponse(req, UnsafeOptions{}, req.Context())
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 
@@ -396,4 +397,55 @@ func TestProbeRedirectBodiesAreDrainedBeforeTheSlot(t *testing.T) {
 			require.True(t, closedAtSlot.Load(), "the redirecting response must be drained before the slot is taken")
 		})
 	}
+}
+
+// errorBody fails the body read with the error the gzip retry is looking for.
+type errorBody struct{ err error }
+
+func (b *errorBody) Read([]byte) (int, error) { return 0, b.err }
+
+func (b *errorBody) Close() error { return nil }
+
+// The gzip retry sends again, and the context it starts from has to be the one
+// the caller gave Do: a stopped internal deadline reports no error, so a caller
+// that cancels during the retry would otherwise be answered with the saved
+// redirect of the retry's own 302.
+func TestGzipRetryKeepsTheCallerContext(t *testing.T) {
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.RetryMax = 0
+	options.Timeout = time.Second
+	options.ClientTimeout = 3 * time.Second
+	options.FollowRedirects = true
+	options.MaxRedirects = 10
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	ht.client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch calls.Add(1) {
+		case 1:
+			resp := testResponse(req, http.StatusOK, "", "", "HTTP/1.1")
+			resp.Body = &errorBody{err: errors.New("gzip: invalid header")}
+			return resp, nil
+		case 2:
+			return testResponse(req, http.StatusFound, "/next", "moved", "HTTP/1.1"), nil
+		default:
+			// The caller gives up while the redirect target is pending.
+			cancel()
+			return nil, errors.New("redirect target unreachable")
+		}
+	})
+
+	req, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid/start", nil)
+	require.NoError(t, err)
+
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.Error(t, err, "a cancelled caller must not be answered with the saved redirect")
+	require.Nil(t, resp)
+	require.EqualValues(t, 3, calls.Load(), "the gzip retry and the redirect both have to be sent")
 }

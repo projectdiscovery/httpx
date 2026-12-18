@@ -458,8 +458,13 @@ func (h *HTTPX) Do(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*Re
 	}()
 
 	var gzipRetry bool
+	// Every send replaces the request's context with an internal deadline, and a
+	// deadline that has been stopped reports no error. Keep the context this call
+	// was given so the gzip retry below starts from it rather than from the
+	// stopped deadline, which would hide a caller that has since cancelled.
+	callerCtx := req.Context()
 get_response:
-	httpresp, err := h.getResponse(req, unsafeOptions)
+	httpresp, err := h.getResponse(req, unsafeOptions, callerCtx)
 	if httpresp == nil && err != nil {
 		return nil, err
 	}
@@ -525,6 +530,7 @@ get_response:
 		if !gzipRetry && strings.Contains(err.Error(), "gzip: invalid header") {
 			gzipRetry = true
 			req.Header.Set("Accept-Encoding", "identity")
+			req.WithContext(callerCtx)
 			goto get_response
 		}
 		if !shouldIgnoreErrors {
@@ -635,9 +641,12 @@ type UnsafeOptions struct {
 }
 
 // getResponse returns response from safe / unsafe request
-func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (resp *http.Response, err error) {
+func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOptions, caller context.Context) (resp *http.Response, err error) {
 	if h.Options.Unsafe {
 		return h.doUnsafeWithOptions(req, unsafeOptions)
+	}
+	if caller == nil {
+		caller = req.Context()
 	}
 	last := &lastRedirect{}
 	ctx := req.Context()
@@ -646,6 +655,12 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 	// to be honoured before the internal deadline below replaces the context with
 	// the parent it was built on.
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// A send after the gzip retry starts from a request context a previous send
+	// already replaced with a deadline, and a stopped deadline reports no error:
+	// the caller's own context is the one that says whether it gave up.
+	if err := caller.Err(); err != nil {
 		return nil, err
 	}
 	// The caller's own layers sit above the deadline this request carries from an
@@ -677,7 +692,7 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		release()
 		return nil, last.err
 	}
-	if err != nil && last.resp != nil && req.Context().Err() == nil {
+	if err != nil && last.resp != nil && caller.Err() == nil && req.Context().Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
 		release()
