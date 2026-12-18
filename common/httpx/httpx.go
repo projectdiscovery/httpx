@@ -835,12 +835,15 @@ func StringBody(s string) io.ReadCloser {
 }
 
 // HasHeader reports whether headers set name. In -unsafe mode a -H line is kept
-// whole as the key ("Name: value"), so only the part before the colon is compared.
+// whole as the key ("Name: value"), possibly with embedded CRLF lines, so each
+// line's part before the colon is compared.
 func HasHeader(headers map[string][]string, name string) bool {
 	for key := range headers {
-		key, _, _ = strings.Cut(key, ":")
-		if strings.EqualFold(strings.TrimSpace(key), name) {
-			return true
+		for _, line := range strings.Split(key, "\n") {
+			line, _, _ = strings.Cut(line, ":")
+			if strings.EqualFold(strings.TrimSpace(line), name) {
+				return true
+			}
 		}
 	}
 	return false

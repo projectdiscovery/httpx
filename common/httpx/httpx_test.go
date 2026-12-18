@@ -833,3 +833,14 @@ func TestNewRequestOmitsAcceptCharset(t *testing.T) {
 	require.NotContains(t, req.Header, "Accept-Charset")
 	require.Equal(t, "httpx", req.Header.Get("User-Agent"))
 }
+
+func TestHasHeaderUnsafeMultiline(t *testing.T) {
+	headers := map[string][]string{
+		"X-Foo: v\r\nAuthorization: Bearer secret": {""},
+	}
+	require.True(t, HasHeader(headers, "Authorization"))
+	headers = map[string][]string{
+		"X-Foo: v\r\nCookie: session=secret": {""},
+	}
+	require.True(t, HasHeader(headers, "Cookie"))
+}
