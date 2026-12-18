@@ -771,6 +771,13 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	if headers != nil {
 		headers = headers.Clone()
 	}
+	initialHost := ""
+	if initialURL, parseErr := urlutil.ParseURL(targetURL, true); parseErr == nil {
+		initialHost = initialURL.Hostname()
+		if initialHost == "" {
+			initialHost = initialURL.Host
+		}
+	}
 	opts := *rawhttp.DefaultOptions
 	opts.Timeout = h.Options.Timeout
 	callerFastDialer := opts.FastDialer
@@ -787,13 +794,18 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	opts.FollowHostRedirects = false
 
 	currentURL := targetURL
+	hopHeaders := headers.Clone()
+	if hopHeaders == nil {
+		hopHeaders = http.Header{}
+	}
+	var previousURLs []*url.URL
 	for hops := 0; ; hops++ {
 		if callerFastDialer == nil && isHTTPSURL(currentURL) {
 			opts.FastDialer = h.getUnsafeDialer()
 		} else {
 			opts.FastDialer = callerFastDialer
 		}
-		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, headers, body, &opts)
+		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
 		if err != nil {
 			return nil, err
 		}
@@ -825,8 +837,47 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 				return nil, err
 			}
 		}
+		if currentParsed, parseErr := urlutil.ParseURL(currentURL, true); parseErr == nil {
+			previousURLs = append(previousURLs, currentParsed.URL)
+		}
+		hopHeaders, nextURL = h.unsafeRedirectHeaders(headers, initialHost, previousURLs, nextURL)
 		currentURL = nextURL
 	}
+}
+
+// unsafeRedirectHeaders builds the headers for the next redirect hop and
+// returns the URL to request. Custom headers leave the initial host scope on a
+// redirect to another host, and secret-file strategies follow the next URL.
+func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, previousURLs []*url.URL, nextURL string) (http.Header, string) {
+	nextHeaders := headers.Clone()
+	if nextHeaders == nil {
+		nextHeaders = http.Header{}
+	}
+	parsed, err := urlutil.ParseURL(nextURL, true)
+	if err != nil {
+		return nextHeaders, nextURL
+	}
+	nextHost := parsed.Hostname()
+	if nextHost == "" {
+		nextHost = parsed.Host
+	}
+	if !isSameHostOrSubdomain(nextHost, initialHost) {
+		nextHeaders.Del("Cookie")
+		nextHeaders.Del("Authorization")
+	}
+	if h.Options.AuthProvider != nil {
+		redirectReq := &http.Request{URL: parsed.URL, Header: nextHeaders}
+		for _, prevURL := range previousURLs {
+			for _, strategy := range h.Options.AuthProvider.LookupURL(prevURL) {
+				strategy.Remove(redirectReq)
+			}
+		}
+		for _, strategy := range h.Options.AuthProvider.LookupURL(parsed.URL) {
+			strategy.Apply(redirectReq)
+		}
+		nextURL = redirectReq.URL.String()
+	}
+	return nextHeaders, nextURL
 }
 
 func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
