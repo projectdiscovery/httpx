@@ -2377,7 +2377,9 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		r.ratelimiter.Take()
 	}
 	guessedCh := make(chan probeSend, 1)
-	go func() { guessedCh <- r.buildAndSend(target, scanopts, hp, method, url, guessed) }()
+	go func() {
+		guessedCh <- r.buildAndSend(context.Background(), target, scanopts, hp, method, url, guessed)
+	}()
 
 	otherURL := url.Clone()
 	otherURL.Scheme = other
@@ -2386,11 +2388,16 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 	} else if other == httpx.HTTPS && otherURL.Port() == "80" {
 		otherURL.UpdatePort("443")
 	}
-	// The other attempt takes its token against a context that ends when this
-	// race does: an attempt still queued for a token then stops instead of
-	// firing without one once Close stops the limiter.
+	// The other attempt's request and token wait share a context that ends when
+	// the race discards it: a request still in flight when the guessed answer is
+	// kept is cancelled instead of running on to its timeout and reading a body.
 	otherCtx, stopOther := context.WithCancel(context.Background())
-	defer stopOther()
+	otherKept := false
+	defer func() {
+		if !otherKept {
+			stopOther()
+		}
+	}()
 	otherCh := make(chan probeSend, 1)
 	startOther := func() {
 		go func() {
@@ -2398,7 +2405,7 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 				otherCh <- probeSend{err: errNoSchemeToken}
 				return
 			}
-			otherCh <- r.buildAndSend(target, scanopts, hp, method, otherURL, other)
+			otherCh <- r.buildAndSend(otherCtx, target, scanopts, hp, method, otherURL, other)
 		}()
 	}
 
@@ -2421,6 +2428,10 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		// half is still an answer, and it is the answer the target is reported on.
 		guessedSend = <-guessedCh
 		if guessedSend.err == nil {
+			// The other attempt is the one discarded: stop it and wait for it to
+			// return so it cannot outlive the scan and its client.
+			stopOther()
+			<-otherCh
 			return guessedSend
 		}
 	}
@@ -2432,6 +2443,7 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		// sent: the guessed attempt's failure is what the target reports
 		return guessedSend
 	}
+	otherKept = true
 	return otherSend
 }
 
@@ -2442,9 +2454,9 @@ var errNoSchemeToken = errors.New("no rate-limit token for the other scheme")
 // buildAndSend builds the request for protocol on url and sends it. The attempt
 // is bounded by the client timeout alone, as it is for a host whose scheme is
 // already known, so a response the client timeout cut is still the answer.
-func (r *Runner) buildAndSend(target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, protocol string) probeSend {
+func (r *Runner) buildAndSend(ctx context.Context, target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, protocol string) probeSend {
 	out := probeSend{url: url, protocol: protocol}
-	ctx := httpx.WithHost(context.Background(), url.Hostname(), target.CustomIP)
+	ctx = httpx.WithHost(httpx.WithDialCancel(ctx), url.Hostname(), target.CustomIP)
 	out.req, out.err = hp.NewRequestWithContext(ctx, method, url.String())
 	if out.err != nil {
 		return out
@@ -2593,7 +2605,7 @@ retry:
 		if r.ratelimiter != nil {
 			r.ratelimiter.Take()
 		}
-		send = r.buildAndSend(target, scanopts, hp, method, URL, protocol)
+		send = r.buildAndSend(context.Background(), target, scanopts, hp, method, URL, protocol)
 	}
 	URL, protocol = send.url, send.protocol
 	req, resp, err := send.req, send.resp, send.err
