@@ -861,7 +861,8 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 	if nextHost == "" {
 		nextHost = parsed.Host
 	}
-	if !isSameHostOrSubdomain(nextHost, initialHost) {
+	sameScope := isSameHostOrSubdomain(nextHost, initialHost)
+	if !sameScope {
 		deleteUnsafeHeader(nextHeaders, "Cookie")
 		deleteUnsafeHeader(nextHeaders, "Authorization")
 	}
@@ -874,6 +875,9 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 		}
 		for _, strategy := range h.Options.AuthProvider.LookupURL(parsed.URL) {
 			strategy.Apply(redirectReq)
+		}
+		if sameScope {
+			h.setCustomCookies(redirectReq)
 		}
 		nextURL = redirectReq.URL.String()
 	}
