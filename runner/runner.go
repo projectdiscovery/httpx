@@ -2088,13 +2088,79 @@ func (r *Runner) alternateAllowed(input, other *urlutil.URL) bool {
 // endpointAllowed reports whether the policy allows the endpoint a request to u
 // will use. A portless url carries no port for the policy to check and the
 // policy only looks at the ports it is given, so the port the request will
-// actually use comes from the scheme.
+// actually use comes from the scheme and is checked on its own: the hostname
+// rules match the whole argument, so an anchored allow rule such as
+// ^example\.com$ only matches the bare host and has to keep matching it.
 func (r *Runner) endpointAllowed(u *urlutil.URL) bool {
-	port := effectivePort(u.URL)
-	if port == "" {
+	if u == nil {
 		return true
 	}
-	return r.hp.NetworkPolicy.Validate(net.JoinHostPort(u.Hostname(), port))
+	if !r.hp.NetworkPolicy.Validate(u.Host) {
+		return false
+	}
+	if u.Port() != "" {
+		// The host argument already carried the port the request will use.
+		return true
+	}
+	port, err := strconv.Atoi(effectivePort(u.URL))
+	if err != nil {
+		return true
+	}
+	return r.hp.NetworkPolicy.ValidatePort(port)
+}
+
+// policyDecision is what the network policy leaves of one attempt.
+type policyDecision int
+
+const (
+	// policySend is an endpoint the policy allows.
+	policySend policyDecision = iota
+	// policySendOtherScheme is a denied endpoint whose other scheme is allowed:
+	// the attempt is made on that scheme instead.
+	policySendOtherScheme
+	// policySkipAttempt is a denied endpoint that another attempt covers, so it
+	// is dropped without an error rather than reported as a failed target.
+	policySkipAttempt
+	// policyBlockInput is a denied endpoint with nothing allowed to fall back on.
+	policyBlockInput
+)
+
+// schemeAllowed reports whether the policy allows the endpoint u reaches when
+// it is sent on scheme.
+func (r *Runner) schemeAllowed(u *urlutil.URL, scheme string) bool {
+	other := u.Clone()
+	other.Scheme = scheme
+	return r.endpointAllowed(other)
+}
+
+// decidePolicy reports what may be sent for an attempt on protocol. A portless
+// input carries no port for the policy to check, so the endpoint is resolved
+// from the scheme. A guessed scheme that is denied falls back to the other one
+// rather than dropping the input, an attempt another one covers is skipped
+// quietly, and an input that named the denied scheme is blocked.
+func (r *Runner) decidePolicy(protocol, inputScheme string, guessed bool, u *urlutil.URL) (string, policyDecision) {
+	if r.endpointAllowed(u) {
+		return protocol, policySend
+	}
+	other := httpx.HTTP
+	if protocol == httpx.HTTP {
+		other = httpx.HTTPS
+	}
+	if !r.schemeAllowed(u, other) {
+		return protocol, policyBlockInput
+	}
+	switch {
+	case guessed:
+		// The host's scheme is unknown: the allowed scheme is the one tried.
+		return other, policySendOtherScheme
+	case inputScheme == protocol:
+		// The input named the scheme the policy denies.
+		return protocol, policyBlockInput
+	default:
+		// This attempt's scheme is not the input's: -probe, an upgrade, or the
+		// scheme retry. The input's own attempt is the one that reports.
+		return protocol, policySkipAttempt
+	}
 }
 
 // probeTargetHost names the host:port a retry has to re-parse once a scheme race
@@ -2366,6 +2432,9 @@ retry:
 	if err != nil {
 		return Result{URL: target.Host, Input: origInput, Err: err}
 	}
+	// The scheme the input itself named, empty for a bare host, before the
+	// attempt's own scheme replaces it.
+	inputScheme := URL.Scheme
 
 	// check if we have to skip the host:port as a result of a previous failure
 	hostPort := pinnedKey(net.JoinHostPort(URL.Host, URL.Port()), target.CustomIP)
@@ -2387,9 +2456,19 @@ retry:
 	// The scheme is known now, so a portless input has a port the policy can be
 	// asked about: without this the policy sees a bare host and a denied default
 	// port is reached, through a proxy as well as directly.
-	if !r.endpointAllowed(URL) {
-		gologger.Debug().Msgf("Skipping target due to network policy: %s:%s\n", URL.Hostname(), effectivePort(URL.URL))
-		return Result{URL: target.Host, Input: origInput, Err: errors.New("target host is not allowed by network policy")}
+	guessedScheme := origProtocol == httpx.HTTPorHTTPS || origProtocol == httpx.HTTPandHTTPS
+	if chosen, decision := r.decidePolicy(protocol, inputScheme, guessedScheme, URL); decision != policySend {
+		switch decision {
+		case policySendOtherScheme:
+			gologger.Debug().Msgf("Network policy denies %s for %s, trying %s\n", protocol, URL.Hostname(), chosen)
+			protocol, URL.Scheme = chosen, chosen
+		case policySkipAttempt:
+			gologger.Debug().Msgf("Network policy denies %s for %s, this attempt is skipped\n", protocol, URL.Hostname())
+			return Result{Input: origInput}
+		default:
+			gologger.Debug().Msgf("Skipping target due to network policy: %s:%s\n", URL.Hostname(), effectivePort(URL.URL))
+			return Result{URL: target.Host, Input: origInput, Err: errors.New("target host is not allowed by network policy")}
+		}
 	}
 
 	if !strings.Contains(target.Host, URL.Port()) {
@@ -2449,7 +2528,8 @@ retry:
 	// handshake: a port that does not speak TLS fails there and the response
 	// kept above is restored. Unsafe mode bypasses the scheme retry entirely.
 	if err == nil && !tlsUpgraded && !scanopts.Unsafe && origProtocol == httpx.HTTPorHTTPS &&
-		protocol == httpx.HTTP && resp != nil && resp.StatusCode == http.StatusBadRequest {
+		protocol == httpx.HTTP && resp != nil && resp.StatusCode == http.StatusBadRequest &&
+		r.schemeAllowed(URL, httpx.HTTPS) {
 		keptResp, keptReq, keptURL, keptProtocol = resp, req, URL.Clone(), protocol
 		protocol = httpx.HTTPS
 		tlsUpgraded = true
