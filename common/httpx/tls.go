@@ -65,7 +65,11 @@ func (h *HTTPX) ZTLSGrab(r *http.Response) *clients.Response {
 	host = net.JoinHostPort(hostname, fmt.Sprint(port))
 	ctx, cancel := context.WithTimeout(PinnedContext(r.Request), h.Options.Timeout)
 	defer cancel()
-	tlsConn, err := h.Dialer.DialTLS(ctx, "tcp", host)
+	dialer, err := h.ztlsGrabDialer(r)
+	if err != nil {
+		return nil
+	}
+	tlsConn, err := dialer.DialTLS(ctx, "tcp", host)
 	if err != nil {
 		return nil
 	}

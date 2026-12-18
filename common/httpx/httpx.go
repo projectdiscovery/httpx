@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/microcosm-cc/bluemonday"
@@ -37,15 +38,22 @@ import (
 
 // HTTPX represent an instance of the library client
 type HTTPX struct {
-	client        *retryablehttp.Client
-	client2       *http.Client
-	Filters       []Filter
-	Options       *Options
-	htmlPolicy    *bluemonday.Policy
-	CustomHeaders map[string][]string
-	cdn           *cdncheck.Client
-	Dialer        *fastdialer.Dialer
-	NetworkPolicy *networkpolicy.NetworkPolicy
+	client           *retryablehttp.Client
+	client2          *http.Client
+	Filters          []Filter
+	Options          *Options
+	htmlPolicy       *bluemonday.Policy
+	CustomHeaders    map[string][]string
+	cdn              *cdncheck.Client
+	Dialer           *fastdialer.Dialer
+	NetworkPolicy    *networkpolicy.NetworkPolicy
+	unsafeDialerOnce sync.Once
+	unsafeDialer     *fastdialer.Dialer
+
+	// ztlsProxyDialers caches dialers that reach targets through a proxy,
+	// used by ZTLSGrab so that the TLS grab follows the proxy of the request.
+	ztlsProxyMu      sync.Mutex
+	ztlsProxyDialers map[string]*fastdialer.Dialer
 }
 
 // New httpx instance
@@ -660,7 +668,12 @@ get_response:
 
 	if !h.Options.Unsafe && h.Options.TLSGrab {
 		if h.Options.ZTLS {
-			resp.TLSData = h.ZTLSGrab(httpresp)
+			// ZTLSGrab opens its own TLS connection, so only run it when the
+			// response came over HTTPS. Responses received through the ztls
+			// dialer have no resp.TLS, so check the scheme of the request.
+			if httpresp.Request != nil && httpresp.Request.URL != nil && httpresp.Request.URL.Scheme == "https" {
+				resp.TLSData = h.ZTLSGrab(httpresp)
+			}
 		} else {
 			// extracts TLS data if any
 			resp.TLSData = h.TLSGrab(httpresp)
@@ -1020,9 +1033,179 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	if err != nil {
 		return nil, err
 	}
-	options := rawhttp.DefaultOptions
-	options.Timeout = h.Options.Timeout
-	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
+	if headers != nil {
+		headers = headers.Clone()
+	}
+	opts := *rawhttp.DefaultOptions
+	opts.Timeout = h.Options.Timeout
+	callerFastDialer := opts.FastDialer
+	follow := opts.FollowRedirects || opts.FollowHostRedirects
+	hostOnly := opts.FollowHostRedirects
+	maxRedirects := opts.MaxRedirects
+	if h.Options.MaxRedirects > 0 {
+		maxRedirects = h.Options.MaxRedirects
+	}
+	// Drive redirects hop-by-hop so each redirect goes through OnRedirect
+	// (e.g. rate limiting and context cancellation) instead of rawhttp
+	// sending redirect hops internally outside the limiter.
+	opts.FollowRedirects = false
+	opts.FollowHostRedirects = false
+
+	currentURL := targetURL
+	for hops := 0; ; hops++ {
+		if callerFastDialer == nil && isHTTPSURL(currentURL) {
+			opts.FastDialer = h.getUnsafeDialer()
+		} else {
+			opts.FastDialer = callerFastDialer
+		}
+		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, headers, body, &opts)
+		if err != nil {
+			return nil, err
+		}
+		if !follow || hops >= maxRedirects || !isUnsafeRedirect(resp.StatusCode) {
+			return resp, nil
+		}
+		loc := unsafeHeaderValue(resp.Header, "Location")
+		if loc == "" {
+			return resp, nil
+		}
+		nextURL, err := resolveUnsafeRedirect(currentURL, loc)
+		if err != nil {
+			return resp, nil
+		}
+		if hostOnly && !sameUnsafeOrigin(currentURL, nextURL) {
+			return resp, nil
+		}
+		// Release the current hop's connection before waiting in OnRedirect.
+		_, copyErr := io.Copy(io.Discard, resp.Body)
+		closeErr := resp.Body.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if h.Options.OnRedirect != nil {
+			if err := h.Options.OnRedirect(req.Context()); err != nil {
+				return nil, err
+			}
+		}
+		currentURL = nextURL
+	}
+}
+
+func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
+	h.unsafeDialerOnce.Do(func() {
+		fdOpts := fastdialer.DefaultOptions
+		if h.Options != nil && h.Options.Timeout > 0 {
+			fdOpts.DialerTimeout = h.Options.Timeout
+		}
+		dialer, err := fastdialer.NewDialer(fdOpts)
+		if err == nil {
+			h.unsafeDialer = dialer
+		}
+	})
+	return h.unsafeDialer
+}
+
+func isHTTPSURL(rawURL string) bool {
+	return len(rawURL) >= len("https://") && asciiEqualFold(rawURL[:len("https://")], "https://")
+}
+
+func isUnsafeRedirect(statusCode int) bool {
+	return statusCode >= http.StatusMultipleChoices && statusCode < http.StatusBadRequest && statusCode != http.StatusNotModified
+}
+
+func unsafeHeaderValue(headers http.Header, name string) string {
+	for k, vals := range headers {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
+	u, err := urlutil.ParseURL(currentURL, true)
+	if err != nil {
+		return "", err
+	}
+	protocol, port := "http", ":80"
+	if strings.HasPrefix(strings.ToLower(currentURL), "https://") {
+		protocol, port = "https", ":443"
+	}
+	host := u.Host
+	if !strings.Contains(host, ":") {
+		host += port
+	}
+	switch {
+	case strings.HasPrefix(loc, "//"):
+		return protocol + ":" + loc, nil
+	case strings.HasPrefix(loc, "/"):
+		return fmt.Sprintf("%s://%s%s", protocol, host, loc), nil
+	default:
+		if ref, err := url.Parse(loc); err == nil && !ref.IsAbs() {
+			return u.ResolveReference(ref).String(), nil
+		}
+		return loc, nil
+	}
+}
+
+func sameUnsafeOrigin(currentURL, nextURL string) bool {
+	cur, err := urlutil.ParseURL(currentURL, true)
+	if err != nil {
+		return false
+	}
+	next, err := urlutil.ParseURL(nextURL, true)
+	if err != nil {
+		return false
+	}
+	curScheme := strings.ToLower(cur.Scheme)
+	nextScheme := strings.ToLower(next.Scheme)
+	if curScheme == "" || curScheme != nextScheme {
+		return false
+	}
+	curHost := cur.Hostname()
+	if curHost == "" || !asciiEqualFold(curHost, next.Hostname()) {
+		return false
+	}
+	return defaultUnsafePort(curScheme, cur.Port()) == defaultUnsafePort(nextScheme, next.Port())
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func defaultUnsafePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // FrameUnsafeBody returns a copy of headers with the body's Content-Length and a

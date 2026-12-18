@@ -1869,6 +1869,12 @@ func TestRunner_pathDispatchAfterStop(t *testing.T) {
 	}
 }
 
+func TestRunner_pathTrimsCommaSeparatedValues(t *testing.T) {
+	r := &Runner{options: &Options{RequestURIs: "/one, /two"}}
+	r.prepareInputPaths()
+	require.Equal(t, []string{"/one", "/two"}, r.options.requestURIs)
+}
+
 func TestRunner_outputFailureSkipsDelay(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer srv.Close()

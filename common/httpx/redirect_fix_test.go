@@ -14,12 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
 func testResponse(req *http.Request, status int, location, body, proto string) *http.Response {
 	header := http.Header{}
 	if location != "" {
