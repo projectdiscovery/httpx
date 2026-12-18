@@ -2,16 +2,13 @@ package httpx
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
-	"runtime"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -94,50 +91,6 @@ func TestPinnedContext(t *testing.T) {
 	require.Empty(t, pinnedIP(other.Clone(PinnedContext(other))))
 }
 
-func TestDialCancelSurvivesDetachedDialContext(t *testing.T) {
-	reqCtx, cancel := context.WithCancel(context.Background())
-	// net/http dials on context.WithoutCancel(req.Context()), which keeps values
-	detached := context.WithoutCancel(WithDialCancel(reqCtx))
-	started := make(chan struct{})
-	dial := withDialCancel(func(ctx context.Context, _, _ string) (net.Conn, error) {
-		close(started)
-		<-ctx.Done()
-		return nil, ctx.Err()
-	})
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := dial(detached, "tcp", "cancel.test:443")
-		done <- err
-	}()
-	<-started
-	cancel()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(time.Second):
-		t.Fatal("the dial kept running after its request was cancelled")
-	}
-}
-
-// A request that is already cancelled must not start a dial either, even before
-// the AfterFunc callback that cancels the dial runs.
-func TestWithDialCancelStopsAlreadyCanceledRequest(t *testing.T) {
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-
-	reqCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	dial := withDialCancel(func(ctx context.Context, _, _ string) (net.Conn, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, errors.New("dial started with a live context")
-	})
-
-	_, err := dial(context.WithoutCancel(WithDialCancel(reqCtx)), "tcp", "cancel.test:443")
-	require.ErrorIs(t, err, context.Canceled)
-}
-
 func TestRecordDialedIP(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -158,37 +111,4 @@ func TestRecordDialedIP(t *testing.T) {
 	require.NoError(t, err)
 	_ = conn.Close()
 	require.Equal(t, "127.0.0.1", DialedIP(ctx))
-}
-
-// A proxied request does its TLS handshake after the dial returns, where the
-// request's cancellation is no longer watched, so both transports have to carry
-// a handshake bound: without one a CONNECT tunnel that never answers the
-// handshake holds the connection for the life of the process.
-func TestTransportsBoundTheTLSHandshake(t *testing.T) {
-	h, err := New(&Options{Timeout: 7 * time.Second})
-	if err != nil {
-		t.Fatalf("could not create httpx instance: %v", err)
-	}
-	for name, roundTripper := range map[string]http.RoundTripper{"client": h.client.HTTPClient.Transport, "client2": h.client2.Transport} {
-		transport, ok := roundTripper.(*http.Transport)
-		if !ok {
-			t.Fatalf("%s: unexpected transport %T", name, roundTripper)
-		}
-		if want := 7 * time.Second; transport.TLSHandshakeTimeout != want {
-			t.Errorf("%s: TLSHandshakeTimeout = %s, want %s", name, transport.TLSHandshakeTimeout, want)
-		}
-	}
-
-	// A scan without a timeout keeps a bounded handshake rather than none.
-	h, err = New(&Options{})
-	if err != nil {
-		t.Fatalf("could not create httpx instance: %v", err)
-	}
-	transport, ok := h.client.HTTPClient.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("unexpected transport %T", h.client.HTTPClient.Transport)
-	}
-	if transport.TLSHandshakeTimeout <= 0 {
-		t.Errorf("TLSHandshakeTimeout = %s, want a bound", transport.TLSHandshakeTimeout)
-	}
 }

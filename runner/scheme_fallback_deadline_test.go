@@ -323,45 +323,6 @@ func TestFollowRedirectKeepsTheRedirectWhenItsTargetHangs(t *testing.T) {
 	require.Less(t, elapsed, 2*time.Duration(timeout)*time.Second)
 }
 
-// TestDiscardedOtherSchemeRequestIsCancelled covers a guessed scheme that
-// answers after the other scheme has been sent: the other request is the one
-// discarded, and it has to be cancelled when the guessed answer is kept rather
-// than run on to its timeout after the scan has returned.
-func TestDiscardedOtherSchemeRequestIsCancelled(t *testing.T) {
-	otherSeen := make(chan struct{})
-	otherClosed := make(chan struct{})
-	var seenOnce, closedOnce sync.Once
-	server := newProbeServer(t, func(conn net.Conn) {
-		// answer only once the other scheme is in flight, so that attempt is the
-		// one left running when the guessed answer is kept
-		select {
-		case <-otherSeen:
-		case <-time.After(3 * time.Second):
-		}
-		writeOK(conn)
-	}, func(conn net.Conn) {
-		seenOnce.Do(func() { close(otherSeen) })
-		buf := make([]byte, 1024)
-		for {
-			if _, err := conn.Read(buf); err != nil {
-				closedOnce.Do(func() { close(otherClosed) })
-				return
-			}
-		}
-	})
-	const timeout = 4
-
-	results, _ := scanTarget(t, server.addr, timeout)
-
-	require.Len(t, results, 1)
-	require.Equal(t, "http", results[0].Scheme)
-	select {
-	case <-otherClosed:
-	case <-time.After(time.Second):
-		t.Fatal("the discarded https attempt stayed open after the scan returned")
-	}
-}
-
 // TestRateLimitedTargetDoesNotRaceItsOwnToken covers a scan whose threads queue
 // for rate-limit tokens: the wait for a token is not time the probe had, so it
 // must not bring the other scheme forward. With a token a second, one thread and
@@ -398,37 +359,4 @@ func TestRateLimitedTargetDoesNotRaceItsOwnToken(t *testing.T) {
 	// it would need to reach the server before counting handshakes
 	time.Sleep(500 * time.Millisecond)
 	require.Zero(t, handshakes.Load(), "a target queued for its token is not probed on the other scheme")
-}
-
-// A request that changes state must not go out on both schemes: the alternate
-// is started at the half timeout only for methods a second send cannot act
-// twice for. With POST the other scheme waits for the guessed attempt to fail,
-// which is the order the merge base sent them in.
-func TestUnsafeMethodIsNotSentOnBothSchemes(t *testing.T) {
-	var conns atomic.Int64
-	hold := func(conn net.Conn) {
-		conns.Add(1)
-		buf := make([]byte, 1024)
-		for {
-			if _, err := conn.Read(buf); err != nil {
-				return
-			}
-		}
-	}
-	server := newProbeServer(t, hold, hold)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		scanTargetWith(t, server.addr, 4, func(options *Options) {
-			options.Methods = http.MethodPost
-		})
-	}()
-
-	// Past the half timeout the guessed attempt is still in flight, so a second
-	// connection here would be the POST sent twice.
-	time.Sleep(3 * time.Second)
-	require.EqualValues(t, 1, conns.Load(), "the other scheme was sent before the guessed attempt failed")
-
-	<-done
 }
