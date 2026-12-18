@@ -451,10 +451,12 @@ func newFastdialerOptions(options *Options) fastdialer.Options {
 // Do http request
 func (h *HTTPX) Do(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*Response, error) {
 	timeStart := time.Now()
+	callerCtx := req.Context()
 	defer func() {
 		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
 			deadline.stop()
 		}
+		req.WithContext(callerCtx)
 	}()
 
 	var gzipRetry bool
@@ -677,7 +679,7 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		release()
 		return nil, last.err
 	}
-	if err != nil && last.resp != nil && req.Context().Err() == nil {
+	if err != nil && last.resp != nil && callerCtx.Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
 		release()
