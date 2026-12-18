@@ -69,6 +69,7 @@ func (h *HTTPX) ZTLSGrab(r *http.Response) *clients.Response {
 	if err != nil {
 		return nil
 	}
+	defer func() { _ = tlsConn.Close() }()
 	ztlsConn, ok := (tlsConn).(*zmaptls.Conn)
 	if !ok {
 		return nil
