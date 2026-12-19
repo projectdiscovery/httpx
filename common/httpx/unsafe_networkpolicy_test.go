@@ -1,0 +1,150 @@
+package httpx
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/projectdiscovery/networkpolicy"
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/stretchr/testify/require"
+)
+
+// newUnsafePolicyClient returns an -unsafe client whose network policy denies
+// the given port.
+func newUnsafePolicyClient(t *testing.T, deniedPort int) *HTTPX {
+	t.Helper()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{deniedPort}})
+	require.NoError(t, err)
+
+	options := DefaultOptions
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.NetworkPolicy = np
+
+	client, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(client.Dialer.Close)
+
+	return client
+}
+
+func serverPort(t *testing.T, server *httptest.Server) int {
+	t.Helper()
+
+	_, portText, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portText)
+	require.NoError(t, err)
+
+	return port
+}
+
+// TestUnsafeRedirect_NetworkPolicyBlocksDeniedHop covers a target that
+// redirects to an address the network policy denies. The hop must not be
+// sent.
+func TestUnsafeRedirect_NetworkPolicyBlocksDeniedHop(t *testing.T) {
+	var deniedHits atomic.Int32
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deniedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	allowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, denied.URL+"/internal", http.StatusFound)
+	}))
+	defer allowed.Close()
+
+	client := newUnsafePolicyClient(t, serverPort(t, denied))
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, allowed.URL+"/start", nil)
+	require.NoError(t, err)
+
+	_, _ = client.Do(req, UnsafeOptions{})
+	require.Zero(t, deniedHits.Load(), "the redirect hop reached an address the network policy denies")
+}
+
+// TestUnsafe_NetworkPolicyBlocksDeniedTarget covers a plain HTTP -unsafe
+// request sent straight to a denied address.
+func TestUnsafe_NetworkPolicyBlocksDeniedTarget(t *testing.T) {
+	var deniedHits atomic.Int32
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deniedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	client := newUnsafePolicyClient(t, serverPort(t, denied))
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, denied.URL+"/", nil)
+	require.NoError(t, err)
+
+	_, err = client.Do(req, UnsafeOptions{})
+	require.Error(t, err)
+	require.Zero(t, deniedHits.Load(), "the request reached an address the network policy denies")
+}
+
+// TestUnsafeRedirect_NetworkPolicyAllowsPermittedHop makes sure a policy that
+// does not deny the redirect target still lets the hop through.
+func TestUnsafeRedirect_NetworkPolicyAllowsPermittedHop(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/next", http.StatusFound)
+	}))
+	defer start.Close()
+
+	// Deny a port that neither server listens on.
+	unused, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	unusedPort := unused.Addr().(*net.TCPAddr).Port
+	require.NoError(t, unused.Close())
+
+	client := newUnsafePolicyClient(t, unusedPort)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+	require.NoError(t, err)
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(1), targetHits.Load())
+}
+
+// TestUnsafeRedirect_NetworkPolicyBlocksDeniedHTTPSHop covers the same
+// redirect over HTTPS, where the unsafe dialer had no policy at all.
+func TestUnsafeRedirect_NetworkPolicyBlocksDeniedHTTPSHop(t *testing.T) {
+	var deniedHits atomic.Int32
+	denied := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deniedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	allowed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, denied.URL+"/internal", http.StatusFound)
+	}))
+	defer allowed.Close()
+
+	client := newUnsafePolicyClient(t, serverPort(t, denied))
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, allowed.URL+"/start", nil)
+	require.NoError(t, err)
+
+	_, _ = client.Do(req, UnsafeOptions{})
+	require.Zero(t, deniedHits.Load(), "the HTTPS redirect hop reached an address the network policy denies")
+}

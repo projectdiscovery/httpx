@@ -800,7 +800,11 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	}
 	var previousURLs []*url.URL
 	for hops := 0; ; hops++ {
-		if callerFastDialer == nil && isHTTPSURL(currentURL) {
+		// The unsafe dialer carries the network policy, so a hop to a denied
+		// address fails instead of reaching it. Plain HTTP otherwise dials
+		// with net.DialTimeout, which checks nothing, so it uses the same
+		// dialer whenever the policy restricts anything.
+		if callerFastDialer == nil && (isHTTPSURL(currentURL) || networkPolicyHasRules(h.NetworkPolicy)) {
 			opts.FastDialer = h.getUnsafeDialer()
 		} else {
 			opts.FastDialer = callerFastDialer
@@ -960,12 +964,27 @@ func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 		if h.Options != nil && h.Options.Timeout > 0 {
 			fdOpts.DialerTimeout = h.Options.Timeout
 		}
+		// Without the policy, -unsafe requests and their redirects reach
+		// addresses that -exclude, -allow and -deny rule out.
+		if h.NetworkPolicy != nil {
+			fdOpts.NetworkPolicy = h.NetworkPolicy
+		}
 		dialer, err := fastdialer.NewDialer(fdOpts)
 		if err == nil {
 			h.unsafeDialer = dialer
 		}
 	})
 	return h.unsafeDialer
+}
+
+// networkPolicyHasRules reports whether np restricts any host, address, port
+// or scheme.
+func networkPolicyHasRules(np *networkpolicy.NetworkPolicy) bool {
+	if np == nil || np.Options == nil {
+		return false
+	}
+	o := np.Options
+	return len(o.DenyList)+len(o.AllowList)+len(o.AllowSchemeList)+len(o.DenySchemeList)+len(o.AllowPortList)+len(o.DenyPortList) > 0
 }
 
 func isHTTPSURL(rawURL string) bool {
