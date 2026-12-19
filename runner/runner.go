@@ -2424,6 +2424,11 @@ retry:
 	var authHeaders []string
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
+			if scanopts.Unsafe {
+				// A -H Cookie line is a raw header key in unsafe mode. Merge it
+				// first, or a cookie strategy adds a second Cookie line.
+				httpx.MergeUnsafeCookieHeaders(req.Header)
+			}
 			before := req.Header.Clone()
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
