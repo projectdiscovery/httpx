@@ -148,3 +148,41 @@ func TestUnsafeRedirect_NetworkPolicyBlocksDeniedHTTPSHop(t *testing.T) {
 	_, _ = client.Do(req, UnsafeOptions{})
 	require.Zero(t, deniedHits.Load(), "the HTTPS redirect hop reached an address the network policy denies")
 }
+
+// TestUnsafeRedirect_NetworkPolicyBlocksDeniedScheme covers a policy that
+// denies a scheme. The dialer never sees the scheme, so each hop's URL is
+// checked before it is sent.
+func TestUnsafeRedirect_NetworkPolicyBlocksDeniedScheme(t *testing.T) {
+	var plainHits atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer plain.Close()
+
+	start := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/downgraded", http.StatusFound)
+	}))
+	defer start.Close()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenySchemeList: []string{"http"}})
+	require.NoError(t, err)
+
+	options := DefaultOptions
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.NetworkPolicy = np
+
+	client, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(client.Dialer.Close)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+	require.NoError(t, err)
+
+	_, _ = client.Do(req, UnsafeOptions{})
+	require.Zero(t, plainHits.Load(), "the redirect downgraded to a scheme the network policy denies")
+}

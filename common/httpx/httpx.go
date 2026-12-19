@@ -809,6 +809,11 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		} else {
 			opts.FastDialer = callerFastDialer
 		}
+		// The dialer checks only the host and address, so the scheme lists of
+		// the policy are checked on the full URL of every hop here.
+		if h.NetworkPolicy != nil && !h.NetworkPolicy.Validate(currentURL) {
+			return nil, fmt.Errorf("network policy denies %s", currentURL)
+		}
 		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
 		if err != nil {
 			return nil, err
@@ -964,6 +969,9 @@ func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 		if h.Options != nil && h.Options.Timeout > 0 {
 			fdOpts.DialerTimeout = h.Options.Timeout
 		}
+		// Plain HTTP used to resolve through the system resolver, so keep it
+		// as the fallback when the built-in resolvers cannot answer.
+		fdOpts.EnableFallback = true
 		// Without the policy, -unsafe requests and their redirects reach
 		// addresses that -exclude, -allow and -deny rule out.
 		if h.NetworkPolicy != nil {
