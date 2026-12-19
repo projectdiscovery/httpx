@@ -993,8 +993,9 @@ func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 		if h.Options != nil && h.Options.Timeout > 0 {
 			fdOpts.DialerTimeout = h.Options.Timeout
 		}
-		// Plain HTTP used to resolve through the system resolver, so keep it
-		// as the fallback when the built-in resolvers cannot answer.
+		// Without policy rules, plain HTTP dials with net.DialTimeout, which
+		// resolves through the system resolver, so keep that resolver as the
+		// fallback when the built-in ones cannot answer.
 		fdOpts.EnableFallback = true
 		// Custom resolvers replace the built-in ones and turn off the system
 		// fallback, the same rule newFastdialerOptions applies.

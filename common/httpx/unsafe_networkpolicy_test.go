@@ -266,3 +266,67 @@ func TestUnsafeRedirect_DeniedHopKeepsBodyWithoutLimit(t *testing.T) {
 	require.Equal(t, http.StatusFound, resp.StatusCode)
 	require.Equal(t, "hello", string(resp.Data))
 }
+
+// TestUnsafe_CustomResolversWithNetworkPolicy covers -r in unsafe mode. A
+// name that only the custom resolver knows must resolve, over HTTP and HTTPS,
+// and the policy must judge the address it resolves to, so a private address
+// behind a public-looking name is still denied.
+func TestUnsafe_CustomResolversWithNetworkPolicy(t *testing.T) {
+	dnsAddr := startTestDNS(t, "127.0.0.1")
+
+	var hits atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	plain := httptest.NewServer(handler)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(handler)
+	defer secure.Close()
+
+	for _, tc := range []struct {
+		name   string
+		policy networkpolicy.Options
+		allow  bool
+	}{
+		// a rule that does not match makes plain HTTP use the unsafe dialer too
+		{name: "unused port denied", policy: networkpolicy.Options{DenyPortList: []int{1}}, allow: true},
+		{name: "resolved address denied", policy: networkpolicy.Options{DenyList: []string{"127.0.0.1"}}, allow: false},
+	} {
+		for _, server := range []*httptest.Server{plain, secure} {
+			scheme := "http"
+			if server == secure {
+				scheme = "https"
+			}
+			t.Run(tc.name+"/"+scheme, func(t *testing.T) {
+				np, err := networkpolicy.New(tc.policy)
+				require.NoError(t, err)
+
+				options := DefaultOptions
+				options.Unsafe = true
+				options.CdnCheck = "false"
+				options.Timeout = 5 * time.Second
+				options.RetryMax = 0
+				options.NetworkPolicy = np
+				options.Resolvers = []string{dnsAddr}
+				client, err := New(&options)
+				require.NoError(t, err)
+				t.Cleanup(client.Dialer.Close)
+
+				hits.Store(0)
+				target := scheme + "://pinned.test:" + strconv.Itoa(serverPort(t, server)) + "/"
+				req, err := retryablehttp.NewRequest(http.MethodGet, target, nil)
+				require.NoError(t, err)
+				resp, err := client.Do(req, UnsafeOptions{})
+				if tc.allow {
+					require.NoError(t, err)
+					require.Equal(t, http.StatusOK, resp.StatusCode)
+					require.EqualValues(t, 1, hits.Load(), "the custom resolver's answer was not used")
+				} else {
+					require.Error(t, err)
+					require.Zero(t, hits.Load(), "a name resolving to a denied address was reached")
+				}
+			})
+		}
+	}
+}
