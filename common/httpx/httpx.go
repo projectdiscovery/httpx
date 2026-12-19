@@ -1040,6 +1040,12 @@ func schemeAllowed(np *networkpolicy.NetworkPolicy, rawURL string) bool {
 		scheme = "http"
 	}
 	scheme = strings.ToLower(scheme)
+	if scheme != "http" && scheme != "https" {
+		// rawhttp sends any URL without an https:// prefix as plain HTTP,
+		// so a scheme such as ftp:// would reach the target over a
+		// transport the scheme lists never saw. Reject it.
+		return false
+	}
 	if _, denied := np.DenySchemeList[scheme]; denied {
 		return false
 	}

@@ -215,6 +215,8 @@ func TestSchemeAllowed_KeepsHostAllowRules(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, schemeAllowed(deny, "http://example.com/"))
 	require.True(t, schemeAllowed(deny, "https://example.com/"))
+	// rawhttp sends ftp:// as plain HTTP, so it must not slip past a deny on http.
+	require.False(t, schemeAllowed(deny, "ftp://127.0.0.1:8080/internal"))
 
 	require.True(t, schemeAllowed(nil, "http://example.com/"))
 
