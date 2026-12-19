@@ -902,6 +902,13 @@ func deleteUnsafeHeader(headers http.Header, name string) {
 	}
 }
 
+// MergeUnsafeCookieHeaders moves the raw "Cookie: ..." keys that unsafe mode
+// keeps for -H lines into the canonical Cookie header, so a cookie auth
+// strategy applied afterwards adds to that one line instead of a second one.
+func MergeUnsafeCookieHeaders(headers http.Header) {
+	mergeUnsafeCookieHeaders(headers)
+}
+
 // mergeUnsafeCookieHeaders moves raw "Cookie: ..." keys into the canonical
 // Cookie header so strategies can remove and replace cookies by name.
 func mergeUnsafeCookieHeaders(headers http.Header) {
