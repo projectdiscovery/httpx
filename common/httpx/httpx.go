@@ -799,23 +799,34 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		hopHeaders = http.Header{}
 	}
 	var previousURLs []*url.URL
+	// lastResp is the redirect response of the previous hop, kept with its
+	// body so it can be reported when the next hop cannot be followed, the
+	// same way the default client reports it.
+	var lastResp *http.Response
 	for hops := 0; ; hops++ {
 		// The unsafe dialer carries the network policy, so a hop to a denied
 		// address fails instead of reaching it. Plain HTTP otherwise dials
 		// with net.DialTimeout, which checks nothing, so it uses the same
 		// dialer whenever the policy restricts anything.
-		if callerFastDialer == nil && (isHTTPSURL(currentURL) || networkPolicyHasRules(h.NetworkPolicy)) {
+		if callerFastDialer == nil && (isHTTPSURL(currentURL) || NetworkPolicyHasFilters(h.NetworkPolicy)) {
 			opts.FastDialer = h.getUnsafeDialer()
 		} else {
 			opts.FastDialer = callerFastDialer
 		}
-		// The dialer checks only the host and address, so the scheme lists of
-		// the policy are checked on the full URL of every hop here.
-		if h.NetworkPolicy != nil && !h.NetworkPolicy.Validate(currentURL) {
-			return nil, fmt.Errorf("network policy denies %s", currentURL)
+		// The dialer never sees the scheme, so the scheme lists of the policy
+		// are checked here for every hop.
+		if !schemeAllowed(h.NetworkPolicy, currentURL) {
+			if lastResp != nil {
+				return lastResp, nil
+			}
+			return nil, fmt.Errorf("network policy denies the scheme of %s", currentURL)
 		}
 		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
 		if err != nil {
+			if lastResp != nil && req.Context().Err() == nil {
+				gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, err)
+				return lastResp, nil
+			}
 			return nil, err
 		}
 		if !follow || hops >= maxRedirects || !isUnsafeRedirect(resp.StatusCode) {
@@ -832,15 +843,21 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		if hostOnly && !sameUnsafeOrigin(currentURL, nextURL) {
 			return resp, nil
 		}
-		// Release the current hop's connection before waiting in OnRedirect.
-		_, copyErr := io.Copy(io.Discard, resp.Body)
+		// Release the current hop's connection before waiting in OnRedirect,
+		// keeping the body in case this response has to be reported.
+		redirectBody, readErr := io.ReadAll(io.LimitReader(resp.Body, h.Options.MaxResponseBodySizeToRead))
+		if readErr == nil {
+			_, readErr = io.Copy(io.Discard, resp.Body)
+		}
 		closeErr := resp.Body.Close()
-		if copyErr != nil {
-			return nil, copyErr
+		if readErr != nil {
+			return nil, readErr
 		}
 		if closeErr != nil {
 			return nil, closeErr
 		}
+		resp.Body = io.NopCloser(bytes.NewReader(redirectBody))
+		lastResp = resp
 		if h.Options.OnRedirect != nil {
 			if err := h.Options.OnRedirect(req.Context()); err != nil {
 				return nil, err
@@ -985,14 +1002,36 @@ func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 	return h.unsafeDialer
 }
 
-// networkPolicyHasRules reports whether np restricts any host, address, port
-// or scheme.
-func networkPolicyHasRules(np *networkpolicy.NetworkPolicy) bool {
+// NetworkPolicyHasFilters reports whether np restricts any host, address,
+// port or scheme.
+func NetworkPolicyHasFilters(np *networkpolicy.NetworkPolicy) bool {
 	if np == nil || np.Options == nil {
 		return false
 	}
 	o := np.Options
 	return len(o.DenyList)+len(o.AllowList)+len(o.AllowSchemeList)+len(o.DenySchemeList)+len(o.AllowPortList)+len(o.DenyPortList) > 0
+}
+
+// schemeAllowed reports whether the scheme lists of np allow the scheme of
+// rawURL. Only the scheme is checked: host, address and port rules are left
+// to the dialer, which applies them to the resolved address.
+func schemeAllowed(np *networkpolicy.NetworkPolicy, rawURL string) bool {
+	if np == nil || (len(np.DenySchemeList) == 0 && len(np.AllowSchemeList) == 0) {
+		return true
+	}
+	scheme, _, found := strings.Cut(rawURL, "://")
+	if !found || scheme == "" {
+		return true
+	}
+	scheme = strings.ToLower(scheme)
+	if _, denied := np.DenySchemeList[scheme]; denied {
+		return false
+	}
+	if len(np.AllowSchemeList) > 0 {
+		_, allowed := np.AllowSchemeList[scheme]
+		return allowed
+	}
+	return true
 }
 
 func isHTTPSURL(rawURL string) bool {

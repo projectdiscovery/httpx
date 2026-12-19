@@ -69,8 +69,12 @@ func TestUnsafeRedirect_NetworkPolicyBlocksDeniedHop(t *testing.T) {
 	req, err := retryablehttp.NewRequest(http.MethodGet, allowed.URL+"/start", nil)
 	require.NoError(t, err)
 
-	_, _ = client.Do(req, UnsafeOptions{})
+	resp, err := client.Do(req, UnsafeOptions{})
 	require.Zero(t, deniedHits.Load(), "the redirect hop reached an address the network policy denies")
+	// Like the default client, the redirect that could not be followed is
+	// reported instead of the whole result being dropped.
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
 }
 
 // TestUnsafe_NetworkPolicyBlocksDeniedTarget covers a plain HTTP -unsafe
@@ -145,8 +149,10 @@ func TestUnsafeRedirect_NetworkPolicyBlocksDeniedHTTPSHop(t *testing.T) {
 	req, err := retryablehttp.NewRequest(http.MethodGet, allowed.URL+"/start", nil)
 	require.NoError(t, err)
 
-	_, _ = client.Do(req, UnsafeOptions{})
+	resp, err := client.Do(req, UnsafeOptions{})
 	require.Zero(t, deniedHits.Load(), "the HTTPS redirect hop reached an address the network policy denies")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
 }
 
 // TestUnsafeRedirect_NetworkPolicyBlocksDeniedScheme covers a policy that
@@ -183,6 +189,32 @@ func TestUnsafeRedirect_NetworkPolicyBlocksDeniedScheme(t *testing.T) {
 	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
 	require.NoError(t, err)
 
-	_, _ = client.Do(req, UnsafeOptions{})
+	resp, err := client.Do(req, UnsafeOptions{})
 	require.Zero(t, plainHits.Load(), "the redirect downgraded to a scheme the network policy denies")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+}
+
+// TestSchemeAllowed_KeepsHostAllowRules covers a policy with both a scheme
+// list and a host allow rule. Validate on the full URL matches the rule
+// against the whole URL and refuses an allowed host, so only the scheme is
+// checked before the dial.
+func TestSchemeAllowed_KeepsHostAllowRules(t *testing.T) {
+	np, err := networkpolicy.New(networkpolicy.Options{
+		AllowList:       []string{`^example\.com$`},
+		AllowSchemeList: []string{"http"},
+	})
+	require.NoError(t, err)
+
+	require.True(t, np.Validate("example.com"))
+	require.True(t, schemeAllowed(np, "http://example.com/"))
+	require.True(t, schemeAllowed(np, "HTTP://example.com/"))
+	require.False(t, schemeAllowed(np, "ftp://example.com/"))
+
+	deny, err := networkpolicy.New(networkpolicy.Options{DenySchemeList: []string{"http"}})
+	require.NoError(t, err)
+	require.False(t, schemeAllowed(deny, "http://example.com/"))
+	require.True(t, schemeAllowed(deny, "https://example.com/"))
+
+	require.True(t, schemeAllowed(nil, "http://example.com/"))
 }
