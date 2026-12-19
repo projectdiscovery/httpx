@@ -807,7 +807,9 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		// The unsafe dialer carries the network policy, so a hop to a denied
 		// address fails instead of reaching it. Plain HTTP otherwise dials
 		// with net.DialTimeout, which checks nothing, so it uses the same
-		// dialer whenever the policy restricts anything.
+		// dialer whenever the policy restricts anything. A caller that sets
+		// rawhttp.DefaultOptions.FastDialer brings its own dialer, and the
+		// host, address and port rules are then up to that dialer.
 		if callerFastDialer == nil && (isHTTPSURL(currentURL) || NetworkPolicyHasFilters(h.NetworkPolicy)) {
 			opts.FastDialer = h.getUnsafeDialer()
 		} else {
@@ -845,7 +847,12 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		}
 		// Release the current hop's connection before waiting in OnRedirect,
 		// keeping the body in case this response has to be reported.
-		redirectBody, readErr := io.ReadAll(io.LimitReader(resp.Body, h.Options.MaxResponseBodySizeToRead))
+		// A limit of zero or less means no limit, as in Do.
+		var bodyReader io.Reader = resp.Body
+		if h.Options.MaxResponseBodySizeToRead > 0 {
+			bodyReader = io.LimitReader(resp.Body, h.Options.MaxResponseBodySizeToRead)
+		}
+		redirectBody, readErr := io.ReadAll(bodyReader)
 		if readErr == nil {
 			_, readErr = io.Copy(io.Discard, resp.Body)
 		}
@@ -989,6 +996,13 @@ func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 		// Plain HTTP used to resolve through the system resolver, so keep it
 		// as the fallback when the built-in resolvers cannot answer.
 		fdOpts.EnableFallback = true
+		// Custom resolvers replace the built-in ones and turn off the system
+		// fallback, the same rule newFastdialerOptions applies.
+		if h.Options != nil && len(h.Options.Resolvers) > 0 {
+			fdOpts.ResolversFile = false
+			fdOpts.EnableFallback = false
+			fdOpts.BaseResolvers = h.Options.Resolvers
+		}
 		// Without the policy, -unsafe requests and their redirects reach
 		// addresses that -exclude, -allow and -deny rule out.
 		if h.NetworkPolicy != nil {
@@ -1021,7 +1035,9 @@ func schemeAllowed(np *networkpolicy.NetworkPolicy, rawURL string) bool {
 	}
 	scheme, _, found := strings.Cut(rawURL, "://")
 	if !found || scheme == "" {
-		return true
+		// rawhttp sends a reference without a scheme, such as
+		// localhost:8080/path, over plain HTTP.
+		scheme = "http"
 	}
 	scheme = strings.ToLower(scheme)
 	if _, denied := np.DenySchemeList[scheme]; denied {

@@ -217,4 +217,50 @@ func TestSchemeAllowed_KeepsHostAllowRules(t *testing.T) {
 	require.True(t, schemeAllowed(deny, "https://example.com/"))
 
 	require.True(t, schemeAllowed(nil, "http://example.com/"))
+
+	// A reference without a scheme is sent over plain HTTP.
+	httpsOnly, err := networkpolicy.New(networkpolicy.Options{AllowSchemeList: []string{"https"}})
+	require.NoError(t, err)
+	require.False(t, schemeAllowed(httpsOnly, "localhost:8080/internal"))
+	require.True(t, schemeAllowed(httpsOnly, "https://localhost:8080/internal"))
+}
+
+// TestUnsafeRedirect_DeniedHopKeepsBodyWithoutLimit covers a client with no
+// body size limit. The redirect reported for a denied hop keeps its body.
+func TestUnsafeRedirect_DeniedHopKeepsBodyWithoutLimit(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", denied.URL+"/internal")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer start.Close()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{serverPort(t, denied)}})
+	require.NoError(t, err)
+
+	options := DefaultOptions
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.NetworkPolicy = np
+	options.MaxResponseBodySizeToRead = 0
+
+	client, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(client.Dialer.Close)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+	require.NoError(t, err)
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "hello", string(resp.Data))
 }
