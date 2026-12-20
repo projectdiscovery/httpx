@@ -780,6 +780,9 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	}
 	opts := *rawhttp.DefaultOptions
 	opts.Timeout = h.Options.Timeout
+	if opts.SNI == "" {
+		opts.SNI = h.Options.SniName
+	}
 	callerFastDialer := opts.FastDialer
 	follow := opts.FollowRedirects || opts.FollowHostRedirects
 	hostOnly := opts.FollowHostRedirects
@@ -1008,6 +1011,11 @@ func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 		// addresses that -exclude, -allow and -deny rule out.
 		if h.NetworkPolicy != nil {
 			fdOpts.NetworkPolicy = h.NetworkPolicy
+		}
+		if h.Options != nil {
+			// rawhttp hands HTTPS dials to this dialer, so the custom SNI
+			// has to be set here, as the regular client's dialer does.
+			fdOpts.SNIName = h.Options.SniName
 		}
 		dialer, err := fastdialer.NewDialer(fdOpts)
 		if err == nil {
