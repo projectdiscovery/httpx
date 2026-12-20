@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/microcosm-cc/bluemonday"
@@ -36,15 +37,22 @@ import (
 
 // HTTPX represent an instance of the library client
 type HTTPX struct {
-	client        *retryablehttp.Client
-	client2       *http.Client
-	Filters       []Filter
-	Options       *Options
-	htmlPolicy    *bluemonday.Policy
-	CustomHeaders map[string][]string
-	cdn           *cdncheck.Client
-	Dialer        *fastdialer.Dialer
-	NetworkPolicy *networkpolicy.NetworkPolicy
+	client           *retryablehttp.Client
+	client2          *http.Client
+	Filters          []Filter
+	Options          *Options
+	htmlPolicy       *bluemonday.Policy
+	CustomHeaders    map[string][]string
+	cdn              *cdncheck.Client
+	Dialer           *fastdialer.Dialer
+	NetworkPolicy    *networkpolicy.NetworkPolicy
+	unsafeDialerOnce sync.Once
+	unsafeDialer     *fastdialer.Dialer
+
+	// ztlsProxyDialers caches dialers that reach targets through a proxy,
+	// used by ZTLSGrab so that the TLS grab follows the proxy of the request.
+	ztlsProxyMu      sync.Mutex
+	ztlsProxyDialers map[string]*fastdialer.Dialer
 }
 
 // New httpx instance
@@ -554,7 +562,12 @@ get_response:
 
 	if !h.Options.Unsafe && h.Options.TLSGrab {
 		if h.Options.ZTLS {
-			resp.TLSData = h.ZTLSGrab(httpresp)
+			// ZTLSGrab opens its own TLS connection, so only run it when the
+			// response came over HTTPS. Responses received through the ztls
+			// dialer have no resp.TLS, so check the scheme of the request.
+			if httpresp.Request != nil && httpresp.Request.URL != nil && httpresp.Request.URL.Scheme == "https" {
+				resp.TLSData = h.ZTLSGrab(httpresp)
+			}
 		} else {
 			// extracts TLS data if any
 			resp.TLSData = h.TLSGrab(httpresp)
@@ -723,8 +736,11 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		return h.doUnsafeWithOptions(req, unsafeOptions)
 	}
 	last := &lastRedirect{}
-	req.WithContext(context.WithValue(req.Context(), lastRedirectKey{}, last))
-	resp, err = h.client.Do(req)
+	sendReq := *req
+	sendReq.Request = req.Request.WithContext(context.WithValue(req.Context(), lastRedirectKey{}, last))
+	resp, err = h.client.Do(&sendReq)
+	req.Metrics = sendReq.Metrics
+	req.TraceInfo = sendReq.TraceInfo
 	if err != nil && last.resp != nil && req.Context().Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
@@ -767,9 +783,312 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	if err != nil {
 		return nil, err
 	}
-	options := rawhttp.DefaultOptions
-	options.Timeout = h.Options.Timeout
-	return rawhttp.DoRawWithOptions(method, targetURL, unsafeOptions.URIPath, headers, body, options)
+	if headers != nil {
+		headers = headers.Clone()
+	}
+	initialHost := ""
+	if initialURL, parseErr := urlutil.ParseURL(targetURL, true); parseErr == nil {
+		initialHost = initialURL.Hostname()
+		if initialHost == "" {
+			initialHost = initialURL.Host
+		}
+	}
+	opts := *rawhttp.DefaultOptions
+	opts.Timeout = h.Options.Timeout
+	if opts.SNI == "" {
+		opts.SNI = h.Options.SniName
+	}
+	callerFastDialer := opts.FastDialer
+	follow := opts.FollowRedirects || opts.FollowHostRedirects
+	hostOnly := opts.FollowHostRedirects
+	maxRedirects := opts.MaxRedirects
+	if h.Options.MaxRedirects > 0 {
+		maxRedirects = h.Options.MaxRedirects
+	}
+	// Drive redirects hop-by-hop so each redirect goes through OnRedirect
+	// (e.g. rate limiting and context cancellation) instead of rawhttp
+	// sending redirect hops internally outside the limiter.
+	opts.FollowRedirects = false
+	opts.FollowHostRedirects = false
+
+	currentURL := targetURL
+	hopHeaders := headers.Clone()
+	if hopHeaders == nil {
+		hopHeaders = http.Header{}
+	}
+	var previousURLs []*url.URL
+	for hops := 0; ; hops++ {
+		if callerFastDialer == nil && isHTTPSURL(currentURL) {
+			opts.FastDialer = h.getUnsafeDialer()
+		} else {
+			opts.FastDialer = callerFastDialer
+		}
+		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+		if err != nil {
+			return nil, err
+		}
+		if !follow || hops >= maxRedirects || !isUnsafeRedirect(resp.StatusCode) {
+			return resp, nil
+		}
+		loc := unsafeHeaderValue(resp.Header, "Location")
+		if loc == "" {
+			return resp, nil
+		}
+		nextURL, err := resolveUnsafeRedirect(currentURL, loc)
+		if err != nil {
+			return resp, nil
+		}
+		if hostOnly && !sameUnsafeOrigin(currentURL, nextURL) {
+			return resp, nil
+		}
+		// Release the current hop's connection before waiting in OnRedirect.
+		_, copyErr := io.Copy(io.Discard, resp.Body)
+		closeErr := resp.Body.Close()
+		if copyErr != nil {
+			return nil, copyErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if h.Options.OnRedirect != nil {
+			if err := h.Options.OnRedirect(req.Context()); err != nil {
+				return nil, err
+			}
+		}
+		if currentParsed, parseErr := urlutil.ParseURL(currentURL, true); parseErr == nil {
+			previousURLs = append(previousURLs, currentParsed.URL)
+		}
+		hopHeaders, nextURL = h.unsafeRedirectHeaders(headers, initialHost, previousURLs, nextURL)
+		currentURL = nextURL
+	}
+}
+
+// unsafeRedirectHeaders builds the headers for the next redirect hop and
+// returns the URL to request. Custom headers leave the initial host scope on a
+// redirect to another host, and secret-file strategies follow the next URL.
+func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, previousURLs []*url.URL, nextURL string) (http.Header, string) {
+	nextHeaders := headers.Clone()
+	if nextHeaders == nil {
+		nextHeaders = http.Header{}
+	}
+	parsed, err := urlutil.ParseURL(nextURL, true)
+	if err != nil {
+		return nextHeaders, nextURL
+	}
+	nextHost := parsed.Hostname()
+	if nextHost == "" {
+		nextHost = parsed.Host
+	}
+	sameScope := isSameHostOrSubdomain(nextHost, initialHost)
+	if !sameScope {
+		deleteUnsafeHeader(nextHeaders, "Cookie")
+		deleteUnsafeHeader(nextHeaders, "Authorization")
+	}
+	if h.Options.AuthProvider != nil {
+		mergeUnsafeCookieHeaders(nextHeaders)
+		redirectReq := &http.Request{URL: parsed.URL, Header: nextHeaders}
+		// The hop headers come from the original request, so only strategies
+		// that matched the initial URL can have left values in them. Removing
+		// later hops' strategies would delete custom headers they never set.
+		if len(previousURLs) > 0 {
+			for _, strategy := range h.Options.AuthProvider.LookupURL(previousURLs[0]) {
+				strategy.Remove(redirectReq)
+			}
+		}
+		for _, strategy := range h.Options.AuthProvider.LookupURL(parsed.URL) {
+			strategy.Remove(redirectReq)
+			strategy.Apply(redirectReq)
+		}
+		dropRawHeaderDuplicates(redirectReq.Header, "Authorization")
+		dropRawHeaderDuplicates(redirectReq.Header, "Cookie")
+		if sameScope {
+			h.setCustomCookies(redirectReq)
+		}
+		nextURL = redirectReq.URL.String()
+	}
+	return nextHeaders, nextURL
+}
+
+// deleteUnsafeHeader removes name in any case, including the raw "Name: value"
+// keys that unsafe mode keeps for -H lines.
+func deleteUnsafeHeader(headers http.Header, name string) {
+	for key := range headers {
+		headerName, _, _ := strings.Cut(key, ":")
+		if strings.EqualFold(strings.TrimSpace(headerName), name) {
+			delete(headers, key)
+		}
+	}
+}
+
+// mergeUnsafeCookieHeaders moves raw "Cookie: ..." keys into the canonical
+// Cookie header so strategies can remove and replace cookies by name.
+func mergeUnsafeCookieHeaders(headers http.Header) {
+	var lines []string
+	found := false
+	for key, values := range headers {
+		name, rest, hasColon := strings.Cut(key, ":")
+		if !strings.EqualFold(strings.TrimSpace(name), "Cookie") {
+			continue
+		}
+		found = true
+		delete(headers, key)
+		if hasColon {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				lines = append(lines, rest)
+			}
+		}
+		for _, value := range values {
+			if value = strings.TrimSpace(value); value != "" {
+				lines = append(lines, value)
+			}
+		}
+	}
+	if !found {
+		return
+	}
+	if len(lines) > 0 {
+		headers.Set("Cookie", strings.Join(lines, "; "))
+	}
+}
+
+// dropRawHeaderDuplicates removes raw "Name: value" keys when name is also
+// present as a regular header entry.
+func dropRawHeaderDuplicates(headers http.Header, name string) {
+	hasRegular := false
+	for key := range headers {
+		if !strings.Contains(key, ":") && strings.EqualFold(key, name) {
+			hasRegular = true
+			break
+		}
+	}
+	if !hasRegular {
+		return
+	}
+	for key := range headers {
+		headerName, _, hasColon := strings.Cut(key, ":")
+		if hasColon && strings.EqualFold(strings.TrimSpace(headerName), name) {
+			delete(headers, key)
+		}
+	}
+}
+
+func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
+	h.unsafeDialerOnce.Do(func() {
+		fdOpts := fastdialer.DefaultOptions
+		if h.Options != nil && h.Options.Timeout > 0 {
+			fdOpts.DialerTimeout = h.Options.Timeout
+		}
+		if h.Options != nil {
+			// rawhttp hands HTTPS dials to this dialer, so the custom SNI
+			// has to be set here, as the regular client's dialer does.
+			fdOpts.SNIName = h.Options.SniName
+		}
+		dialer, err := fastdialer.NewDialer(fdOpts)
+		if err == nil {
+			h.unsafeDialer = dialer
+		}
+	})
+	return h.unsafeDialer
+}
+
+func isHTTPSURL(rawURL string) bool {
+	return len(rawURL) >= len("https://") && asciiEqualFold(rawURL[:len("https://")], "https://")
+}
+
+func isUnsafeRedirect(statusCode int) bool {
+	return statusCode >= http.StatusMultipleChoices && statusCode < http.StatusBadRequest && statusCode != http.StatusNotModified
+}
+
+func unsafeHeaderValue(headers http.Header, name string) string {
+	for k, vals := range headers {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
+	u, err := urlutil.ParseURL(currentURL, true)
+	if err != nil {
+		return "", err
+	}
+	protocol, port := "http", ":80"
+	if strings.HasPrefix(strings.ToLower(currentURL), "https://") {
+		protocol, port = "https", ":443"
+	}
+	host := u.Host
+	if !strings.Contains(host, ":") {
+		host += port
+	}
+	switch {
+	case strings.HasPrefix(loc, "//"):
+		return protocol + ":" + loc, nil
+	case strings.HasPrefix(loc, "/"):
+		return fmt.Sprintf("%s://%s%s", protocol, host, loc), nil
+	default:
+		if ref, err := url.Parse(loc); err == nil && !ref.IsAbs() {
+			return u.ResolveReference(ref).String(), nil
+		}
+		return loc, nil
+	}
+}
+
+func sameUnsafeOrigin(currentURL, nextURL string) bool {
+	cur, err := urlutil.ParseURL(currentURL, true)
+	if err != nil {
+		return false
+	}
+	next, err := urlutil.ParseURL(nextURL, true)
+	if err != nil {
+		return false
+	}
+	curScheme := strings.ToLower(cur.Scheme)
+	nextScheme := strings.ToLower(next.Scheme)
+	if curScheme == "" || curScheme != nextScheme {
+		return false
+	}
+	curHost := cur.Hostname()
+	if curHost == "" || !asciiEqualFold(curHost, next.Hostname()) {
+		return false
+	}
+	return defaultUnsafePort(curScheme, cur.Port()) == defaultUnsafePort(nextScheme, next.Port())
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func defaultUnsafePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // FrameUnsafeBody returns a copy of headers with the body's Content-Length and a
