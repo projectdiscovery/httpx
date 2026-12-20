@@ -780,3 +780,48 @@ func TestFollowHostRedirects_CustomCookie_KeptWhenSameNameSecretRemoved(t *testi
 	}
 	require.Equal(t, []string{"H-VALUE"}, values, "redirect target cookies: %v", targetCookies)
 }
+
+func TestFollowHostRedirects_AuthProvider_QueryParamNotDuplicated(t *testing.T) {
+	var targetRawQuery string
+
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, ts.URL+"/target?token=target-token", http.StatusFound)
+			return
+		}
+		targetRawQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	mockAuth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			ts.Listener.Addr().String(): {
+				authx.NewQueryAuthStrategy(&authx.Secret{
+					Params: []authx.KV{{Key: "token", Value: "secret-token"}},
+				}),
+			},
+		},
+	}
+
+	options := DefaultOptions
+	options.FollowHostRedirects = true
+	options.Timeout = 5 * time.Second
+	options.AuthProvider = mockAuth
+
+	client, err := New(&options)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", ts.URL+"/redirect", nil)
+	require.NoError(t, err)
+	for _, s := range mockAuth.LookupURL(req.URL.URL) {
+		s.ApplyOnRR(req)
+	}
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	require.Equal(t, "token=target-token", targetRawQuery, "existing redirect query parameter should be kept without appending the secret again")
+}

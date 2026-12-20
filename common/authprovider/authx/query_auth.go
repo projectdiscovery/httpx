@@ -26,6 +26,9 @@ func (s *QueryAuthStrategy) Apply(req *http.Request) {
 	q := urlutil.NewOrderedParams()
 	q.Decode(req.URL.RawQuery)
 	for _, p := range s.Data.Params {
+		if q.Has(p.Key) {
+			continue
+		}
 		q.Add(p.Key, p.Value)
 	}
 	req.URL.RawQuery = q.Encode()
