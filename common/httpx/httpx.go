@@ -63,6 +63,16 @@ func New(options *Options) (*HTTPX, error) {
 
 	httpx.Options.parseCustomCookies()
 
+	// A proxied request finishes its dial once the CONNECT tunnel is up, so the
+	// TLS handshake that follows runs after withDialCancel stopped watching the
+	// request context: a handshake that never completes would hold the connection
+	// for the life of the process. Bound it by the timeout the probe was given,
+	// and by net/http's own default when the scan set none.
+	tlsHandshakeTimeout := httpx.Options.Timeout
+	if tlsHandshakeTimeout <= 0 {
+		tlsHandshakeTimeout = 10 * time.Second
+	}
+
 	var retryablehttpOptions = retryablehttp.DefaultOptionsSpraying
 	retryablehttpOptions.Timeout = httpx.Options.Timeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
@@ -174,6 +184,7 @@ func New(options *Options) (*HTTPX, error) {
 	}
 	transport := &http.Transport{
 		DialContext:         recordDialedIP(withDialCancel(httpx.Dialer.Dial)),
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
 		MaxIdleConnsPerHost: -1,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
@@ -238,7 +249,8 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts := *options
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
-		DialContext: withDialCancel(httpx.Dialer.Dial),
+		DialContext:         withDialCancel(httpx.Dialer.Dial),
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
 		// The client only probes a target once, an idle connection kept open
 		// for it would hold a file descriptor for the rest of the scan.
 		DisableKeepAlives: true,
