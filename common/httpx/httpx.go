@@ -900,7 +900,14 @@ func sameUnsafeHost(currentURL, nextURL string) bool {
 	if nextHost == "" {
 		nextHost = next.Host
 	}
+	if !isHTTPScheme(cur.Scheme) || !isHTTPScheme(next.Scheme) {
+		return false
+	}
 	return curHost != "" && asciiEqualFold(curHost, nextHost)
+}
+
+func isHTTPScheme(scheme string) bool {
+	return asciiEqualFold(scheme, "http") || asciiEqualFold(scheme, "https")
 }
 
 func asciiEqualFold(a, b string) bool {

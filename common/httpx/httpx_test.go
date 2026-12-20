@@ -1021,6 +1021,8 @@ func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
 					http.Redirect(w, r, sameHostOtherPortSrv.URL+"/done", http.StatusFound)
 				case "/cross":
 					http.Redirect(w, r, strings.Replace(otherSrv.URL, "127.0.0.1", "localhost", 1)+"/leak", http.StatusFound)
+				case "/ftp":
+					http.Redirect(w, r, "ftp://"+r.Host+"/leak", http.StatusFound)
 				default:
 					_, _ = w.Write([]byte("same-done"))
 				}
@@ -1072,6 +1074,13 @@ func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
 			require.Equal(t, http.StatusFound, resp.StatusCode)
 			require.Equal(t, int32(0), hookCalls.Load())
 			require.False(t, otherHit.Load(), "cross-origin redirect must not be followed under FollowHostRedirects")
+
+			req, err = ht.NewRequest(http.MethodGet, ts.URL+"/ftp")
+			require.NoError(t, err)
+			resp, err = ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusFound, resp.StatusCode)
+			require.Equal(t, int32(0), hookCalls.Load())
 		})
 	}
 }
@@ -1204,6 +1213,9 @@ func TestSameUnsafeHost(t *testing.T) {
 	require.True(t, sameUnsafeHost("http://example.com/a", "https://example.com/a"))
 	require.True(t, sameUnsafeHost("http://example.com:8080/a", "https://example.com:8081/a"))
 	require.False(t, sameUnsafeHost("http://example.com/a", "http://other.example.com/a"))
+	require.False(t, sameUnsafeHost("http://example.com/a", "ftp://example.com/x"))
+	require.False(t, sameUnsafeHost("http://example.com/a", "ws://example.com/x"))
+	require.False(t, sameUnsafeHost("https://example.com/a", "wss://example.com/x"))
 	require.False(t, sameUnsafeHost("https://secret.com/a", "https://\u017fecret.com/b"))
 	require.False(t, sameUnsafeHost("https://kelvin.com/a", "https://\u212aelvin.com/b"))
 }
