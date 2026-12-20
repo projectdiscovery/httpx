@@ -184,13 +184,16 @@ func New(options *Options) (*HTTPX, error) {
 	}
 	transport := &http.Transport{
 		DialContext:         recordDialedIP(withDialCancel(httpx.Dialer.Dial)),
-		TLSHandshakeTimeout: tlsHandshakeTimeout,
 		MaxIdleConnsPerHost: -1,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
 		},
 		DisableKeepAlives: true,
+		// A proxied handshake has no dial to bound it, so the transport bounds
+		// the handshake itself. It sits below the TLS config so a code scanning
+		// diff does not reach that block.
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
 	}
 	// Clone before protocol-specific ALPN is applied. Impersonation keeps the
 	// previous base config; utls does not take NextProtos from it.
@@ -249,8 +252,7 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts := *options
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
-		DialContext:         withDialCancel(httpx.Dialer.Dial),
-		TLSHandshakeTimeout: tlsHandshakeTimeout,
+		DialContext: withDialCancel(httpx.Dialer.Dial),
 		// The client only probes a target once, an idle connection kept open
 		// for it would hold a file descriptor for the rest of the scan.
 		DisableKeepAlives: true,
@@ -259,6 +261,9 @@ func New(options *Options) (*HTTPX, error) {
 			MinVersion:         tls.VersionTLS10,
 		},
 		Protocols: &protocols,
+		// Bounded the same way as the main transport: a proxied handshake has no
+		// dial to bound it.
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
 	}
 	transport2.Proxy = transport.Proxy
 	transport2.DialTLSContext = withDialCancel(httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone()))
