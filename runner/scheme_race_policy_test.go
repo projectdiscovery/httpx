@@ -254,3 +254,89 @@ func TestDeniedSchemeFallsBackToTheAllowedOne(t *testing.T) {
 	})
 	require.Empty(t, requests(), "an input whose own scheme is denied must not be sent")
 }
+
+// The sequential fallback switches to the other scheme's default port, so a
+// policy that denies that endpoint has to stop the retry: the policy would
+// otherwise send the request on the scheme this attempt already used.
+func TestFallbackAllowedResolvesTheEffectivePort(t *testing.T) {
+	deny80, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{80}})
+	require.NoError(t, err)
+	deny443, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{443}})
+	require.NoError(t, err)
+	open, err := networkpolicy.New(networkpolicy.Options{})
+	require.NoError(t, err)
+
+	parse := func(raw string) *urlutil.URL {
+		u, err := urlutil.ParseURL(raw, false)
+		require.NoError(t, err)
+		return u
+	}
+
+	for _, tc := range []struct {
+		name     string
+		policy   *networkpolicy.NetworkPolicy
+		url      string
+		protocol string
+		want     bool
+	}{
+		{"portless https, plaintext fallback on a denied port", deny80, "https://example.com", httpx.HTTPS, false},
+		{"portless https, plaintext fallback on an allowed port", deny443, "https://example.com", httpx.HTTPS, true},
+		{"portless http, tls fallback on a denied port", deny443, "http://example.com", httpx.HTTP, false},
+		{"portless http, tls fallback on an allowed port", deny80, "http://example.com", httpx.HTTP, true},
+		{"explicit 443, plaintext fallback on the denied default port", deny80, "https://example.com:443", httpx.HTTPS, false},
+		{"explicit 80, tls fallback on the denied default port", deny443, "http://example.com:80", httpx.HTTP, false},
+		{"explicit high port, fallback on the same port", deny80, "https://example.com:8443", httpx.HTTPS, true},
+		{"no policy filters", open, "https://example.com", httpx.HTTPS, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{hp: &httpx.HTTPX{Options: &httpx.Options{NetworkPolicy: tc.policy}, NetworkPolicy: tc.policy}}
+			require.Equal(t, tc.want, r.fallbackAllowed(parse(tc.url), tc.protocol))
+		})
+	}
+}
+
+// A request that changes state must not be replayed by the sequential fallback
+// when the policy denies the scheme it switches to. With -timeout 0 and
+// -exclude 80, a failed https attempt was retried on http, the policy switched
+// that back to https, and the same POST went out twice.
+func TestSequentialFallbackDoesNotReplayADeniedScheme(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.String())
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	requests := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+
+	// The proxy fails the https attempt, and -exclude 80 denies the plaintext
+	// one, so nothing is left to send: the failure is reported once.
+	_, _ = scanTargetsWith(t, []string{"example.invalid"}, 0, func(o *Options) {
+		o.Proxy = proxy.URL
+		o.Exclude = []string{"80"}
+		o.Methods = http.MethodPost
+		o.RequestBody = "a=1"
+	})
+	require.Len(t, requests(), 1, "the failed https POST was sent again: %v", requests())
+
+	mu.Lock()
+	seen = nil
+	mu.Unlock()
+
+	// The same scan without the exclusion keeps the fallback: the plaintext
+	// attempt is the one sent after the https one fails.
+	_, _ = scanTargetsWith(t, []string{"example.invalid"}, 0, func(o *Options) {
+		o.Proxy = proxy.URL
+		o.Methods = http.MethodPost
+		o.RequestBody = "a=1"
+	})
+	require.Len(t, requests(), 2, "the allowed fallback was not sent: %v", requests())
+	require.Contains(t, requests()[1], "http://example.invalid/", "the fallback has to be the plaintext attempt")
+}

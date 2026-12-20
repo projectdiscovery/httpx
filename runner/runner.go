@@ -2428,6 +2428,31 @@ func (r *Runner) schemeAllowed(u *urlutil.URL, scheme string) bool {
 	return r.endpointAllowed(other)
 }
 
+// fallbackAllowed reports whether the sequential scheme retry may send the other
+// scheme for u. The retry moves to the other scheme's default port, which the
+// policy may deny: it would then switch the attempt back to the scheme already
+// used and send the same request a second time, so a request that changes state
+// would act twice on the target.
+func (r *Runner) fallbackAllowed(u *urlutil.URL, protocol string) bool {
+	if u == nil {
+		return false
+	}
+	other := httpx.HTTP
+	if protocol == httpx.HTTP {
+		other = httpx.HTTPS
+	}
+	fallback := u.Clone()
+	fallback.Scheme = other
+	// The retry reaches the other scheme's default port rather than the one this
+	// attempt used.
+	if other == httpx.HTTP && fallback.Port() == "443" {
+		fallback.UpdatePort("80")
+	} else if other == httpx.HTTPS && fallback.Port() == "80" {
+		fallback.UpdatePort("443")
+	}
+	return r.endpointAllowed(fallback)
+}
+
 // decidePolicy reports what may be sent for an attempt on protocol. A portless
 // input carries no port for the policy to check, so the endpoint is resolved
 // from the scheme. A guessed scheme that is denied falls back to the other one
@@ -2942,7 +2967,11 @@ retry:
 		splitErr := strings.Split(errString, ":")
 		errString = strings.TrimSpace(splitErr[len(splitErr)-1])
 
-		if !retried && origProtocol == httpx.HTTPorHTTPS {
+		// The fallback endpoint may be one the policy denies. The retry would
+		// then be switched back to the scheme this attempt already used, and the
+		// same request would go out twice: only a scheme the policy allows is
+		// retried.
+		if !retried && origProtocol == httpx.HTTPorHTTPS && r.fallbackAllowed(URL, protocol) {
 			// switch protocol and adjust port accordingly
 			if protocol == httpx.HTTPS {
 				protocol = httpx.HTTP
