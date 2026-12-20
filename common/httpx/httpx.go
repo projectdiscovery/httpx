@@ -1105,9 +1105,12 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 			}
 			if hopParsed != nil {
 				hopReq := (&http.Request{URL: hopParsed}).WithContext(req.Context())
-				proxyURL, err = h.proxyForRequest(hopReq)
+				proxyURL, err = h.lookupProxyURL(hopReq)
 				if err != nil {
 					return nil, err
+				}
+				if proxyURL != nil && pinnedIP(hopReq) != "" {
+					return nil, ErrPinnedThroughProxy
 				}
 			}
 		}

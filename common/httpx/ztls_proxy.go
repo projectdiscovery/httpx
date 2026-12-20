@@ -169,6 +169,15 @@ func (h *HTTPX) proxyForRequest(req *http.Request) (*url.URL, error) {
 	if pinnedIP(req) != "" {
 		return nil, nil
 	}
+	return h.lookupProxyURL(req)
+}
+
+// lookupProxyURL returns the configured or environment proxy URL for req
+// without checking whether req's host is pinned to an IP.
+func (h *HTTPX) lookupProxyURL(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
+	}
 	if h.Options != nil {
 		proxyStr := h.Options.Proxy
 		if proxyStr == "" {

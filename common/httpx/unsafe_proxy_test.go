@@ -2,7 +2,9 @@ package httpx
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -437,5 +439,54 @@ func TestDoUnsafe_EnvProxyAndNoProxy(t *testing.T) {
 				t.Fatalf("subprocess %s failed: %v\n%s", mode, err, out)
 			}
 		})
+	}
+}
+
+func TestDoUnsafe_PinnedHostThroughProxyReturnsError(t *testing.T) {
+	var hitDirect atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitDirect.Store(true)
+		_, _ = w.Write([]byte("leaked"))
+	}))
+	defer srv.Close()
+
+	srvURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var connects int32
+	proxyURL := startConnectProxy(t, &connects)
+
+	opts := DefaultOptions
+	opts.Unsafe = true
+	opts.HTTPProxy = proxyURL
+	opts.Timeout = 2 * time.Second
+
+	h, err := New(&opts)
+	if err != nil {
+		t.Fatalf("httpx.New: %v", err)
+	}
+	t.Cleanup(h.Close)
+
+	req, err := retryablehttp.NewRequestWithContext(
+		WithHost(context.Background(), "pinned.test", "127.0.0.1"),
+		http.MethodGet,
+		"http://pinned.test:"+srvURL.Port()+"/check",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = h.Do(req, UnsafeOptions{URIPath: "/check"})
+	if !errors.Is(err, ErrPinnedThroughProxy) {
+		t.Fatalf("err = %v, want ErrPinnedThroughProxy", err)
+	}
+	if hitDirect.Load() {
+		t.Fatal("pinned host was contacted directly despite configured proxy")
+	}
+	if pc := atomic.LoadInt32(&connects); pc != 0 {
+		t.Fatalf("proxy saw %d CONNECTs, want 0", pc)
 	}
 }
