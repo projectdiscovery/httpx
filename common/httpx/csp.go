@@ -119,8 +119,19 @@ func removeWildcards(domain string) string {
 	if stringsutil.HasSuffixAny(domain, "'", "\"") {
 		domain = domain[:len(domain)-1]
 	}
-	if strings.Contains(domain, "://") {
-		domain = strings.Split(domain, "://")[1]
+	if _, rest, ok := strings.Cut(domain, "://"); ok {
+		domain = rest
+	}
+	if idx := strings.IndexAny(domain, "/?#"); idx >= 0 {
+		domain = domain[:idx]
+	}
+	if _, hostport, ok := strings.Cut(domain, "@"); ok {
+		domain = hostport
+	}
+	if !strings.HasPrefix(domain, "[") {
+		if host, _, ok := strings.Cut(domain, ":"); ok {
+			domain = host
+		}
 	}
 	parts := []string{}
 	for _, part := range strings.Split(domain, ".") {

@@ -91,3 +91,60 @@ func TestSanitizeURLMultiByteUTF8(t *testing.T) {
 	got := sanitizeURL("https://example.com/café")
 	require.Equal(t, "https://example.com/caf%C3%A9", got)
 }
+
+func TestCSPGrabWildcardPortAndPath(t *testing.T) {
+	tests := []struct {
+		name    string
+		policy  string
+		domains []string
+		fqdns   []string
+	}{
+		{
+			name:    "wildcard_path",
+			policy:  "default-src https://cdn.example.com/assets/*",
+			domains: []string{"example.com"},
+			fqdns:   []string{"cdn.example.com"},
+		},
+		{
+			name:    "wildcard_path_with_extension",
+			policy:  "script-src https://api.example.com/v1/*.io",
+			domains: []string{"example.com"},
+			fqdns:   []string{"api.example.com"},
+		},
+		{
+			name:    "wildcard_port",
+			policy:  "connect-src https://cdn.example.com:*",
+			domains: []string{"example.com"},
+			fqdns:   []string{"cdn.example.com"},
+		},
+		{
+			name:    "wildcard_subdomain_port_and_path",
+			policy:  "img-src https://*.example.org:*/assets/*",
+			domains: []string{"example.org"},
+		},
+		{
+			name:    "wildcard_query",
+			policy:  "connect-src https://sub.example.net?q=*",
+			domains: []string{"example.net"},
+			fqdns:   []string{"sub.example.net"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			response := &Response{
+				Headers: map[string][]string{
+					"Content-Security-Policy": {tc.policy},
+				},
+			}
+			result := (&HTTPX{}).CSPGrab(response)
+			require.NotNil(t, result)
+			require.ElementsMatch(t, tc.domains, result.Domains)
+			if len(tc.fqdns) == 0 {
+				require.Empty(t, result.Fqdns)
+			} else {
+				require.ElementsMatch(t, tc.fqdns, result.Fqdns)
+			}
+		})
+	}
+}
