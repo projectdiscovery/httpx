@@ -955,12 +955,14 @@ func TestDoUnsafe_RedirectsFollowConfiguredOptions(t *testing.T) {
 		name            string
 		followRedirects bool
 		followHost      bool
+		zeroMaxRedirect bool
 		wantStatus      int
 		wantHits        int32
 	}{
 		{name: "no flags", wantStatus: http.StatusFound, wantHits: 1},
 		{name: "follow redirects", followRedirects: true, wantStatus: http.StatusOK, wantHits: 2},
 		{name: "follow host redirects", followHost: true, wantStatus: http.StatusOK, wantHits: 2},
+		{name: "zero max redirects", followRedirects: true, zeroMaxRedirect: true, wantStatus: http.StatusFound, wantHits: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -971,6 +973,9 @@ func TestDoUnsafe_RedirectsFollowConfiguredOptions(t *testing.T) {
 			options.Unsafe = true
 			options.FollowRedirects = tc.followRedirects
 			options.FollowHostRedirects = tc.followHost
+			if tc.zeroMaxRedirect {
+				options.MaxRedirects = 0
+			}
 			ht, err := New(&options)
 			require.NoError(t, err)
 			defer ht.Dialer.Close()
@@ -1001,13 +1006,21 @@ func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
 				_, _ = w.Write([]byte("other"))
 			}))
 			defer otherSrv.Close()
+			var sameHostOtherPortHit atomic.Bool
+			sameHostOtherPortSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sameHostOtherPortHit.Store(true)
+				_, _ = w.Write([]byte("same-host-other-port"))
+			}))
+			defer sameHostOtherPortSrv.Close()
 
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/same":
 					http.Redirect(w, r, "/done", http.StatusFound)
+				case "/same-host-other-port":
+					http.Redirect(w, r, sameHostOtherPortSrv.URL+"/done", http.StatusFound)
 				case "/cross":
-					http.Redirect(w, r, otherSrv.URL+"/leak", http.StatusFound)
+					http.Redirect(w, r, strings.Replace(otherSrv.URL, "127.0.0.1", "localhost", 1)+"/leak", http.StatusFound)
 				default:
 					_, _ = w.Write([]byte("same-done"))
 				}
@@ -1041,6 +1054,15 @@ func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			require.Equal(t, int32(1), hookCalls.Load())
+
+			hookCalls.Store(0)
+			req, err = ht.NewRequest(http.MethodGet, ts.URL+"/same-host-other-port")
+			require.NoError(t, err)
+			resp, err = ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, int32(1), hookCalls.Load())
+			require.True(t, sameHostOtherPortHit.Load(), "same-hostname redirect across ports must be followed under FollowHostRedirects")
 
 			hookCalls.Store(0)
 			req, err = ht.NewRequest(http.MethodGet, ts.URL+"/cross")
@@ -1176,12 +1198,12 @@ func TestIsHTTPSURL(t *testing.T) {
 	require.False(t, isHTTPSURL(""))
 }
 
-func TestSameUnsafeOrigin(t *testing.T) {
-	require.True(t, sameUnsafeOrigin("http://example.com/a", "http://example.com:80/b"))
-	require.True(t, sameUnsafeOrigin("https://EXAMPLE.COM:443/a", "https://example.com/b"))
-	require.False(t, sameUnsafeOrigin("http://example.com/a", "https://example.com/a"))
-	require.False(t, sameUnsafeOrigin("http://example.com:8080/a", "http://example.com:8081/a"))
-	require.False(t, sameUnsafeOrigin("http://example.com/a", "http://other.example.com/a"))
-	require.False(t, sameUnsafeOrigin("https://secret.com/a", "https://\u017fecret.com/b"))
-	require.False(t, sameUnsafeOrigin("https://kelvin.com/a", "https://\u212aelvin.com/b"))
+func TestSameUnsafeHost(t *testing.T) {
+	require.True(t, sameUnsafeHost("http://example.com/a", "http://example.com:80/b"))
+	require.True(t, sameUnsafeHost("https://EXAMPLE.COM:443/a", "https://example.com/b"))
+	require.True(t, sameUnsafeHost("http://example.com/a", "https://example.com/a"))
+	require.True(t, sameUnsafeHost("http://example.com:8080/a", "https://example.com:8081/a"))
+	require.False(t, sameUnsafeHost("http://example.com/a", "http://other.example.com/a"))
+	require.False(t, sameUnsafeHost("https://secret.com/a", "https://\u017fecret.com/b"))
+	require.False(t, sameUnsafeHost("https://kelvin.com/a", "https://\u212aelvin.com/b"))
 }

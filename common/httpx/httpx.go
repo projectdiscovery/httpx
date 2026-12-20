@@ -776,10 +776,7 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	callerFastDialer := opts.FastDialer
 	follow := h.Options.FollowRedirects || h.Options.FollowHostRedirects
 	hostOnly := h.Options.FollowHostRedirects
-	maxRedirects := opts.MaxRedirects
-	if h.Options.MaxRedirects > 0 {
-		maxRedirects = h.Options.MaxRedirects
-	}
+	maxRedirects := h.Options.MaxRedirects
 	// Drive redirects hop-by-hop so each redirect goes through OnRedirect
 	// (e.g. rate limiting and context cancellation) instead of rawhttp
 	// sending redirect hops internally outside the limiter.
@@ -808,7 +805,7 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		if err != nil {
 			return resp, nil
 		}
-		if hostOnly && !sameUnsafeOrigin(currentURL, nextURL) {
+		if hostOnly && !sameUnsafeHost(currentURL, nextURL) {
 			return resp, nil
 		}
 		// Release the current hop's connection before waiting in OnRedirect.
@@ -886,7 +883,7 @@ func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
 	}
 }
 
-func sameUnsafeOrigin(currentURL, nextURL string) bool {
+func sameUnsafeHost(currentURL, nextURL string) bool {
 	cur, err := urlutil.ParseURL(currentURL, true)
 	if err != nil {
 		return false
@@ -895,16 +892,15 @@ func sameUnsafeOrigin(currentURL, nextURL string) bool {
 	if err != nil {
 		return false
 	}
-	curScheme := strings.ToLower(cur.Scheme)
-	nextScheme := strings.ToLower(next.Scheme)
-	if curScheme == "" || curScheme != nextScheme {
-		return false
-	}
 	curHost := cur.Hostname()
-	if curHost == "" || !asciiEqualFold(curHost, next.Hostname()) {
-		return false
+	if curHost == "" {
+		curHost = cur.Host
 	}
-	return defaultUnsafePort(curScheme, cur.Port()) == defaultUnsafePort(nextScheme, next.Port())
+	nextHost := next.Hostname()
+	if nextHost == "" {
+		nextHost = next.Host
+	}
+	return curHost != "" && asciiEqualFold(curHost, nextHost)
 }
 
 func asciiEqualFold(a, b string) bool {
@@ -927,20 +923,6 @@ func asciiEqualFold(a, b string) bool {
 		}
 	}
 	return true
-}
-
-func defaultUnsafePort(scheme, port string) string {
-	if port != "" {
-		return port
-	}
-	switch scheme {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
 }
 
 // FrameUnsafeBody returns a copy of headers with the body's Content-Length and a
