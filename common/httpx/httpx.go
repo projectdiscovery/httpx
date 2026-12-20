@@ -63,16 +63,6 @@ func New(options *Options) (*HTTPX, error) {
 
 	httpx.Options.parseCustomCookies()
 
-	// A proxied request finishes its dial once the CONNECT tunnel is up, so the
-	// TLS handshake that follows runs after withDialCancel stopped watching the
-	// request context: a handshake that never completes would hold the connection
-	// for the life of the process. Bound it by the timeout the probe was given,
-	// and by net/http's own default when the scan set none.
-	tlsHandshakeTimeout := httpx.Options.Timeout
-	if tlsHandshakeTimeout <= 0 {
-		tlsHandshakeTimeout = 10 * time.Second
-	}
-
 	var retryablehttpOptions = retryablehttp.DefaultOptionsSpraying
 	retryablehttpOptions.Timeout = httpx.Options.Timeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
@@ -281,12 +271,21 @@ func New(options *Options) (*HTTPX, error) {
 	}
 
 	// A proxied request finishes its dial once the CONNECT tunnel is up, so the
-	// TLS handshake that follows runs with nothing bounding it: both transports
-	// bound it by the timeout the probe was given.
-	transport.TLSHandshakeTimeout = tlsHandshakeTimeout
-	transport2.TLSHandshakeTimeout = tlsHandshakeTimeout
+	// TLS handshake that follows runs with nothing bounding it.
+	transport.TLSHandshakeTimeout = tlsHandshakeBound(httpx.Options)
+	transport2.TLSHandshakeTimeout = tlsHandshakeBound(httpx.Options)
 
 	return httpx, nil
+}
+
+// tlsHandshakeBound is how long a TLS handshake may take when no dial covers
+// it, such as one after a proxied CONNECT: the timeout the probe was given, and
+// net/http's own default when the scan set none.
+func tlsHandshakeBound(options *Options) time.Duration {
+	if options != nil && options.Timeout > 0 {
+		return options.Timeout
+	}
+	return 10 * time.Second
 }
 
 // explicitALPN is set only for -pr http11 and -pr http2. The default dial
