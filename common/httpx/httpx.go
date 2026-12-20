@@ -182,10 +182,7 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.Protocol == HTTP3 {
 		gologger.Warning().Msg("HTTP/3 is experimental and currently falls back to default TLS negotiation")
 	}
-	// A proxied handshake has no dial to bound it, so the transport bounds the
-	// handshake itself.
 	transport := &http.Transport{
-		TLSHandshakeTimeout: tlsHandshakeTimeout,
 		DialContext:         recordDialedIP(withDialCancel(httpx.Dialer.Dial)),
 		MaxIdleConnsPerHost: -1,
 		TLSClientConfig: &tls.Config{
@@ -251,10 +248,7 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts := *options
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
-		// Bounded the same way as the main transport: a proxied handshake has no
-		// dial to bound it.
-		TLSHandshakeTimeout: tlsHandshakeTimeout,
-		DialContext:         withDialCancel(httpx.Dialer.Dial),
+		DialContext: withDialCancel(httpx.Dialer.Dial),
 		// The client only probes a target once, an idle connection kept open
 		// for it would hold a file descriptor for the rest of the scan.
 		DisableKeepAlives: true,
@@ -285,6 +279,12 @@ func New(options *Options) (*HTTPX, error) {
 			httpx.cdn = cdncheck.New()
 		}
 	}
+
+	// A proxied request finishes its dial once the CONNECT tunnel is up, so the
+	// TLS handshake that follows runs with nothing bounding it: both transports
+	// bound it by the timeout the probe was given.
+	transport.TLSHandshakeTimeout = tlsHandshakeTimeout
+	transport2.TLSHandshakeTimeout = tlsHandshakeTimeout
 
 	return httpx, nil
 }
