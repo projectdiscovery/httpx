@@ -631,3 +631,152 @@ func TestUnsafeRedirect_RawCredentialHeadersReplaced(t *testing.T) {
 		}
 	}
 }
+
+func TestFollowHostRedirects_AuthProvider_QueryReapplied(t *testing.T) {
+	var targetQueryToken string
+
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, ts.URL+"/target", http.StatusFound)
+			return
+		}
+		targetQueryToken = r.URL.Query().Get("token")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	mockAuth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			ts.Listener.Addr().String(): {
+				authx.NewQueryAuthStrategy(&authx.Secret{
+					Params: []authx.KV{{Key: "token", Value: "secret-token"}},
+				}),
+			},
+		},
+	}
+
+	options := DefaultOptions
+	options.FollowHostRedirects = true
+	options.Timeout = 5 * time.Second
+	options.AuthProvider = mockAuth
+
+	client, err := New(&options)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", ts.URL+"/redirect", nil)
+	require.NoError(t, err)
+	for _, s := range mockAuth.LookupURL(req.URL.URL) {
+		s.ApplyOnRR(req)
+	}
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	require.Equal(t, "secret-token", targetQueryToken, "query auth should be re-applied on same-host redirect")
+}
+
+func TestFollowHostRedirects_AuthProvider_HeadersScopedPerOrigin(t *testing.T) {
+	var targetAuthHeaderReceived string
+
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAuthHeaderReceived = r.Header.Get("X-Api-Key")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetServer.Close()
+
+	initialServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetServer.URL, http.StatusFound)
+	}))
+	defer initialServer.Close()
+
+	mockAuth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			initialServer.Listener.Addr().String(): {
+				authx.NewHeadersAuthStrategy(&authx.Secret{
+					Headers: []authx.KV{{Key: "X-Api-Key", Value: "initial-secret"}},
+				}),
+			},
+			targetServer.Listener.Addr().String(): {
+				authx.NewHeadersAuthStrategy(&authx.Secret{
+					Headers: []authx.KV{{Key: "X-Api-Key", Value: "target-secret"}},
+				}),
+			},
+		},
+	}
+
+	options := DefaultOptions
+	options.FollowHostRedirects = true
+	options.Timeout = 5 * time.Second
+	options.AuthProvider = mockAuth
+
+	client, err := New(&options)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", initialServer.URL, nil)
+	require.NoError(t, err)
+	for _, s := range mockAuth.LookupURL(req.URL.URL) {
+		s.ApplyOnRR(req)
+	}
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	require.Equal(t, "target-secret", targetAuthHeaderReceived, "same-host redirect to another port should apply destination auth")
+}
+
+func TestFollowHostRedirects_CustomCookie_KeptWhenSameNameSecretRemoved(t *testing.T) {
+	var targetCookies []*http.Cookie
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCookies = r.Cookies()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetServer.Close()
+
+	initialServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetServer.URL, http.StatusFound)
+	}))
+	defer initialServer.Close()
+
+	mockAuth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			initialServer.Listener.Addr().String(): {
+				authx.NewCookiesAuthStrategy(&authx.Secret{
+					Cookies: []authx.Cookie{{Key: "shared", Value: "SECRET-VALUE"}},
+				}),
+			},
+		},
+	}
+
+	options := DefaultOptions
+	options.FollowHostRedirects = true
+	options.Timeout = 5 * time.Second
+	options.AuthProvider = mockAuth
+	options.CustomHeaders = map[string][]string{
+		"Cookie": {"shared=H-VALUE"},
+	}
+
+	client, err := New(&options)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest("GET", initialServer.URL, nil)
+	require.NoError(t, err)
+	client.SetCustomHeaders(req, client.CustomHeaders)
+	for _, s := range mockAuth.LookupURL(req.URL.URL) {
+		s.ApplyOnRR(req)
+	}
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	var values []string
+	for _, c := range targetCookies {
+		if c.Name == "shared" {
+			values = append(values, c.Value)
+		}
+	}
+	require.Equal(t, []string{"H-VALUE"}, values, "redirect target cookies: %v", targetCookies)
+}
