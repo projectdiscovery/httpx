@@ -805,6 +805,9 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		if err != nil {
 			return resp, nil
 		}
+		if !isHTTPSchemeURL(nextURL) {
+			return resp, nil
+		}
 		if hostOnly && !sameUnsafeHost(currentURL, nextURL) {
 			return resp, nil
 		}
@@ -858,7 +861,7 @@ func unsafeHeaderValue(headers http.Header, name string) string {
 }
 
 func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
-	u, err := urlutil.ParseURL(currentURL, true)
+	u, err := parseUnsafeURL(currentURL)
 	if err != nil {
 		return "", err
 	}
@@ -870,8 +873,15 @@ func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
 	if !strings.Contains(host, ":") {
 		host += port
 	}
+	u.Host = host
 	switch {
 	case strings.HasPrefix(loc, "//"):
+		if ref, parseErr := url.Parse(loc); parseErr == nil && ref.Host != "" {
+			if !strings.Contains(ref.Host, ":") {
+				ref.Host += port
+			}
+			return protocol + ":" + ref.String(), nil
+		}
 		return protocol + ":" + loc, nil
 	case strings.HasPrefix(loc, "/"):
 		return fmt.Sprintf("%s://%s%s", protocol, host, loc), nil
@@ -884,11 +894,11 @@ func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
 }
 
 func sameUnsafeHost(currentURL, nextURL string) bool {
-	cur, err := urlutil.ParseURL(currentURL, true)
+	cur, err := parseUnsafeURL(currentURL)
 	if err != nil {
 		return false
 	}
-	next, err := urlutil.ParseURL(nextURL, true)
+	next, err := parseUnsafeURL(nextURL)
 	if err != nil {
 		return false
 	}
@@ -908,6 +918,21 @@ func sameUnsafeHost(currentURL, nextURL string) bool {
 
 func isHTTPScheme(scheme string) bool {
 	return asciiEqualFold(scheme, "http") || asciiEqualFold(scheme, "https")
+}
+
+func isHTTPSchemeURL(rawURL string) bool {
+	scheme, _, ok := strings.Cut(rawURL, ":")
+	return ok && isHTTPScheme(scheme)
+}
+
+func parseUnsafeURL(rawURL string) (*urlutil.URL, error) {
+	u, err := urlutil.ParseURL(rawURL, true)
+	if err == nil && u.Host == "" {
+		if abs, absErr := urlutil.ParseAbsoluteURL(rawURL, true); absErr == nil {
+			u = abs
+		}
+	}
+	return u, err
 }
 
 func asciiEqualFold(a, b string) bool {
