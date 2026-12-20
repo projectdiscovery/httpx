@@ -532,18 +532,9 @@ get_response:
 			shouldIgnoreErrors = true
 			shouldIgnoreBodyErrors = true
 		}
-		// Edge case - some servers respond with gzip encoding header but uncompressed body, in this case the standard library configures the reader as gzip, triggering an error when read.
-		// The bytes slice is not accessible because of abstraction, therefore we need to perform the request again tampering the Accept-Encoding header
-		if !gzipRetry && strings.Contains(err.Error(), "gzip: invalid header") {
-			gzipRetry = true
-			req.Header.Set("Accept-Encoding", "identity")
-			_ = httpresp.Body.Close()
-			// The retry is a send of its own: it starts from the context this
-			// call was given, not from the stopped deadline the first send
-			// left on the request.
-			req.WithContext(callerCtx)
-			goto get_response
-		}
+		// dumpResponseHeaders dumps the header section alone, so it never reads
+		// the body and cannot see a gzip error: the retry for one lives below,
+		// after the body is read.
 		if !shouldIgnoreErrors {
 			return nil, err
 		}
@@ -983,9 +974,6 @@ func (h *HTTPX) withRequestDeadline(ctx context.Context) (context.Context, func(
 	return deadline, deadline.stop
 }
 
-// keepRedirectResponse keeps the response that redirected to req, so it can be
-// reported if the redirect target cannot be reached. The client closes its
-// body before following, so the body is read first.
 // maxRedirectDrain is how much of a redirecting response is read when nothing
 // keeps it, the same 2KB the client slurps for a body of unknown length.
 const maxRedirectDrain = 2 << 10
@@ -1010,6 +998,9 @@ func (h *HTTPX) drainRedirectResponse(req *http.Request) {
 	resp.Body = http.NoBody
 }
 
+// keepRedirectResponse keeps the response that redirected to req, so it can be
+// reported if the redirect target cannot be reached. The client closes its
+// body before following, so the body is read first.
 func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 	last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect)
 	if !ok || req.Response == nil {
