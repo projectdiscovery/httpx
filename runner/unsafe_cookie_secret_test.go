@@ -71,3 +71,117 @@ static:
 		})
 	}
 }
+
+// TestUnsafeHeaderSecretCookieKeepsCustomCookie checks that a header auth
+// secret that sets Cookie does not drop the -H Cookie in unsafe mode, and that
+// an unrelated header secret still lets a cookie secret merge with -H Cookie.
+func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
+	headerCookie := `  - type: header
+    domains:
+      - HOST
+    headers:
+      - key: Cookie
+        value: session=secret
+`
+	cookieSecret := `  - type: cookie
+    domains:
+      - HOST
+    cookies:
+      - raw: "sa=1"
+`
+	headerAPIKey := `  - type: header
+    domains:
+      - HOST
+    headers:
+      - key: X-Api-Key
+        value: key1
+`
+	tests := []struct {
+		name    string
+		secrets string
+		check   func(*testing.T, http.Header)
+	}{
+		{
+			name:    "header Cookie keeps -H cookie",
+			secrets: headerCookie,
+			check: func(t *testing.T, got http.Header) {
+				cookies := (&http.Request{Header: got}).Cookies()
+				values := map[string][]string{}
+				for _, cookie := range cookies {
+					values[cookie.Name] = append(values[cookie.Name], cookie.Value)
+				}
+				require.Contains(t, values["a"], "b", "custom cookie dropped: %v", got.Values("Cookie"))
+				require.Contains(t, values["session"], "secret", "secret cookie missing: %v", got.Values("Cookie"))
+			},
+		},
+		{
+			name:    "header Cookie with cookie secret keeps -H cookie",
+			secrets: headerCookie + cookieSecret,
+			check: func(t *testing.T, got http.Header) {
+				cookies := (&http.Request{Header: got}).Cookies()
+				values := map[string][]string{}
+				for _, cookie := range cookies {
+					values[cookie.Name] = append(values[cookie.Name], cookie.Value)
+				}
+				require.Contains(t, values["a"], "b", "custom cookie dropped: %v", got.Values("Cookie"))
+				require.Contains(t, values["session"], "secret", "secret cookie missing: %v", got.Values("Cookie"))
+			},
+		},
+		{
+			name:    "other header secret still merges cookies",
+			secrets: headerAPIKey + cookieSecret,
+			check: func(t *testing.T, got http.Header) {
+				require.Equal(t, "key1", got.Get("X-Api-Key"))
+				require.Len(t, got.Values("Cookie"), 1, "cookies were split over several Cookie lines: %q", got.Values("Cookie"))
+				require.Contains(t, got.Values("Cookie")[0], "a=b")
+				require.Contains(t, got.Values("Cookie")[0], "sa=1")
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runUnsafeCookieRequest(t, "id: test\ninfo:\n  name: test\nstatic:\n"+tc.secrets, customheader.CustomHeaders{"Cookie: a=b"})
+			tc.check(t, got)
+		})
+	}
+}
+
+func runUnsafeCookieRequest(t *testing.T, secrets string, customHeaders customheader.CustomHeaders) http.Header {
+	t.Helper()
+	var mu sync.Mutex
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.Header.Clone()
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	secretsFile := filepath.Join(t.TempDir(), "secrets.yaml")
+	require.NoError(t, os.WriteFile(secretsFile, []byte(strings.ReplaceAll(secrets, "HOST", host)), 0o600))
+
+	var results []Result
+	options := &Options{
+		Methods:         "GET",
+		InputTargetHost: goflags.StringSlice{srv.URL + "/"},
+		CustomHeaders:   customHeaders,
+		SecretFile:      secretsFile,
+		Unsafe:          true,
+		Threads:         1,
+		Timeout:         5,
+		OnResult:        func(r Result) { results = append(results, r) },
+	}
+	require.NoError(t, options.ValidateOptions())
+	r, err := New(options)
+	require.NoError(t, err)
+	r.RunEnumeration()
+	r.Close()
+
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+	mu.Lock()
+	defer mu.Unlock()
+	return got
+}
