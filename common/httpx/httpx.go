@@ -176,9 +176,6 @@ func New(options *Options) (*HTTPX, error) {
 		DialContext:         recordDialedIP(withDialCancel(httpx.Dialer.Dial)),
 		MaxIdleConnsPerHost: -1,
 		TLSClientConfig: &tls.Config{
-			// httpx is a scanner: it probes endpoints whose certificates it cannot
-			// verify, and its own dialer and network policy bound where it goes.
-			// lgtm[go/disabled-certificate-check]
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
 		},
@@ -246,9 +243,6 @@ func New(options *Options) (*HTTPX, error) {
 		// for it would hold a file descriptor for the rest of the scan.
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
-			// httpx is a scanner: it probes endpoints whose certificates it cannot
-			// verify, and its own dialer and network policy bound where it goes.
-			// lgtm[go/disabled-certificate-check]
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
 		},
