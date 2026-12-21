@@ -177,6 +177,9 @@ func TestProbeTargetHostFollowsThePortThatWasTried(t *testing.T) {
 	require.Equal(t, "example.com:80#https://example.com/x",
 		probeTargetHost("example.com:443#https://example.com/x", parse("http://example.com:80")),
 		"a scheme marker inside a fragment is data")
+	require.Equal(t, "user:pass@localhost:80/a?b=1",
+		probeTargetHost("user:pass@localhost:443/a?b=1", parse("http://user:pass@localhost:80/a?b=1")),
+		"the userinfo the input carried has to survive the port rewrite")
 }
 
 // TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout covers a port

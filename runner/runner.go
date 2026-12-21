@@ -2520,7 +2520,13 @@ func probeTargetHost(host string, tried *urlutil.URL) string {
 	} else {
 		suffix = ""
 	}
-	return net.JoinHostPort(tried.Hostname(), tried.Port()) + suffix
+	hostPort := net.JoinHostPort(tried.Hostname(), tried.Port())
+	if tried.User != nil {
+		// The request a retry builds takes its credentials from the url, so a
+		// rewrite that dropped the userinfo would send the upgrade without them.
+		hostPort = tried.User.String() + "@" + hostPort
+	}
+	return hostPort + suffix
 }
 
 // probeSchemes tries the guessed scheme and, when it has not answered by half the
