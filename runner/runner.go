@@ -2509,12 +2509,13 @@ func probeTargetHost(host string, tried *urlutil.URL) string {
 	// ask for "/" instead of the path that was asked.
 	suffix := host
 	// A scheme marker only counts before the path: an input that named its
-	// scheme starts with it, while a "://" inside the path or the query is data,
-	// and a query may even begin with one.
-	if i := strings.Index(suffix, "://"); i >= 0 && !strings.ContainsAny(suffix[:i], "/?") {
+	// scheme starts with it, while a "://" inside the path, the query or the
+	// fragment is data, and a query may even begin with one.
+	if i := strings.Index(suffix, "://"); i >= 0 && !strings.ContainsAny(suffix[:i], "/?#") {
 		suffix = suffix[i+3:]
 	}
-	if i := strings.IndexAny(suffix, "/?"); i >= 0 {
+	// A fragment is not a path, so its contents do not start one either.
+	if i := strings.IndexAny(suffix, "/?#"); i >= 0 {
 		suffix = suffix[i:]
 	} else {
 		suffix = ""

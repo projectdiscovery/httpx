@@ -171,6 +171,12 @@ func TestProbeTargetHostFollowsThePortThatWasTried(t *testing.T) {
 	require.Equal(t, "localhost:80/?next=https://example.com/x",
 		probeTargetHost("localhost:443/?next=https://example.com/x", parse("http://localhost:80/?next=https://example.com/x")),
 		"a query that starts with a scheme marker keeps the whole query")
+	require.Equal(t, "example.com:80#section/path",
+		probeTargetHost("example.com:443#section/path", parse("http://example.com:80")),
+		"a fragment is not a path, and its contents are not a path either")
+	require.Equal(t, "example.com:80#https://example.com/x",
+		probeTargetHost("example.com:443#https://example.com/x", parse("http://example.com:80")),
+		"a scheme marker inside a fragment is data")
 }
 
 // TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout covers a port
