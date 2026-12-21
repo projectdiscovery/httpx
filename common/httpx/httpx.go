@@ -886,10 +886,26 @@ func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
 	case strings.HasPrefix(loc, "/"):
 		return fmt.Sprintf("%s://%s%s", protocol, host, loc), nil
 	default:
-		if ref, err := url.Parse(loc); err == nil && !ref.IsAbs() {
+		if ref, err := url.Parse(loc); err == nil {
+			if ref.IsAbs() {
+				normalizeUnsafeHostPort(ref)
+				return ref.String(), nil
+			}
 			return u.ResolveReference(ref).String(), nil
 		}
 		return loc, nil
+	}
+}
+
+func normalizeUnsafeHostPort(u *url.URL) {
+	if u.Host == "" || strings.Contains(u.Host, ":") {
+		return
+	}
+	switch {
+	case asciiEqualFold(u.Scheme, "http"):
+		u.Host += ":80"
+	case asciiEqualFold(u.Scheme, "https"):
+		u.Host += ":443"
 	}
 }
 

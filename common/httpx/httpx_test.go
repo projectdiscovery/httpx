@@ -1250,6 +1250,9 @@ func TestResolveUnsafeRedirectSingleLabelHost(t *testing.T) {
 		{name: "relative path", currentURL: "http://intranet/hop", loc: "next", want: "http://intranet:80/next"},
 		{name: "protocol relative", currentURL: "http://intranet/hop", loc: "//intranet/next", want: "http://intranet:80/next"},
 		{name: "https protocol relative", currentURL: "https://intranet/hop", loc: "//intranet/next", want: "https://intranet:443/next"},
+		{name: "absolute http", currentURL: "http://intranet:8080/hop", loc: "http://intranet/next", want: "http://intranet:80/next"},
+		{name: "absolute https", currentURL: "http://intranet:8080/hop", loc: "https://intranet/next", want: "https://intranet:443/next"},
+		{name: "absolute explicit port", currentURL: "http://intranet/hop", loc: "http://intranet:8080/next", want: "http://intranet:8080/next"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
