@@ -79,6 +79,14 @@ func TestPathWithQueryPreservesMergedURL(t *testing.T) {
 			wantURLPath:  "/api/v1/admin#frag",
 			wantPath:     "/api/v1/admin",
 		},
+		{
+			name:         "base path with percent-encoded fragment",
+			targetSuffix: "/api/v1#part%20one",
+			requestURI:   "/admin",
+			wantWireURI:  "/api/v1/admin",
+			wantURLPath:  "/api/v1/admin#part%20one",
+			wantPath:     "/api/v1/admin",
+		},
 	}
 
 	for _, tt := range tests {

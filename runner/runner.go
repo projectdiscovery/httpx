@@ -2530,7 +2530,12 @@ retry:
 	if r.options.Unsafe {
 		rawURL = req.String()
 	} else {
-		rawURL = req.Request.URL.String()
+		u := *req.Request.URL
+		u.Fragment, u.RawFragment = "", ""
+		rawURL = u.String()
+		if req.URL != nil && req.URL.Fragment != "" {
+			rawURL += "#" + req.URL.Fragment
+		}
 	}
 	fullURL := stripQueryAuth(rawURL, queryAuthParams)
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
