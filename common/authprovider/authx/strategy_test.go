@@ -199,6 +199,33 @@ func TestQueryAuthStrategy(t *testing.T) {
 		}
 	})
 
+	t.Run("Apply keeps repeated secret params", func(t *testing.T) {
+		repeated := NewQueryAuthStrategy(&Secret{
+			Params: []KV{
+				{Key: "tag", Value: "a"},
+				{Key: "tag", Value: "b"},
+			},
+		})
+		req, _ := http.NewRequest("GET", "http://example.com/path", nil)
+		repeated.Apply(req)
+
+		if got := req.URL.RawQuery; got != "tag=a&tag=b" {
+			t.Errorf("query = %q, want %q", got, "tag=a&tag=b")
+		}
+	})
+
+	t.Run("Apply keeps existing encoded param", func(t *testing.T) {
+		tokenOnly := NewQueryAuthStrategy(&Secret{
+			Params: []KV{{Key: "token", Value: "secret"}},
+		})
+		req, _ := http.NewRequest("GET", "http://example.com/path?%74oken=target", nil)
+		tokenOnly.Apply(req)
+
+		if got := req.URL.RawQuery; got != "%74oken=target" {
+			t.Errorf("query = %q, want %q", got, "%74oken=target")
+		}
+	})
+
 	t.Run("ApplyOnRR", func(t *testing.T) {
 		req, _ := retryablehttp.NewRequest("GET", "http://example.com/path?existing=value", nil)
 		strategy.ApplyOnRR(req)
