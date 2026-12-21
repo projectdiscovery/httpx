@@ -2390,6 +2390,11 @@ func (r *Runner) alternateAllowed(input, other *urlutil.URL) bool {
 	if input == nil || other == nil {
 		return false
 	}
+	// The scheme is checked before the same-port shortcut: a policy that denies
+	// the alternate's scheme must not let it through because the port matches.
+	if !r.policySchemeAllowed(other.Scheme) {
+		return false
+	}
 	otherPort := effectivePort(other.URL)
 	if otherPort == "" {
 		return false
@@ -2401,6 +2406,25 @@ func (r *Runner) alternateAllowed(input, other *urlutil.URL) bool {
 	return r.endpointAllowed(other)
 }
 
+// policySchemeAllowed reports whether the policy's scheme lists allow scheme.
+// Validate takes a host, so a policy that carries scheme lists never sees a
+// scheme through it: the scheme has to be asked about on its own, the same way
+// the port a portless input reaches is.
+func (r *Runner) policySchemeAllowed(scheme string) bool {
+	if r.hp == nil || r.hp.NetworkPolicy == nil || scheme == "" {
+		return true
+	}
+	scheme = strings.ToLower(scheme)
+	if _, denied := r.hp.NetworkPolicy.DenySchemeList[scheme]; denied {
+		return false
+	}
+	if len(r.hp.NetworkPolicy.AllowSchemeList) > 0 {
+		_, allowed := r.hp.NetworkPolicy.AllowSchemeList[scheme]
+		return allowed
+	}
+	return true
+}
+
 // endpointAllowed reports whether the policy allows the endpoint a request to u
 // will use. A portless url carries no port for the policy to check and the
 // policy only looks at the ports it is given, so the port the request will
@@ -2410,6 +2434,9 @@ func (r *Runner) alternateAllowed(input, other *urlutil.URL) bool {
 func (r *Runner) endpointAllowed(u *urlutil.URL) bool {
 	if u == nil {
 		return true
+	}
+	if !r.policySchemeAllowed(u.Scheme) {
+		return false
 	}
 	if !r.hp.NetworkPolicy.Validate(u.Host) {
 		return false

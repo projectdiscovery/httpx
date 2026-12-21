@@ -340,3 +340,48 @@ func TestSequentialFallbackDoesNotReplayADeniedScheme(t *testing.T) {
 	require.Len(t, requests(), 2, "the allowed fallback was not sent: %v", requests())
 	require.Contains(t, requests()[1], "http://example.invalid/", "the fallback has to be the plaintext attempt")
 }
+
+// A policy can carry scheme lists, and Validate takes a host, so a scheme the
+// policy denies never reaches it: the scheme has to be checked on its own, and
+// before the same-port shortcut that lets an alternate through.
+func TestPolicySchemeListsAreEnforced(t *testing.T) {
+	denyHTTP, err := networkpolicy.New(networkpolicy.Options{DenySchemeList: []string{"http"}})
+	require.NoError(t, err)
+	allowHTTPS, err := networkpolicy.New(networkpolicy.Options{AllowSchemeList: []string{"https"}})
+	require.NoError(t, err)
+	open, err := networkpolicy.New(networkpolicy.Options{})
+	require.NoError(t, err)
+
+	parse := func(raw string) *urlutil.URL {
+		u, err := urlutil.ParseURL(raw, false)
+		require.NoError(t, err)
+		return u
+	}
+
+	for _, tc := range []struct {
+		name      string
+		policy    *networkpolicy.NetworkPolicy
+		url       string
+		endpoint  bool
+		input     string
+		other     string
+		alternate bool
+	}{
+		{"denied scheme", denyHTTP, "http://example.com:8443", false, "", "", false},
+		{"allowed scheme", denyHTTP, "https://example.com:8443", true, "", "", true},
+		{"denied alternate on the same port", denyHTTP, "", false, "https://example.com:8443", "http://example.com:8443", false},
+		{"allowed alternate on the same port", denyHTTP, "", false, "http://example.com:8443", "https://example.com:8443", true},
+		{"allow list only", allowHTTPS, "http://example.com:8443", false, "https://example.com:8443", "http://example.com:8443", false},
+		{"no scheme lists", open, "http://example.com:8443", true, "https://example.com:8443", "http://example.com:8443", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{hp: &httpx.HTTPX{Options: &httpx.Options{NetworkPolicy: tc.policy}, NetworkPolicy: tc.policy}}
+			if tc.url != "" {
+				require.Equal(t, tc.endpoint, r.endpointAllowed(parse(tc.url)))
+			}
+			if tc.input != "" {
+				require.Equal(t, tc.alternate, r.alternateAllowed(parse(tc.input), parse(tc.other)))
+			}
+		})
+	}
+}
