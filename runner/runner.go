@@ -3725,9 +3725,11 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 	query, fragment, hasFragment := strings.Cut(query, "#")
 	pairs := strings.Split(query, "&")
 	for _, p := range params {
+		encodedKey := urlutil.ParamEncode(p.Key)
+		encodedValue := urlutil.ParamEncode(p.Value)
 		for i := len(pairs) - 1; i >= 0; i-- {
 			key, value, _ := strings.Cut(pairs[i], "=")
-			if key == p.Key && value == p.Value {
+			if (key == p.Key || key == encodedKey) && (value == p.Value || value == encodedValue) {
 				pairs = append(pairs[:i], pairs[i+1:]...)
 				break
 			}

@@ -223,6 +223,18 @@ func TestPathWithQueryAuthStripsEncodedSecretValues(t *testing.T) {
 			secret:        "a+b",
 			wantWireParam: "api+key=a+b",
 		},
+		{
+			name:          "plus and space in secret",
+			key:           "api_key",
+			secret:        "a+b c",
+			wantWireParam: "api_key=a+b+c",
+		},
+		{
+			name:          "plus and space in key and secret",
+			key:           "api+k y",
+			secret:        "a+b c",
+			wantWireParam: "api+k+y=a+b+c",
+		},
 	}
 
 	for _, tt := range tests {
