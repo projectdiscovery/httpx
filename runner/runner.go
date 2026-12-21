@@ -3727,6 +3727,10 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 	for _, p := range params {
 		for i := len(pairs) - 1; i >= 0; i-- {
 			key, value, _ := strings.Cut(pairs[i], "=")
+			if key == p.Key && value == p.Value {
+				pairs = append(pairs[:i], pairs[i+1:]...)
+				break
+			}
 			k, errKey := url.QueryUnescape(key)
 			v, errValue := url.QueryUnescape(value)
 			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {

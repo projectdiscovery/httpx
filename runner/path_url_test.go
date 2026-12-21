@@ -191,3 +191,332 @@ static:
 	require.Equal(t, srv.URL+"/api/v1/admin?keep=1", results[0].str)
 	require.NotContains(t, results[0].URL, "SECRET-QUERY-KEY")
 }
+
+func TestPathWithQueryAuthStripsEncodedSecretValues(t *testing.T) {
+	tests := []struct {
+		name          string
+		key           string
+		secret        string
+		wantWireParam string
+	}{
+		{
+			name:          "plus in secret",
+			key:           "api_key",
+			secret:        "a+b",
+			wantWireParam: "api_key=a+b",
+		},
+		{
+			name:          "percent sequence in secret",
+			key:           "api_key",
+			secret:        "a%20b",
+			wantWireParam: "api_key=a%20b",
+		},
+		{
+			name:          "space in secret",
+			key:           "api_key",
+			secret:        "a b",
+			wantWireParam: "api_key=a+b",
+		},
+		{
+			name:          "plus in key and secret",
+			key:           "api+key",
+			secret:        "a+b",
+			wantWireParam: "api+key=a+b",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var wireURI string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				wireURI = r.RequestURI
+				mu.Unlock()
+				_, _ = w.Write([]byte("ok"))
+			}))
+			defer srv.Close()
+
+			host := strings.TrimPrefix(srv.URL, "http://")
+			secrets := filepath.Join(t.TempDir(), "secrets.yaml")
+			require.NoError(t, os.WriteFile(secrets, []byte(fmt.Sprintf(`id: test
+info:
+  name: test
+static:
+  - type: Query
+    domains:
+      - %s
+    params:
+      - key: "%s"
+        value: "%s"
+`, host, tt.key, tt.secret)), 0o600))
+
+			var results []Result
+			options := &Options{
+				Methods:          http.MethodGet,
+				InputTargetHost:  goflags.StringSlice{srv.URL + "/api?keep=1"},
+				SecretFile:       secrets,
+				NoFallbackScheme: true,
+				DisableStdout:    true,
+				Threads:          1,
+				RateLimit:        10,
+				Timeout:          5,
+				Delay:            -1,
+				OnResult:         func(r Result) { results = append(results, r) },
+			}
+			require.NoError(t, options.ValidateOptions())
+
+			r, err := New(options)
+			require.NoError(t, err)
+			r.RunEnumeration()
+			r.Close()
+
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Err)
+			mu.Lock()
+			gotWireURI := wireURI
+			mu.Unlock()
+			require.Equal(t, "/api?keep=1&"+tt.wantWireParam, gotWireURI)
+			require.Equal(t, srv.URL+"/api?keep=1", results[0].URL)
+			require.Equal(t, "/api?keep=1", results[0].Path)
+			require.Equal(t, srv.URL+"/api?keep=1", results[0].str)
+			require.NotContains(t, results[0].URL, tt.secret)
+			require.NotContains(t, results[0].Path, tt.secret)
+			require.NotContains(t, results[0].str, tt.secret)
+		})
+	}
+}
+
+func TestPathWithQueryRawRequestPreservesMergedURL(t *testing.T) {
+	var mu sync.Mutex
+	var wireURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		wireURI = r.RequestURI
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	rawRequest := filepath.Join(t.TempDir(), "request.txt")
+	host := strings.TrimPrefix(srv.URL, "http://")
+	require.NoError(t, os.WriteFile(rawRequest, []byte("GET /admin HTTP/1.1\r\nHost: "+host+"\r\n\r\n"), 0o600))
+
+	var results []Result
+	options := &Options{
+		InputTargetHost:  goflags.StringSlice{srv.URL + "/api/v1?keep=1"},
+		InputRawRequest:  rawRequest,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		Threads:          1,
+		RateLimit:        10,
+		Timeout:          5,
+		Delay:            -1,
+		OnResult:         func(r Result) { results = append(results, r) },
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	r.RunEnumeration()
+	r.Close()
+
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+	mu.Lock()
+	gotWireURI := wireURI
+	mu.Unlock()
+	require.Equal(t, "/api/v1/admin?keep=1", gotWireURI)
+	require.Equal(t, srv.URL+"/api/v1/admin?keep=1", results[0].URL)
+	require.Equal(t, "/api/v1/admin?keep=1", results[0].Path)
+	require.Equal(t, srv.URL+"/api/v1/admin?keep=1", results[0].str)
+}
+
+func TestPathWithQueryLeaveDefaultPorts(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		requests int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	var results []Result
+	options := &Options{
+		Methods:           http.MethodGet,
+		InputTargetHost:   goflags.StringSlice{"http://example.com/api/v1?keep=1"},
+		RequestURIs:       "/admin",
+		Proxy:             srv.URL,
+		LeaveDefaultPorts: true,
+		NoFallbackScheme:  true,
+		DisableStdout:     true,
+		Threads:           1,
+		RateLimit:         10,
+		Timeout:           5,
+		Delay:             -1,
+		OnResult:          func(r Result) { results = append(results, r) },
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	r.RunEnumeration()
+	r.Close()
+
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+	mu.Lock()
+	gotRequests := requests
+	mu.Unlock()
+	require.Equal(t, 1, gotRequests)
+	require.Equal(t, "http://example.com/api/v1/admin?keep=1", results[0].URL)
+	require.Equal(t, "/api/v1/admin?keep=1", results[0].Path)
+	require.Equal(t, "http://example.com:80/api/v1/admin?keep=1", results[0].str)
+}
+
+func TestPathWithQueryLiteralNonASCIIPath(t *testing.T) {
+	var mu sync.Mutex
+	var wireURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		wireURI = r.RequestURI
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	var results []Result
+	options := &Options{
+		Methods:          http.MethodGet,
+		InputTargetHost:  goflags.StringSlice{srv.URL + "/api"},
+		RequestURIs:      "/api/é",
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		Threads:          1,
+		RateLimit:        10,
+		Timeout:          5,
+		Delay:            -1,
+		OnResult:         func(r Result) { results = append(results, r) },
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	r.RunEnumeration()
+	r.Close()
+
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+	mu.Lock()
+	gotWireURI := wireURI
+	mu.Unlock()
+	require.Equal(t, "/api/%C3%A9", gotWireURI)
+	require.Equal(t, srv.URL+"/api/%C3%A9", results[0].URL)
+	require.Equal(t, "/api/%C3%A9", results[0].Path)
+	require.Equal(t, srv.URL+"/api/%C3%A9", results[0].str)
+}
+
+func TestPathWithQueryAuthStripsSecretAndKeepsFragment(t *testing.T) {
+	var mu sync.Mutex
+	var wireURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		wireURI = r.RequestURI
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	secrets := filepath.Join(t.TempDir(), "secrets.yaml")
+	require.NoError(t, os.WriteFile(secrets, []byte(fmt.Sprintf(`id: test
+info:
+  name: test
+static:
+  - type: Query
+    domains:
+      - %s
+    params:
+      - key: api_key
+        value: SECRET-QUERY-KEY
+`, host)), 0o600))
+
+	var results []Result
+	options := &Options{
+		Methods:          http.MethodGet,
+		InputTargetHost:  goflags.StringSlice{srv.URL + "/api/v1?keep=1#part%20one"},
+		RequestURIs:      "/admin",
+		SecretFile:       secrets,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		Threads:          1,
+		RateLimit:        10,
+		Timeout:          5,
+		Delay:            -1,
+		OnResult:         func(r Result) { results = append(results, r) },
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	r.RunEnumeration()
+	r.Close()
+
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+	mu.Lock()
+	gotWireURI := wireURI
+	mu.Unlock()
+	require.Equal(t, "/api/v1/admin?keep=1&api_key=SECRET-QUERY-KEY", gotWireURI)
+	require.Equal(t, srv.URL+"/api/v1/admin?keep=1#part%20one", results[0].URL)
+	require.Equal(t, "/api/v1/admin?keep=1", results[0].Path)
+	require.Equal(t, srv.URL+"/api/v1/admin?keep=1#part%20one", results[0].str)
+	require.NotContains(t, results[0].URL, "SECRET-QUERY-KEY")
+}
+
+func TestPathWithQueryUnsafeModeKeepsWireURL(t *testing.T) {
+	var mu sync.Mutex
+	var wireURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		wireURI = r.RequestURI
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	var results []Result
+	options := &Options{
+		Methods:          http.MethodGet,
+		InputTargetHost:  goflags.StringSlice{srv.URL + "/api/v1?keep=1"},
+		RequestURIs:      "/admin",
+		Unsafe:           true,
+		NoFallbackScheme: true,
+		DisableStdout:    true,
+		Threads:          1,
+		RateLimit:        10,
+		Timeout:          5,
+		Delay:            -1,
+		OnResult:         func(r Result) { results = append(results, r) },
+	}
+	require.NoError(t, options.ValidateOptions())
+
+	r, err := New(options)
+	require.NoError(t, err)
+	r.RunEnumeration()
+	r.Close()
+
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Err)
+	mu.Lock()
+	gotWireURI := wireURI
+	mu.Unlock()
+	require.Equal(t, "/api/v1/admin?keep=1", gotWireURI)
+	require.Equal(t, srv.URL+"/api/v1/admin?keep=1", results[0].URL)
+	require.Equal(t, "/api/v1/admin?keep=1", results[0].Path)
+	require.Equal(t, srv.URL+"/api/v1/admin?keep=1", results[0].str)
+}
