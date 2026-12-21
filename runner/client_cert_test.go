@@ -86,4 +86,23 @@ func TestClientCertFlags(t *testing.T) {
 
 	_, err := New(&Options{ClientCertFile: filepath.Join(t.TempDir(), "missing.pem"), ClientKeyFile: keyFile})
 	require.ErrorContains(t, err, "could not load client certificate")
+
+	// library callers skip ValidateOptions, so New must not drop a lone key
+	_, err = New(&Options{ClientKeyFile: keyFile})
+	require.ErrorContains(t, err, "could not load client certificate")
+}
+
+func TestClientCertErrorKeepsStoredIndexes(t *testing.T) {
+	storeDir := t.TempDir()
+	index := filepath.Join(storeDir, "response", "index.txt")
+	require.NoError(t, os.MkdirAll(filepath.Dir(index), 0o755))
+	require.NoError(t, os.WriteFile(index, []byte("previous run\n"), 0o600))
+
+	_, err := New(&Options{
+		StoreResponseDir: storeDir,
+		ClientCertFile:   filepath.Join(t.TempDir(), "missing.pem"),
+		ClientKeyFile:    filepath.Join(t.TempDir(), "missing.key"),
+	})
+	require.ErrorContains(t, err, "could not load client certificate")
+	require.FileExists(t, index, "a failed start must not clear the previous run's index")
 }

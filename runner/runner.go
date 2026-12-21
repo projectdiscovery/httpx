@@ -195,12 +195,22 @@ func New(options *Options) (*Runner, error) {
 		interruptCh: make(chan struct{}),
 	}
 	var err error
-	// Load an explicit model before creating resources or clearing output indexes.
+	// Load explicit files before creating resources or clearing output indexes.
 	if options.classificationEnabled() && options.PageTypeModel != "" {
 		runner.ditClassifier, err = loadPageTypeModel(options.PageTypeModel)
 		if err != nil {
 			return nil, errors.Wrap(err, "could not initialize page classifier")
 		}
+	}
+	var clientCertificates []tls.Certificate
+	// Either path set means mTLS was asked for; library callers skip
+	// ValidateOptions, so a lone path must fail here rather than be dropped.
+	if options.ClientCertFile != "" || options.ClientKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(options.ClientCertFile, options.ClientKeyFile)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not load client certificate")
+		}
+		clientCertificates = []tls.Certificate{cert}
 	}
 	if options.Wappalyzer != nil {
 		runner.wappalyzer = options.Wappalyzer
@@ -320,13 +330,7 @@ func New(options *Options) (*Runner, error) {
 		httpxOptions.CustomHeaders[key] = append(httpxOptions.CustomHeaders[key], value)
 	}
 	httpxOptions.SniName = options.SniName
-	if options.ClientCertFile != "" {
-		cert, err := tls.LoadX509KeyPair(options.ClientCertFile, options.ClientKeyFile)
-		if err != nil {
-			return nil, errors.Wrap(err, "could not load client certificate")
-		}
-		httpxOptions.ClientCertificates = []tls.Certificate{cert}
-	}
+	httpxOptions.ClientCertificates = clientCertificates
 
 	var scanopts ScanOptions
 
