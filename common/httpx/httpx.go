@@ -870,14 +870,14 @@ func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
 		protocol, port = "https", ":443"
 	}
 	host := u.Host
-	if !strings.Contains(host, ":") {
+	if !unsafeHostHasPort(host) {
 		host += port
 	}
 	u.Host = host
 	switch {
 	case strings.HasPrefix(loc, "//"):
 		if ref, parseErr := url.Parse(loc); parseErr == nil && ref.Host != "" {
-			if !strings.Contains(ref.Host, ":") {
+			if !unsafeHostHasPort(ref.Host) {
 				ref.Host += port
 			}
 			return protocol + ":" + ref.String(), nil
@@ -897,8 +897,17 @@ func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
 	}
 }
 
+// unsafeHostHasPort reports whether host carries an explicit port. A bare
+// bracketed IPv6 literal such as "[::1]" contains ":" but has no port.
+func unsafeHostHasPort(host string) bool {
+	if strings.HasPrefix(host, "[") {
+		return strings.Contains(host, "]:")
+	}
+	return strings.Contains(host, ":")
+}
+
 func normalizeUnsafeHostPort(u *url.URL) {
-	if u.Host == "" || strings.Contains(u.Host, ":") {
+	if u.Host == "" || unsafeHostHasPort(u.Host) {
 		return
 	}
 	switch {

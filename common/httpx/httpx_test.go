@@ -1252,6 +1252,10 @@ func TestResolveUnsafeRedirectSingleLabelHost(t *testing.T) {
 		{name: "https protocol relative", currentURL: "https://intranet/hop", loc: "//intranet/next", want: "https://intranet:443/next"},
 		{name: "absolute http", currentURL: "http://intranet:8080/hop", loc: "http://intranet/next", want: "http://intranet:80/next"},
 		{name: "absolute https", currentURL: "http://intranet:8080/hop", loc: "https://intranet/next", want: "https://intranet:443/next"},
+		{name: "absolute_ipv6", currentURL: "http://[::1]:8080/hop", loc: "http://[::1]/next", want: "http://[::1]:80/next"},
+		{name: "protocol_relative_ipv6", currentURL: "http://[::1]:8080/hop", loc: "//[::1]/next", want: "http://[::1]:80/next"},
+		{name: "absolute path ipv6", currentURL: "http://[::1]/hop", loc: "/next", want: "http://[::1]:80/next"},
+		{name: "absolute ipv6 explicit port", currentURL: "http://[::1]/hop", loc: "http://[::1]:8080/next", want: "http://[::1]:8080/next"},
 		{name: "absolute explicit port", currentURL: "http://intranet/hop", loc: "http://intranet:8080/next", want: "http://intranet:8080/next"},
 	}
 	for _, tc := range tests {
