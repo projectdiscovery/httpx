@@ -436,6 +436,47 @@ func TestRedirect_DeniedHopKeepsBodyWithoutLimit(t *testing.T) {
 	require.Equal(t, "hello", string(resp.Data))
 }
 
+// TestRedirect_DeniedHopBoundsSavedBody covers the default client: the body
+// kept for a denied hop is capped, whatever the read limit.
+func TestRedirect_DeniedHopBoundsSavedBody(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", denied.URL+"/internal")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write(bytes.Repeat([]byte("a"), 2*maxSavedRedirectBody))
+	}))
+	defer start.Close()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{serverPort(t, denied)}})
+	require.NoError(t, err)
+
+	for _, limit := range []int64{0, 1 << 20} {
+		options := DefaultOptions
+		options.FollowRedirects = true
+		options.CdnCheck = "false"
+		options.Timeout = 5 * time.Second
+		options.RetryMax = 0
+		options.NetworkPolicy = np
+		options.MaxResponseBodySizeToRead = limit
+
+		client, err := New(&options)
+		require.NoError(t, err)
+
+		req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+		require.NoError(t, err)
+
+		resp, err := client.Do(req, UnsafeOptions{})
+		client.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusFound, resp.StatusCode)
+		require.Len(t, resp.Data, maxSavedRedirectBody)
+	}
+}
+
 // TestUnsafe_CloseClosesUnsafeDialer makes sure HTTPX.Close releases the
 // unsafe dialer and the DNS entries it cached.
 func TestUnsafe_CloseClosesUnsafeDialer(t *testing.T) {
