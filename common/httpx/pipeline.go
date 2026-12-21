@@ -66,7 +66,11 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	if h.Options != nil && h.Options.Timeout > 0 {
 		timeout = h.Options.Timeout
 	}
-	conn, err := pipelineDial(protocol, addr, timeout)
+	var certs []tls.Certificate
+	if h.Options != nil {
+		certs = h.Options.ClientCertificates
+	}
+	conn, err := pipelineDial(protocol, addr, timeout, certs)
 	if err != nil {
 		return false
 	}
@@ -111,7 +115,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	return gotReplies >= pipelineMinReplies
 }
 
-func pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error) {
+func pipelineDial(protocol, addr string, timeout time.Duration, certs []tls.Certificate) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: timeout}
 	// http
 	if protocol == "http" {
@@ -119,5 +123,7 @@ func pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error
 	}
 
 	// https
-	return tls.DialWithDialer(dialer, "tcp", addr, insecureProbeTLSConfig.Clone())
+	tlsConfig := insecureProbeTLSConfig.Clone()
+	tlsConfig.Certificates = certs
+	return tls.DialWithDialer(dialer, "tcp", addr, tlsConfig)
 }

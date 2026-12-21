@@ -8,8 +8,10 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -57,6 +59,7 @@ func TestClientCertificate(t *testing.T) {
 		set    func(*Options)
 	}{
 		{name: "default", server: http1Server, set: func(*Options) {}},
+		{name: "unsafe", server: http1Server, set: func(o *Options) { o.Unsafe = true }},
 		{name: "http2 fallback", server: http2Server, set: func(*Options) {}},
 		{name: "explicit alpn", server: http1Server, set: func(o *Options) { o.Protocol = HTTP11 }},
 		{name: "ztls", server: http1Server, set: func(o *Options) { o.ZTLS = true }},
@@ -97,6 +100,23 @@ func TestClientCertificate(t *testing.T) {
 			ht, err := New(&options)
 			require.NoError(t, err)
 			return ht.SupportHTTP2("https", http.MethodGet, http2Server.URL)
+		}
+		require.False(t, supports(nil))
+		require.True(t, supports([]tls.Certificate{cert}))
+	})
+
+	t.Run("pipeline probe", func(t *testing.T) {
+		host, portStr, err := net.SplitHostPort(http1Server.Listener.Addr().String())
+		require.NoError(t, err)
+		port, err := strconv.Atoi(portStr)
+		require.NoError(t, err)
+		supports := func(certs []tls.Certificate) bool {
+			options := DefaultOptions
+			options.Timeout = 5 * time.Second
+			options.ClientCertificates = certs
+			ht, err := New(&options)
+			require.NoError(t, err)
+			return ht.SupportPipeline("https", http.MethodGet, host, port)
 		}
 		require.False(t, supports(nil))
 		require.True(t, supports([]tls.Certificate{cert}))
