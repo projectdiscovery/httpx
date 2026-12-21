@@ -26,3 +26,19 @@ func TestNormalizeScheme(t *testing.T) {
 		})
 	}
 }
+
+func TestURLDefaultPortPreservesEncoding(t *testing.T) {
+	require.Equal(t, "http://example.com:80/api/%20test?keep=1#frag",
+		AddURLDefaultPort("http://example.com/api/%20test?keep=1#frag"))
+	require.Equal(t, "https://example.com:443/%20test?keep=1",
+		AddURLDefaultPort("https://example.com/%20test?keep=1"))
+	require.Equal(t, "http://127.0.0.1:8080/api/%20test?keep=1",
+		AddURLDefaultPort("http://127.0.0.1:8080/api/%20test?keep=1"))
+
+	require.Equal(t, "http://example.com/api/%20test?keep=1#frag",
+		RemoveURLDefaultPort("http://example.com:80/api/%20test?keep=1#frag"))
+	require.Equal(t, "https://example.com/%20test?keep=1",
+		RemoveURLDefaultPort("https://example.com:443/%20test?keep=1"))
+	require.Equal(t, "http://127.0.0.1:8080/api/%20test?keep=1",
+		RemoveURLDefaultPort("http://127.0.0.1:8080/api/%20test?keep=1"))
+}

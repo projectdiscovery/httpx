@@ -2526,22 +2526,20 @@ retry:
 	}
 	// fix the final output url
 	// query auth values are needed on the wire but stay out of the reported URL
-	fullURL := stripQueryAuth(req.String(), queryAuthParams)
+	var rawURL string
+	if r.options.Unsafe {
+		rawURL = req.String()
+	} else {
+		rawURL = req.Request.URL.String()
+	}
+	fullURL := stripQueryAuth(rawURL, queryAuthParams)
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
-	} else {
-		// unsafe mode keeps the path as sent on the wire, otherwise if the full
-		// url doesn't end with the custom path we pick the original input value
-		if r.options.Unsafe {
-			if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
-				fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
-			} else {
-				fullURL = parsedURL.String()
-			}
+	} else if r.options.Unsafe {
+		// unsafe mode keeps the path as sent on the wire
+		if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
+			fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
 		} else {
-			if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
-				parsedURL.Path = scanopts.RequestURI
-			}
 			fullURL = parsedURL.String()
 		}
 	}

@@ -106,11 +106,13 @@ func AddURLDefaultPort(rawURL string) string {
 		switch u.Scheme {
 		case urlutil.HTTP:
 			u.UpdatePort("80")
+			return u.URL.String()
 		case urlutil.HTTPS:
 			u.UpdatePort("443")
+			return u.URL.String()
 		}
 	}
-	return u.String()
+	return rawURL
 }
 
 // RemoveURLDefaultPort remove url default port (80/443) from an URI
@@ -125,8 +127,9 @@ func RemoveURLDefaultPort(rawURL string) string {
 
 	if u.Scheme == urlutil.HTTP && u.Port() == "80" || u.Scheme == urlutil.HTTPS && u.Port() == "443" {
 		u.TrimPort()
+		return u.URL.String()
 	}
-	return u.String()
+	return rawURL
 }
 
 func GetInvalidURI(rawURL string) (bool, string) {
