@@ -35,12 +35,13 @@ func TestAnalyze_unsafeRedirectsRespectRateLimit(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	options := &Options{
-		Threads:   1,
-		RateLimit: 1,
-		Retries:   0,
-		Timeout:   5,
-		Delay:     -1,
-		Unsafe:    true,
+		Threads:         1,
+		RateLimit:       1,
+		Retries:         0,
+		Timeout:         5,
+		Delay:           -1,
+		Unsafe:          true,
+		FollowRedirects: true,
 	}
 	require.NoError(t, options.ValidateOptions())
 

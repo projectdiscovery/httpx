@@ -1057,12 +1057,9 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		opts.SNI = h.Options.SniName
 	}
 	callerFastDialer := opts.FastDialer
-	follow := opts.FollowRedirects || opts.FollowHostRedirects
-	hostOnly := opts.FollowHostRedirects
-	maxRedirects := opts.MaxRedirects
-	if h.Options.MaxRedirects > 0 {
-		maxRedirects = h.Options.MaxRedirects
-	}
+	follow := h.Options.FollowRedirects || h.Options.FollowHostRedirects
+	hostOnly := h.Options.FollowHostRedirects
+	maxRedirects := h.Options.MaxRedirects
 	// Drive redirects hop-by-hop so each redirect goes through OnRedirect
 	// (e.g. rate limiting and context cancellation) instead of rawhttp
 	// sending redirect hops internally outside the limiter.
@@ -1118,7 +1115,10 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		if err != nil {
 			return resp, nil
 		}
-		if hostOnly && !sameUnsafeOrigin(currentURL, nextURL) {
+		if !isHTTPSchemeURL(nextURL) {
+			return resp, nil
+		}
+		if hostOnly && !sameUnsafeHost(currentURL, nextURL) {
 			return resp, nil
 		}
 		// Release the current hop's connection before waiting in OnRedirect,
@@ -1366,7 +1366,7 @@ func unsafeHeaderValue(headers http.Header, name string) string {
 }
 
 func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
-	u, err := urlutil.ParseURL(currentURL, true)
+	u, err := parseUnsafeURL(currentURL)
 	if err != nil {
 		return "", err
 	}
@@ -1375,41 +1375,94 @@ func resolveUnsafeRedirect(currentURL, loc string) (string, error) {
 		protocol, port = "https", ":443"
 	}
 	host := u.Host
-	if !strings.Contains(host, ":") {
+	if !unsafeHostHasPort(host) {
 		host += port
 	}
+	u.Host = host
 	switch {
 	case strings.HasPrefix(loc, "//"):
+		if ref, parseErr := url.Parse(loc); parseErr == nil && ref.Host != "" {
+			if !unsafeHostHasPort(ref.Host) {
+				ref.Host += port
+			}
+			return protocol + ":" + ref.String(), nil
+		}
 		return protocol + ":" + loc, nil
 	case strings.HasPrefix(loc, "/"):
 		return fmt.Sprintf("%s://%s%s", protocol, host, loc), nil
 	default:
-		if ref, err := url.Parse(loc); err == nil && !ref.IsAbs() {
+		if ref, err := url.Parse(loc); err == nil {
+			if ref.IsAbs() {
+				normalizeUnsafeHostPort(ref)
+				return ref.String(), nil
+			}
 			return u.ResolveReference(ref).String(), nil
 		}
 		return loc, nil
 	}
 }
 
-func sameUnsafeOrigin(currentURL, nextURL string) bool {
-	cur, err := urlutil.ParseURL(currentURL, true)
+// unsafeHostHasPort reports whether host carries an explicit port. A bare
+// bracketed IPv6 literal such as "[::1]" contains ":" but has no port.
+func unsafeHostHasPort(host string) bool {
+	if strings.HasPrefix(host, "[") {
+		return strings.Contains(host, "]:")
+	}
+	return strings.Contains(host, ":")
+}
+
+func normalizeUnsafeHostPort(u *url.URL) {
+	if u.Host == "" || unsafeHostHasPort(u.Host) {
+		return
+	}
+	switch {
+	case asciiEqualFold(u.Scheme, "http"):
+		u.Host += ":80"
+	case asciiEqualFold(u.Scheme, "https"):
+		u.Host += ":443"
+	}
+}
+
+func sameUnsafeHost(currentURL, nextURL string) bool {
+	cur, err := parseUnsafeURL(currentURL)
 	if err != nil {
 		return false
 	}
-	next, err := urlutil.ParseURL(nextURL, true)
+	next, err := parseUnsafeURL(nextURL)
 	if err != nil {
-		return false
-	}
-	curScheme := strings.ToLower(cur.Scheme)
-	nextScheme := strings.ToLower(next.Scheme)
-	if curScheme == "" || curScheme != nextScheme {
 		return false
 	}
 	curHost := cur.Hostname()
-	if curHost == "" || !asciiEqualFold(curHost, next.Hostname()) {
+	if curHost == "" {
+		curHost = cur.Host
+	}
+	nextHost := next.Hostname()
+	if nextHost == "" {
+		nextHost = next.Host
+	}
+	if !isHTTPScheme(cur.Scheme) || !isHTTPScheme(next.Scheme) {
 		return false
 	}
-	return defaultUnsafePort(curScheme, cur.Port()) == defaultUnsafePort(nextScheme, next.Port())
+	return curHost != "" && asciiEqualFold(curHost, nextHost)
+}
+
+func isHTTPScheme(scheme string) bool {
+	return asciiEqualFold(scheme, "http") || asciiEqualFold(scheme, "https")
+}
+
+func isHTTPSchemeURL(rawURL string) bool {
+	scheme, _, ok := strings.Cut(rawURL, ":")
+	return ok && isHTTPScheme(scheme)
+}
+
+func parseUnsafeURL(rawURL string) (*urlutil.URL, error) {
+	u, err := urlutil.ParseURL(rawURL, true)
+	if err == nil && u.Host == "" {
+		if abs, absErr := urlutil.ParseAbsoluteURL(rawURL, true); absErr == nil {
+			u = abs
+		}
+	}
+	return u, err
 }
 
 func asciiEqualFold(a, b string) bool {
@@ -1432,20 +1485,6 @@ func asciiEqualFold(a, b string) bool {
 		}
 	}
 	return true
-}
-
-func defaultUnsafePort(scheme, port string) string {
-	if port != "" {
-		return port
-	}
-	switch scheme {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
 }
 
 // FrameUnsafeBody returns a copy of headers with the body's Content-Length and a
