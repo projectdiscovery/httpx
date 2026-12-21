@@ -161,6 +161,10 @@ func TestProbeTargetHostFollowsThePortThatWasTried(t *testing.T) {
 		"a port that is not a default one stays as it is")
 	require.Equal(t, "localhost", probeTargetHost("localhost", parse("http://localhost")),
 		"a bare host names no port, and the retry keeps the input")
+	require.Equal(t, "localhost:80/a?b=1", probeTargetHost("localhost:443/a?b=1", parse("http://localhost:80/a?b=1")),
+		"the path and query the input carried have to survive the port rewrite")
+	require.Equal(t, "example.com:80/a?b=1", probeTargetHost("https://example.com:443/a?b=1", parse("http://example.com:80/a?b=1")),
+		"an input that named its scheme keeps the path and query too")
 }
 
 // TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout covers a port
@@ -431,4 +435,51 @@ func TestUnsafeMethodIsNotSentOnBothSchemes(t *testing.T) {
 	require.EqualValues(t, 1, conns.Load(), "the other scheme was sent before the guessed attempt failed")
 
 	<-done
+}
+
+// TestDiscardedAlternateGrabDoesNotHoldTheAnswer covers a discarded alternate
+// whose TLS grab cannot be stopped: with -ztls -tls-grab the alternate grabs the
+// TLS service after its own request is done, with a context of its own, so
+// stopping the request does not end the grab. The answer the race already
+// decided must not be held for the grab's timeout.
+func TestDiscardedAlternateGrabDoesNotHoldTheAnswer(t *testing.T) {
+	const timeout = 4
+	var tlsCfg *tls.Config
+	var (
+		mu      sync.Mutex
+		tlsSeen int
+	)
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	server := newProbeServer(t,
+		func(conn net.Conn) {
+			// the guessed plaintext attempt answers after the alternate started
+			time.Sleep(7 * timeout * time.Second / 10)
+			writeOK(conn)
+		},
+		func(conn net.Conn) {
+			mu.Lock()
+			tlsSeen++
+			seen := tlsSeen
+			mu.Unlock()
+			if seen > 1 {
+				// the grab of the discarded alternate: accepted, never answered
+				<-hold
+				return
+			}
+			tlsConn := tls.Server(conn, tlsCfg)
+			if err := tlsConn.Handshake(); err != nil {
+				return
+			}
+			writeOK(tlsConn)
+		})
+	tlsCfg = server.tlsConfig(t)
+
+	results, elapsed := scanTargetWith(t, server.addr, timeout, func(o *Options) {
+		o.ZTLS = true
+		o.TLSGrab = true
+	})
+	require.NotEmpty(t, results, "the guessed answer has to be reported")
+	require.Less(t, elapsed, time.Duration(timeout)*time.Second,
+		"the discarded alternate's TLS grab held the answer for its own timeout")
 }

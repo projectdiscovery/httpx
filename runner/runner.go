@@ -2504,7 +2504,19 @@ func probeTargetHost(host string, tried *urlutil.URL) string {
 	if tried == nil || tried.Port() == "" {
 		return host
 	}
-	return net.JoinHostPort(tried.Hostname(), tried.Port())
+	// The retry re-parses this, so the path and query the input carried have to
+	// survive the port rewrite: a TLS upgrade of a plaintext 400 would otherwise
+	// ask for "/" instead of the path that was asked.
+	suffix := host
+	if i := strings.Index(suffix, "://"); i >= 0 {
+		suffix = suffix[i+3:]
+	}
+	if i := strings.IndexAny(suffix, "/?"); i >= 0 {
+		suffix = suffix[i:]
+	} else {
+		suffix = ""
+	}
+	return net.JoinHostPort(tried.Hostname(), tried.Port()) + suffix
 }
 
 // probeSchemes tries the guessed scheme and, when it has not answered by half the
@@ -2610,9 +2622,15 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		guessedSend = <-guessedCh
 		if guessedSend.err == nil {
 			// The other attempt is the one discarded: stop it and wait for it to
-			// return so it cannot outlive the scan and its client.
+			// return so it cannot outlive the scan and its client. A TLS grab it
+			// started (-ztls -tls-grab) runs after its own request is done, with a
+			// context of its own that stopping the request cannot end, so the
+			// answer that is already decided is not held for it.
 			stopOther()
-			<-otherCh
+			select {
+			case <-otherCh:
+			case <-time.After(discardedGrabGrace):
+			}
 			return guessedSend
 		}
 	}
@@ -2645,6 +2663,12 @@ func raceableMethod(method string) bool {
 		return false
 	}
 }
+
+// discardedGrabGrace is how long a discarded attempt is waited for once it has
+// been stopped. Its request ends at once, but a TLS grab it started runs with a
+// context of its own and cannot be stopped with it, so the answer the race has
+// already decided is not held for the whole grab timeout.
+const discardedGrabGrace = 250 * time.Millisecond
 
 // errNoSchemeToken reports an attempt that was never sent because the race it
 // belonged to ended while it was still queued for a rate-limit token.
@@ -2981,7 +3005,7 @@ retry:
 			// target.Host, so it has to name the port that is tried.
 			fallback := otherSchemeURL(URL, protocol)
 			if fallback.Port() != URL.Port() {
-				target.Host = net.JoinHostPort(fallback.Hostname(), fallback.Port())
+				target.Host = probeTargetHost(target.Host, fallback)
 			}
 			URL, protocol = fallback, fallback.Scheme
 			retried = true
