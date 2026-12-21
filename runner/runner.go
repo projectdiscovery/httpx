@@ -2508,7 +2508,10 @@ func probeTargetHost(host string, tried *urlutil.URL) string {
 	// survive the port rewrite: a TLS upgrade of a plaintext 400 would otherwise
 	// ask for "/" instead of the path that was asked.
 	suffix := host
-	if i := strings.Index(suffix, "://"); i >= 0 {
+	// A scheme marker only counts before the path: an input that named its
+	// scheme starts with it, while a "://" inside the path or the query is data,
+	// and a query may even begin with one.
+	if i := strings.Index(suffix, "://"); i >= 0 && !strings.ContainsAny(suffix[:i], "/?") {
 		suffix = suffix[i+3:]
 	}
 	if i := strings.IndexAny(suffix, "/?"); i >= 0 {

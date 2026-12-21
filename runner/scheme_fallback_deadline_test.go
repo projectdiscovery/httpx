@@ -165,6 +165,12 @@ func TestProbeTargetHostFollowsThePortThatWasTried(t *testing.T) {
 		"the path and query the input carried have to survive the port rewrite")
 	require.Equal(t, "example.com:80/a?b=1", probeTargetHost("https://example.com:443/a?b=1", parse("http://example.com:80/a?b=1")),
 		"an input that named its scheme keeps the path and query too")
+	require.Equal(t, "localhost:80/redirect?url=https://example.com/x",
+		probeTargetHost("localhost:443/redirect?url=https://example.com/x", parse("http://localhost:80/redirect?url=https://example.com/x")),
+		"a scheme marker in the query is data, not a separator")
+	require.Equal(t, "localhost:80/?next=https://example.com/x",
+		probeTargetHost("localhost:443/?next=https://example.com/x", parse("http://localhost:80/?next=https://example.com/x")),
+		"a query that starts with a scheme marker keeps the whole query")
 }
 
 // TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout covers a port
