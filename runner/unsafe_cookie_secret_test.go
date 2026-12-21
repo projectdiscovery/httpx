@@ -83,6 +83,13 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
       - key: Cookie
         value: session=secret
 `
+	secondHeaderCookie := `  - type: header
+    domains:
+      - HOST
+    headers:
+      - key: Cookie
+        value: session=second
+`
 	cookieSecret := `  - type: cookie
     domains:
       - HOST
@@ -128,6 +135,17 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
 				}
 				require.Contains(t, values["a"], "b", "custom cookie dropped: %v", got.Values("Cookie"))
 				require.Contains(t, values["session"], "secret", "secret cookie missing: %v", got.Values("Cookie"))
+			},
+		},
+		{
+			name:    "two header Cookie secrets keep -H cookie",
+			secrets: headerCookie + secondHeaderCookie,
+			check: func(t *testing.T, got http.Header) {
+				require.Len(t, got.Values("Cookie"), 1, "cookies were split over several Cookie lines: %q", got.Values("Cookie"))
+				line := got.Values("Cookie")[0]
+				require.Contains(t, line, "a=b")
+				require.Contains(t, line, "session=second")
+				require.NotContains(t, line, "session=secret")
 			},
 		},
 		{
