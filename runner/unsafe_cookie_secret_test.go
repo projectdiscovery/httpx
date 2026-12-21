@@ -89,6 +89,13 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
     cookies:
       - raw: "sa=1"
 `
+	headerLowerCookie := `  - type: header
+    domains:
+      - HOST
+    headers:
+      - key: cookie
+        value: session=secret
+`
 	headerAPIKey := `  - type: header
     domains:
       - HOST
@@ -99,6 +106,7 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
 	tests := []struct {
 		name    string
 		secrets string
+		headers customheader.CustomHeaders
 		check   func(*testing.T, http.Header)
 	}{
 		{
@@ -125,6 +133,26 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
 				}
 				require.Contains(t, values["a"], "b", "custom cookie dropped: %v", got.Values("Cookie"))
 				require.Contains(t, values["session"], "secret", "secret cookie missing: %v", got.Values("Cookie"))
+				require.Contains(t, values["sa"], "1", "cookie secret missing: %v", got.Values("Cookie"))
+			},
+		},
+		{
+			name:    "lowercase header cookie still merges -H cookie",
+			secrets: headerLowerCookie + cookieSecret,
+			check: func(t *testing.T, got http.Header) {
+				merged := false
+				for _, line := range got.Values("Cookie") {
+					if strings.Contains(line, "a=b") && strings.Contains(line, "sa=1") {
+						merged = true
+					}
+				}
+				require.True(t, merged, "custom cookie and cookie secret were split: %v", got.Values("Cookie"))
+				cookies := (&http.Request{Header: got}).Cookies()
+				values := map[string][]string{}
+				for _, cookie := range cookies {
+					values[cookie.Name] = append(values[cookie.Name], cookie.Value)
+				}
+				require.Contains(t, values["session"], "secret", "header secret missing: %v", got.Values("Cookie"))
 			},
 		},
 		{
@@ -137,10 +165,24 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
 				require.Contains(t, got.Values("Cookie")[0], "sa=1")
 			},
 		},
+		{
+			name:    "non-cookie secret merges two -H cookies",
+			secrets: headerAPIKey,
+			headers: customheader.CustomHeaders{"Cookie: a=b", "Cookie: c=d"},
+			check: func(t *testing.T, got http.Header) {
+				require.Len(t, got.Values("Cookie"), 1, "cookies were split over several Cookie lines: %q", got.Values("Cookie"))
+				require.Contains(t, got.Values("Cookie")[0], "a=b")
+				require.Contains(t, got.Values("Cookie")[0], "c=d")
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := runUnsafeCookieRequest(t, "id: test\ninfo:\n  name: test\nstatic:\n"+tc.secrets, customheader.CustomHeaders{"Cookie: a=b"})
+			headers := tc.headers
+			if headers == nil {
+				headers = customheader.CustomHeaders{"Cookie: a=b"}
+			}
+			got := runUnsafeCookieRequest(t, "id: test\ninfo:\n  name: test\nstatic:\n"+tc.secrets, headers)
 			tc.check(t, got)
 		})
 	}

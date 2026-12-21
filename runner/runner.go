@@ -2426,24 +2426,23 @@ retry:
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
 			if scanopts.Unsafe {
 				// A -H Cookie line is a raw header key in unsafe mode. Merge it
-				// before a cookie strategy so it adds to that one line, unless a
-				// header strategy sets Cookie itself, since that replaces the
-				// canonical header and would drop the -H cookie.
-				mergeCookies := false
+				// before the auth strategies so a cookie strategy adds to that
+				// one line, unless a header strategy sets the canonical Cookie
+				// header itself, since that replaces the header and would drop
+				// the -H cookie.
 				headerSetsCookie := false
 				for _, strategy := range strategies {
-					switch s := strategy.(type) {
-					case *authx.CookiesAuthStrategy:
-						mergeCookies = true
-					case *authx.HeadersAuthStrategy:
-						for _, header := range s.Data.Headers {
-							if strings.EqualFold(header.Key, "Cookie") {
-								headerSetsCookie = true
-							}
+					s, ok := strategy.(*authx.HeadersAuthStrategy)
+					if !ok {
+						continue
+					}
+					for _, header := range s.Data.Headers {
+						if header.Key == "Cookie" {
+							headerSetsCookie = true
 						}
 					}
 				}
-				if mergeCookies && !headerSetsCookie {
+				if !headerSetsCookie {
 					httpx.MergeUnsafeCookieHeaders(req.Header)
 				}
 			}
