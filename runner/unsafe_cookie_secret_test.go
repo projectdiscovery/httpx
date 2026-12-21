@@ -96,6 +96,13 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
       - key: cookie
         value: session=secret
 `
+	cookieOverride := `  - type: cookie
+    domains:
+      - HOST
+    cookies:
+      - raw: "a=c"
+      - raw: "sa=1"
+`
 	headerAPIKey := `  - type: header
     domains:
       - HOST
@@ -113,6 +120,7 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
 			name:    "header Cookie keeps -H cookie",
 			secrets: headerCookie,
 			check: func(t *testing.T, got http.Header) {
+				require.Len(t, got.Values("Cookie"), 1, "cookies were split over several Cookie lines: %q", got.Values("Cookie"))
 				cookies := (&http.Request{Header: got}).Cookies()
 				values := map[string][]string{}
 				for _, cookie := range cookies {
@@ -126,6 +134,7 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
 			name:    "header Cookie with cookie secret keeps -H cookie",
 			secrets: headerCookie + cookieSecret,
 			check: func(t *testing.T, got http.Header) {
+				require.Len(t, got.Values("Cookie"), 1, "cookies were split over several Cookie lines: %q", got.Values("Cookie"))
 				cookies := (&http.Request{Header: got}).Cookies()
 				values := map[string][]string{}
 				for _, cookie := range cookies {
@@ -137,22 +146,26 @@ func TestUnsafeHeaderSecretCookieKeepsCustomCookie(t *testing.T) {
 			},
 		},
 		{
+			name:    "header Cookie with cookie secret replaces custom cookie",
+			secrets: headerCookie + cookieOverride,
+			check: func(t *testing.T, got http.Header) {
+				require.Len(t, got.Values("Cookie"), 1, "cookies were split over several Cookie lines: %q", got.Values("Cookie"))
+				line := got.Values("Cookie")[0]
+				require.NotContains(t, line, "a=b", "custom cookie was not replaced: %q", line)
+				require.Contains(t, line, "a=c")
+				require.Contains(t, line, "sa=1")
+				require.Contains(t, line, "session=secret")
+			},
+		},
+		{
 			name:    "lowercase header cookie still merges -H cookie",
 			secrets: headerLowerCookie + cookieSecret,
 			check: func(t *testing.T, got http.Header) {
-				merged := false
-				for _, line := range got.Values("Cookie") {
-					if strings.Contains(line, "a=b") && strings.Contains(line, "sa=1") {
-						merged = true
-					}
-				}
-				require.True(t, merged, "custom cookie and cookie secret were split: %v", got.Values("Cookie"))
-				cookies := (&http.Request{Header: got}).Cookies()
-				values := map[string][]string{}
-				for _, cookie := range cookies {
-					values[cookie.Name] = append(values[cookie.Name], cookie.Value)
-				}
-				require.Contains(t, values["session"], "secret", "header secret missing: %v", got.Values("Cookie"))
+				require.Len(t, got.Values("Cookie"), 1, "cookies were split over several Cookie lines: %q", got.Values("Cookie"))
+				line := got.Values("Cookie")[0]
+				require.Contains(t, line, "a=b")
+				require.Contains(t, line, "sa=1")
+				require.Contains(t, line, "session=secret")
 			},
 		},
 		{

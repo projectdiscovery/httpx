@@ -2427,9 +2427,10 @@ retry:
 			if scanopts.Unsafe {
 				// A -H Cookie line is a raw header key in unsafe mode. Merge it
 				// before the auth strategies so a cookie strategy adds to that
-				// one line, unless a header strategy sets the canonical Cookie
-				// header itself, since that replaces the header and would drop
-				// the -H cookie.
+				// one line, unless a header strategy sets Cookie itself, since
+				// that would replace the merged header. In that case merge after
+				// the header strategy applies so its value and the -H cookie stay
+				// on one line.
 				headerSetsCookie := false
 				for _, strategy := range strategies {
 					s, ok := strategy.(*authx.HeadersAuthStrategy)
@@ -2437,7 +2438,7 @@ retry:
 						continue
 					}
 					for _, header := range s.Data.Headers {
-						if header.Key == "Cookie" {
+						if strings.EqualFold(header.Key, "Cookie") {
 							headerSetsCookie = true
 						}
 					}
@@ -2449,6 +2450,16 @@ retry:
 			before := req.Header.Clone()
 			for _, strategy := range strategies {
 				strategy.ApplyOnRR(req)
+				if scanopts.Unsafe {
+					if s, ok := strategy.(*authx.HeadersAuthStrategy); ok {
+						for _, header := range s.Data.Headers {
+							if strings.EqualFold(header.Key, "Cookie") {
+								httpx.MergeUnsafeCookieHeaders(req.Header)
+								break
+							}
+						}
+					}
+				}
 				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
 					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
 				}
