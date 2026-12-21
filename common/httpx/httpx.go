@@ -107,6 +107,27 @@ func New(options *Options) (*HTTPX, error) {
 		}
 	}
 
+	applyAuthForRedirect := func(redirectedRequest *http.Request, previousRequests []*http.Request) {
+		// -secret-file headers are applied for each redirect host according to their own domain rules
+		if httpx.Options.AuthProvider == nil {
+			return
+		}
+		newStrategies := httpx.Options.AuthProvider.LookupURL(redirectedRequest.URL)
+
+		// Clean up credentials copied by net/http from prior requests that do not match the destination
+		for _, prevReq := range previousRequests {
+			prevStrategies := httpx.Options.AuthProvider.LookupURL(prevReq.URL)
+			for _, strategy := range prevStrategies {
+				strategy.Remove(redirectedRequest)
+			}
+		}
+
+		// Apply only strategies that match the destination
+		for _, strategy := range newStrategies {
+			strategy.Apply(redirectedRequest)
+		}
+	}
+
 	var redirectFunc = func(_ *http.Request, _ []*http.Request) error {
 		// Tell the http client to not follow redirect
 		return http.ErrUseLastResponse
@@ -138,23 +159,7 @@ func New(options *Options) (*HTTPX, error) {
 				redirectedRequest.Header.Del("Cookie")
 			}
 
-			// -secret-file headers are applied for each redirect host according to their own domain rules
-			if httpx.Options.AuthProvider != nil {
-				newStrategies := httpx.Options.AuthProvider.LookupURL(redirectedRequest.URL)
-
-				// Clean up credentials copied by net/http from prior requests that do not match the destination
-				for _, prevReq := range previousRequests {
-					prevStrategies := httpx.Options.AuthProvider.LookupURL(prevReq.URL)
-					for _, strategy := range prevStrategies {
-						strategy.Remove(redirectedRequest)
-					}
-				}
-
-				// Apply only strategies that match the destination
-				for _, strategy := range newStrategies {
-					strategy.Apply(redirectedRequest)
-				}
-			}
+			applyAuthForRedirect(redirectedRequest, previousRequests)
 
 			// After the secret cleanup, which removes cookies by name, so a -H
 			// cookie that shares a name with a removed secret cookie comes back
@@ -190,9 +195,6 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.FollowHostRedirects {
 		// Only follow redirects on the same host up to a maximum number
 		redirectFunc = func(redirectedRequest *http.Request, previousRequests []*http.Request) error {
-			// add custom cookies if necessary
-			httpx.setCustomCookies(redirectedRequest)
-
 			// Check if we get a redirect to a different host
 			var newHost = redirectedRequest.URL.Hostname()
 			var oldHost = previousRequests[0].URL.Hostname()
@@ -207,6 +209,12 @@ func New(options *Options) (*HTTPX, error) {
 				// https://github.com/golang/go/issues/10069
 				return http.ErrUseLastResponse
 			}
+
+			applyAuthForRedirect(redirectedRequest, previousRequests)
+
+			// After the secret cleanup, which removes cookies by name, so a -H
+			// cookie that shares a name with a removed secret cookie comes back
+			httpx.setCustomCookies(redirectedRequest)
 
 			if options.RespectHSTS {
 				handleHSTS(redirectedRequest)
