@@ -2437,20 +2437,36 @@ func (r *Runner) fallbackAllowed(u *urlutil.URL, protocol string) bool {
 	if u == nil {
 		return false
 	}
-	other := httpx.HTTP
+	return r.endpointAllowed(otherSchemeURL(u, protocol))
+}
+
+// otherScheme is the scheme the race and the sequential fallback try after
+// protocol.
+func otherScheme(protocol string) string {
 	if protocol == httpx.HTTP {
-		other = httpx.HTTPS
+		return httpx.HTTPS
 	}
-	fallback := u.Clone()
-	fallback.Scheme = other
-	// The retry reaches the other scheme's default port rather than the one this
-	// attempt used.
-	if other == httpx.HTTP && fallback.Port() == "443" {
-		fallback.UpdatePort("80")
-	} else if other == httpx.HTTPS && fallback.Port() == "80" {
-		fallback.UpdatePort("443")
+	return httpx.HTTP
+}
+
+// otherSchemeURL is u on the other scheme, on that scheme's default port when u
+// named a default port. The alternate and the sequential fallback reach the
+// other scheme's service rather than the port this attempt used, and the policy
+// has to be asked about the port the request will actually use, so the url is
+// built in one place for both.
+func otherSchemeURL(u *urlutil.URL, protocol string) *urlutil.URL {
+	if u == nil {
+		return nil
 	}
-	return r.endpointAllowed(fallback)
+	other := otherScheme(protocol)
+	otherURL := u.Clone()
+	otherURL.Scheme = other
+	if other == httpx.HTTP && otherURL.Port() == "443" {
+		otherURL.UpdatePort("80")
+	} else if other == httpx.HTTPS && otherURL.Port() == "80" {
+		otherURL.UpdatePort("443")
+	}
+	return otherURL
 }
 
 // decidePolicy reports what may be sent for an attempt on protocol. A portless
@@ -2462,10 +2478,7 @@ func (r *Runner) decidePolicy(protocol, inputScheme string, guessed bool, u *url
 	if r.endpointAllowed(u) {
 		return protocol, policySend
 	}
-	other := httpx.HTTP
-	if protocol == httpx.HTTP {
-		other = httpx.HTTPS
-	}
+	other := otherScheme(protocol)
 	if !r.schemeAllowed(u, other) {
 		return protocol, policyBlockInput
 	}
@@ -2513,13 +2526,7 @@ func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *ht
 		guessedCh <- r.buildAndSend(context.Background(), target, scanopts, hp, method, url, guessed)
 	}()
 
-	otherURL := url.Clone()
-	otherURL.Scheme = other
-	if other == httpx.HTTP && otherURL.Port() == "443" {
-		otherURL.UpdatePort("80")
-	} else if other == httpx.HTTPS && otherURL.Port() == "80" {
-		otherURL.UpdatePort("443")
-	}
+	otherURL := otherSchemeURL(url, guessed)
 	// The other attempt's request and token wait share a context that ends when
 	// the race discards it: a request still in flight when the guessed answer is
 	// kept is cancelled instead of running on to its timeout and reading a body.
@@ -2810,10 +2817,7 @@ retry:
 	var send probeSend
 	if !schemeRaced && origProtocol == httpx.HTTPorHTTPS && r.options.Timeout > 0 && !scanopts.Unsafe {
 		schemeRaced = true
-		other := httpx.HTTP
-		if protocol == httpx.HTTP {
-			other = httpx.HTTPS
-		}
+		other := otherScheme(protocol)
 		send = r.probeSchemes(target, scanopts, hp, method, URL, protocol, other, time.Duration(r.options.Timeout)*time.Second)
 		// The other scheme is tried on the other default port. When it is the
 		// attempt that answered, target.Host has to name the port that was tried,
@@ -2972,22 +2976,14 @@ retry:
 		// same request would go out twice: only a scheme the policy allows is
 		// retried.
 		if !retried && origProtocol == httpx.HTTPorHTTPS && r.fallbackAllowed(URL, protocol) {
-			// switch protocol and adjust port accordingly
-			if protocol == httpx.HTTPS {
-				protocol = httpx.HTTP
-				// if port is 443 (default HTTPS), switch to 80 (default HTTP)
-				if URL.Port() == "443" {
-					URL.UpdatePort("80")
-					target.Host = net.JoinHostPort(URL.Hostname(), "80")
-				}
-			} else {
-				protocol = httpx.HTTPS
-				// if port is 80 (default HTTP), switch to 443 (default HTTPS)
-				if URL.Port() == "80" {
-					URL.UpdatePort("443")
-					target.Host = net.JoinHostPort(URL.Hostname(), "443")
-				}
+			// switch protocol and adjust the port accordingly: the fallback
+			// reaches the other scheme's default port, and a retry re-parses
+			// target.Host, so it has to name the port that is tried.
+			fallback := otherSchemeURL(URL, protocol)
+			if fallback.Port() != URL.Port() {
+				target.Host = net.JoinHostPort(fallback.Hostname(), fallback.Port())
 			}
+			URL, protocol = fallback, fallback.Scheme
 			retried = true
 			goto retry
 		}
