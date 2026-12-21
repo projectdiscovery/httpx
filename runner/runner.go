@@ -2531,10 +2531,11 @@ retry:
 		rawURL = req.String()
 	} else {
 		u := *req.Request.URL
+		rawFragment := u.Fragment
 		u.Fragment, u.RawFragment = "", ""
 		rawURL = u.String()
-		if req.URL != nil && req.URL.Fragment != "" {
-			rawURL += "#" + req.URL.Fragment
+		if rawFragment != "" {
+			rawURL += "#" + rawFragment
 		}
 	}
 	fullURL := stripQueryAuth(rawURL, queryAuthParams)
