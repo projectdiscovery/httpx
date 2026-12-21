@@ -1116,31 +1116,37 @@ func (r *Runner) countProbeAllIPs(target string, count int) int {
 	return len(ips)
 }
 
-var (
-	lastRequestsCount float64
-)
-
 func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
-	builder := &strings.Builder{}
+	var (
+		mu                sync.Mutex
+		lastRequestsCount float64
+	)
 	return func(stats clistats.StatisticsClient) interface{} {
 		startedAt, _ := stats.GetStatic("startedAt")
 		duration := time.Since(startedAt.(time.Time))
 
-		builder.WriteRune('[')
-		builder.WriteString(clistats.FmtDuration(duration))
-		builder.WriteRune(']')
-
+		mu.Lock()
 		var currentRequests float64
 		if reqs, _ := stats.GetCounter("requests"); reqs > 0 {
 			currentRequests = float64(reqs)
 		}
+		incrementRequests := currentRequests - lastRequestsCount
+		if incrementRequests < 0 {
+			incrementRequests = 0
+		}
+		lastRequestsCount = currentRequests
+		mu.Unlock()
+
+		var builder strings.Builder
+		builder.WriteRune('[')
+		builder.WriteString(clistats.FmtDuration(duration))
+		builder.WriteRune(']')
 
 		builder.WriteString(" | RPS: ")
-		incrementRequests := currentRequests - lastRequestsCount
 		builder.WriteString(clistats.String(uint64(incrementRequests / duration.Seconds())))
 
 		builder.WriteString(" | Requests: ")
-		_, _ = fmt.Fprintf(builder, "%.0f", currentRequests)
+		_, _ = fmt.Fprintf(&builder, "%.0f", currentRequests)
 
 		hosts, _ := stats.GetCounter("hosts")
 		totalHosts, _ := stats.GetStatic("totalHosts")
@@ -1160,9 +1166,6 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 		builder.WriteRune('\n')
 		statString := builder.String()
 		fmt.Fprintf(os.Stderr, "%s", statString)
-		builder.Reset()
-
-		lastRequestsCount = currentRequests
 		return statString
 	}
 }
