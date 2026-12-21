@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -71,8 +72,21 @@ func New(options *Options) (*HTTPX, error) {
 
 	httpx.Options.parseCustomCookies()
 
+	// The client deadline is the request timeout plus whatever queueing a
+	// followed redirect can see; the plain timeout stays what the pipeline probe
+	// and the unsafe client use. A zero timeout means no timeout, so it stays
+	// zero even when redirect headroom is configured.
+	clientTimeout := httpx.Options.Timeout
+	// ClientTimeout is the request timeout plus redirect headroom, so a value at
+	// or below the plain timeout adds nothing and would shorten every request
+	// that never redirects.
+	if clientTimeout > 0 && httpx.Options.ClientTimeout > clientTimeout {
+		clientTimeout = httpx.Options.ClientTimeout
+	}
+	usesDeadline := httpx.Options.Timeout > 0 && clientTimeout > httpx.Options.Timeout
+
 	var retryablehttpOptions = retryablehttp.DefaultOptionsSpraying
-	retryablehttpOptions.Timeout = httpx.Options.Timeout
+	retryablehttpOptions.Timeout = clientTimeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
 	retryablehttpOptions.Trace = options.Trace
 	handleHSTS := func(req *http.Request) {
@@ -81,6 +95,16 @@ func New(options *Options) (*HTTPX, error) {
 		}
 
 		req.URL.Scheme = "https"
+	}
+	extendRedirectDeadline := func(req *http.Request) {
+		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
+			deadline.extend(options.ClientTimeout)
+		}
+	}
+	recordRedirectError := func(req *http.Request, err error) {
+		if last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect); ok {
+			last.err = err
+		}
 	}
 
 	var redirectFunc = func(_ *http.Request, _ []*http.Request) error {
@@ -142,7 +166,23 @@ func New(options *Options) (*HTTPX, error) {
 				handleHSTS(redirectedRequest)
 			}
 
+			extendRedirectDeadline(redirectedRequest)
+			// Drain the response that redirected us before waiting for a slot, so
+			// a long rate-limit wait does not hold its body, and take the slot as
+			// late as possible, immediately before the redirect is sent.
 			httpx.keepRedirectResponse(redirectedRequest)
+			// A probe path keeps no redirect response, and the client drains a
+			// redirect body only after this hook returns: drain here so a slow
+			// body cannot hold the send once the slot has been taken.
+			httpx.drainRedirectResponse(redirectedRequest)
+			// A redirect that is about to be sent is a request like any other.
+			if options.OnRedirect != nil {
+				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
+					recordRedirectError(redirectedRequest, err)
+					return err
+				}
+			}
+
 			return nil
 		}
 	}
@@ -172,7 +212,23 @@ func New(options *Options) (*HTTPX, error) {
 				handleHSTS(redirectedRequest)
 			}
 
+			extendRedirectDeadline(redirectedRequest)
+			// Drain the response that redirected us before waiting for a slot, so
+			// a long rate-limit wait does not hold its body, and take the slot as
+			// late as possible, immediately before the redirect is sent.
 			httpx.keepRedirectResponse(redirectedRequest)
+			// A probe path keeps no redirect response, and the client drains a
+			// redirect body only after this hook returns: drain here so a slow
+			// body cannot hold the send once the slot has been taken.
+			httpx.drainRedirectResponse(redirectedRequest)
+			// A redirect that is about to be sent is a request like any other.
+			if options.OnRedirect != nil {
+				if err := options.OnRedirect(redirectedRequest.Context()); err != nil {
+					recordRedirectError(redirectedRequest, err)
+					return err
+				}
+			}
+
 			return nil
 		}
 	}
@@ -232,12 +288,30 @@ func New(options *Options) (*HTTPX, error) {
 
 	httpx.client = retryablehttp.NewWithHTTPClient(&http.Client{
 		Transport:     transport,
-		Timeout:       httpx.Options.Timeout,
+		Timeout:       clientTimeout,
 		CheckRedirect: redirectFunc,
 	}, retryablehttpOptions)
 
 	if httpx.Options.Protocol == HTTP11 {
 		httpx.client.HTTPClient2 = httpx.client.HTTPClient
+	}
+	if usesDeadline {
+		// The request context carries the deadline so a redirect can extend it
+		// only after one is actually followed.
+		httpx.client.HTTPClient.Timeout = 0
+		if httpx.client.HTTPClient2 != nil {
+			httpx.client.HTTPClient2.Timeout = 0
+		}
+	}
+	httpx.client.RequestLogHook = func(req *http.Request, _ int) {
+		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
+			deadline.reset()
+		}
+		if last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect); ok {
+			last.err = nil
+			last.resp = nil
+			last.body = nil
+		}
 	}
 
 	var protocols http.Protocols
@@ -262,9 +336,33 @@ func New(options *Options) (*HTTPX, error) {
 	if httpx.Options.SniName != "" {
 		transport2.TLSClientConfig.ServerName = httpx.Options.SniName
 	}
+	client2Timeout := httpx.Options.Timeout
+	if httpx.Options.Timeout > 0 {
+		// SupportHTTP2 carries its own deadline on the request context, with one
+		// rate-limit slot per hop, and that budget does not depend on the main
+		// client's headroom. The client's fixed timeout would cap the chain at
+		// Options.Timeout again, so it is off whenever the probe has a deadline.
+		client2Timeout = 0
+	}
 	httpx.client2 = &http.Client{
 		Transport: transport2,
-		Timeout:   httpx.Options.Timeout,
+		Timeout:   client2Timeout,
+		CheckRedirect: func(redirectedRequest *http.Request, previousRequests []*http.Request) error {
+			if len(previousRequests) >= http2RedirectHops {
+				return errors.New("stopped after 10 redirects")
+			}
+			if deadline, ok := requestDeadlineFrom(redirectedRequest.Context()); ok {
+				deadline.extend(httpx.http2RedirectBudget())
+			}
+			// The probe keeps no redirect response, and the client drains a
+			// redirect body only after this hook returns: drain here so a slow
+			// body cannot hold the send once the slot has been taken.
+			httpx.drainRedirectResponse(redirectedRequest)
+			if options.OnRedirect != nil {
+				return options.OnRedirect(redirectedRequest.Context())
+			}
+			return nil
+		},
 	}
 
 	httpx.htmlPolicy = bluemonday.NewPolicy()
@@ -364,10 +462,21 @@ func newFastdialerOptions(options *Options) fastdialer.Options {
 // Do http request
 func (h *HTTPX) Do(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*Response, error) {
 	timeStart := time.Now()
+	// Every send replaces the request's context with an internal deadline, and a
+	// deadline that has been stopped reports no error. Keep the context this call
+	// was given: the gzip retry starts from it, and it is the one that says
+	// whether the caller gave up.
+	callerCtx := req.Context()
+	defer func() {
+		if deadline, ok := requestDeadlineFrom(req.Context()); ok {
+			deadline.stop()
+		}
+		req.WithContext(callerCtx)
+	}()
 
 	var gzipRetry bool
 get_response:
-	httpresp, err := h.getResponse(req, unsafeOptions)
+	httpresp, err := h.getResponse(req, unsafeOptions, callerCtx)
 	if httpresp == nil && err != nil {
 		return nil, err
 	}
@@ -423,6 +532,9 @@ get_response:
 			shouldIgnoreErrors = true
 			shouldIgnoreBodyErrors = true
 		}
+		// dumpResponseHeaders dumps the header section alone, so it never reads
+		// the body and cannot see a gzip error: the retry for one lives below,
+		// after the body is read.
 		if !shouldIgnoreErrors {
 			return nil, err
 		}
@@ -716,22 +828,92 @@ type UnsafeOptions struct {
 }
 
 // getResponse returns response from safe / unsafe request
-func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (resp *http.Response, err error) {
+func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOptions, caller context.Context) (resp *http.Response, err error) {
 	if h.Options.Unsafe {
 		return h.doUnsafeWithOptions(req, unsafeOptions)
 	}
+	if caller == nil {
+		caller = req.Context()
+	}
 	last := &lastRedirect{}
-	sendReq := *req
-	sendReq.Request = req.Request.WithContext(context.WithValue(req.Context(), lastRedirectKey{}, last))
-	resp, err = h.client.Do(&sendReq)
-	req.Metrics = sendReq.Metrics
-	req.TraceInfo = sendReq.TraceInfo
-	if err != nil && last.resp != nil && req.Context().Err() == nil {
+	ctx := req.Context()
+	// A request can be sent more than once. The caller may have wrapped the
+	// context it left behind, and cancelled that wrapper, so its cancellation has
+	// to be honoured before the internal deadline below replaces the context with
+	// the parent it was built on.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// A send after the gzip retry starts from a request context a previous send
+	// already replaced with a deadline, and a stopped deadline reports no error:
+	// the caller's own context is the one that says whether it gave up.
+	if err := caller.Err(); err != nil {
+		return nil, err
+	}
+	// The caller's own layers sit above the deadline this request carries from an
+	// earlier send, and dropping the deadline drops them with it. Keep watching
+	// the context the caller handed over so a cancellation during this send still
+	// stops it.
+	callerCtx := ctx
+	if old, ok := requestDeadlineFrom(ctx); ok {
+		old.stop()
+		ctx = old.parent
+	}
+	var stopBridge func() bool
+	if h.hasRedirectDeadline() {
+		deadline := newRequestDeadline(ctx, h.Options.Timeout, h.Options.ClientTimeout)
+		stopBridge = context.AfterFunc(callerCtx, func() { deadline.cancel(callerCtx.Err()) })
+		ctx = deadline
+	}
+	// The bridge has to outlive the headers: the caller reads the body after
+	// this returns, and a cancellation during that read still has to stop it.
+	release := func() {
+		if stopBridge != nil {
+			stopBridge()
+			stopBridge = nil
+		}
+	}
+	req.WithContext(context.WithValue(ctx, lastRedirectKey{}, last))
+	resp, err = h.client.Do(req)
+	if last.err != nil {
+		release()
+		return nil, last.err
+	}
+	// A redirect target that failed still leaves the redirecting response to
+	// report, unless the caller itself gave up: the internal deadline expiring is
+	// a timeout to fall back from, a cancelled caller is not.
+	if err != nil && last.resp != nil && caller.Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
 		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
+		release()
 		return last.resp, nil
 	}
+	if resp != nil && resp.Body != nil {
+		resp.Body = &bridgedBody{ReadCloser: resp.Body, release: release}
+	} else {
+		release()
+	}
 	return resp, err
+}
+
+// bridgedBody keeps the caller's cancellation bridge alive for as long as the
+// response body is being read, and drops it when the body is done.
+type bridgedBody struct {
+	io.ReadCloser
+	release func()
+}
+
+func (b *bridgedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.release()
+	}
+	return n, err
+}
+
+func (b *bridgedBody) Close() error {
+	b.release()
+	return b.ReadCloser.Close()
 }
 
 type lastRedirectKey struct{}
@@ -740,6 +922,80 @@ type lastRedirectKey struct{}
 type lastRedirect struct {
 	resp *http.Response
 	body []byte
+	err  error
+}
+
+func (h *HTTPX) hasRedirectDeadline() bool {
+	return h.Options != nil && h.Options.Timeout > 0 && h.Options.ClientTimeout > h.Options.Timeout
+}
+
+// http2RedirectHops is the number of redirects client2 follows, the same limit
+// its CheckRedirect enforces.
+const http2RedirectHops = 10
+
+// withHTTP2RequestDeadline wraps ctx with the deadline the HTTP/2 probe's own
+// redirects need. client2 follows its own chain and every hop waits for a
+// rate-limit slot through OnRedirect, so it needs a bound whether or not the
+// main client has headroom configured: the budget is the client timeout when one
+// is set and the plain timeout otherwise, so a hop that waits for a slot is
+// bounded rather than waiting with no deadline at all.
+func (h *HTTPX) withHTTP2RequestDeadline(ctx context.Context) (context.Context, func()) {
+	if h.Options == nil || h.Options.Timeout <= 0 {
+		return ctx, func() {}
+	}
+	deadline := newRequestDeadline(ctx, h.Options.Timeout, h.http2RedirectBudget())
+	return deadline, deadline.stop
+}
+
+// http2RedirectBudget is how long the HTTP/2 probe may take once it follows a
+// redirect. client2 follows up to http2RedirectHops hops of its own and each hop
+// waits for a rate-limit slot through OnRedirect, so the budget carries one slot
+// per hop even when -fr is off and ClientTimeout carries no headroom at all.
+func (h *HTTPX) http2RedirectBudget() time.Duration {
+	extended := h.Options.Timeout
+	if h.Options.ClientTimeout > extended {
+		extended = h.Options.ClientTimeout
+	}
+	if headroom := time.Duration(http2RedirectHops) * h.Options.RedirectHeadroom; headroom > 0 {
+		if extended < h.Options.Timeout+headroom {
+			extended = h.Options.Timeout + headroom
+		}
+	}
+	return extended
+}
+
+// withRequestDeadline wraps ctx with a deadline only when redirect headroom is
+// configured, so a request without a redirect keeps Options.Timeout.
+func (h *HTTPX) withRequestDeadline(ctx context.Context) (context.Context, func()) {
+	if !h.hasRedirectDeadline() {
+		return ctx, func() {}
+	}
+	deadline := newRequestDeadline(ctx, h.Options.Timeout, h.Options.ClientTimeout)
+	return deadline, deadline.stop
+}
+
+// maxRedirectDrain is how much of a redirecting response is read when nothing
+// keeps it, the same 2KB the client slurps for a body of unknown length.
+const maxRedirectDrain = 2 << 10
+
+// drainRedirectResponse reads and closes the response that redirected req when
+// nothing keeps it, so a slow body cannot hold the send after the slot is taken.
+// A response kept by keepRedirectResponse has already been read and closed.
+func (h *HTTPX) drainRedirectResponse(req *http.Request) {
+	if req == nil || req.Response == nil || req.Response.Body == nil || req.Response.Body == http.NoBody {
+		return
+	}
+	resp := req.Response
+	// The client closes a body it knows to be large instead of reading it, and a
+	// stalled one would otherwise hold the send until the probe deadline.
+	if resp.ContentLength > maxRedirectDrain {
+		_ = resp.Body.Close()
+		resp.Body = http.NoBody
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRedirectDrain))
+	_ = resp.Body.Close()
+	resp.Body = http.NoBody
 }
 
 // keepRedirectResponse keeps the response that redirected to req, so it can be
