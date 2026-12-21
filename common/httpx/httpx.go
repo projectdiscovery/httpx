@@ -35,6 +35,11 @@ import (
 	urlutil "github.com/projectdiscovery/utils/url"
 )
 
+// maxSavedRedirectBody bounds the body retained from a followed redirect
+// response. The body is only reported when the next hop fails, so a large
+// configured read limit must not make every in-flight hop hold that much.
+const maxSavedRedirectBody = 32 * 1024
+
 // HTTPX represent an instance of the library client
 type HTTPX struct {
 	client           *retryablehttp.Client
@@ -750,7 +755,11 @@ func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 	if !ok || req.Response == nil {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Response.Body, h.Options.MaxResponseBodySizeToRead))
+	var bodyReader io.Reader = req.Response.Body
+	if h.Options.MaxResponseBodySizeToRead > 0 {
+		bodyReader = io.LimitReader(req.Response.Body, h.Options.MaxResponseBodySizeToRead)
+	}
+	body, err := io.ReadAll(bodyReader)
 	_ = req.Response.Body.Close()
 	req.Response.Body = http.NoBody
 	if err != nil {
@@ -850,12 +859,13 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		}
 		// Release the current hop's connection before waiting in OnRedirect,
 		// keeping the body in case this response has to be reported.
-		// A limit of zero or less means no limit, as in Do.
-		var bodyReader io.Reader = resp.Body
-		if h.Options.MaxResponseBodySizeToRead > 0 {
-			bodyReader = io.LimitReader(resp.Body, h.Options.MaxResponseBodySizeToRead)
+		// A limit of zero or less means no limit, as in Do, but the saved
+		// redirect body stays bounded so large 3xx bodies do not accumulate.
+		keepLimit := int64(maxSavedRedirectBody)
+		if h.Options.MaxResponseBodySizeToRead > 0 && h.Options.MaxResponseBodySizeToRead < keepLimit {
+			keepLimit = h.Options.MaxResponseBodySizeToRead
 		}
-		redirectBody, readErr := io.ReadAll(bodyReader)
+		redirectBody, readErr := io.ReadAll(io.LimitReader(resp.Body, keepLimit))
 		if readErr == nil {
 			_, readErr = io.Copy(io.Discard, resp.Body)
 		}
@@ -867,6 +877,9 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 			return nil, closeErr
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(redirectBody))
+		// rawhttp reports the compressed length for a gzip body it decoded,
+		// and the saved body may be truncated to keepLimit.
+		resp.ContentLength = int64(len(redirectBody))
 		lastResp = resp
 		if h.Options.OnRedirect != nil {
 			if err := h.Options.OnRedirect(req.Context()); err != nil {
@@ -1042,13 +1055,12 @@ func schemeAllowed(np *networkpolicy.NetworkPolicy, rawURL string) bool {
 	if np == nil || (len(np.DenySchemeList) == 0 && len(np.AllowSchemeList) == 0) {
 		return true
 	}
-	scheme, _, found := strings.Cut(rawURL, "://")
-	if !found || scheme == "" {
+	scheme := "http"
+	if idx := strings.Index(rawURL, "://"); idx > 0 && !strings.ContainsAny(rawURL[:idx], "/?#") {
 		// rawhttp sends a reference without a scheme, such as
-		// localhost:8080/path, over plain HTTP.
-		scheme = "http"
+		// localhost:8080/path?u=http://example.com, over plain HTTP.
+		scheme = strings.ToLower(rawURL[:idx])
 	}
-	scheme = strings.ToLower(scheme)
 	if scheme != "http" && scheme != "https" {
 		// rawhttp sends any URL without an https:// prefix as plain HTTP,
 		// so a scheme such as ftp:// would reach the target over a

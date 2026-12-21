@@ -1,6 +1,8 @@
 package httpx
 
 import (
+	"bytes"
+	"compress/gzip"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,7 +34,7 @@ func newUnsafePolicyClient(t *testing.T, deniedPort int) *HTTPX {
 
 	client, err := New(&options)
 	require.NoError(t, err)
-	t.Cleanup(client.Dialer.Close)
+	t.Cleanup(client.Close)
 
 	return client
 }
@@ -184,7 +186,7 @@ func TestUnsafeRedirect_NetworkPolicyBlocksDeniedScheme(t *testing.T) {
 
 	client, err := New(&options)
 	require.NoError(t, err)
-	t.Cleanup(client.Dialer.Close)
+	t.Cleanup(client.Close)
 
 	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
 	require.NoError(t, err)
@@ -227,6 +229,19 @@ func TestSchemeAllowed_KeepsHostAllowRules(t *testing.T) {
 	require.True(t, schemeAllowed(httpsOnly, "https://localhost:8080/internal"))
 }
 
+// TestSchemeAllowed_SchemeLessURLWithQuery covers a scheme-less URL whose
+// query contains a URL, so the query's :// must not be read as the scheme.
+func TestSchemeAllowed_SchemeLessURLWithQuery(t *testing.T) {
+	httpOnly, err := networkpolicy.New(networkpolicy.Options{AllowSchemeList: []string{"http"}})
+	require.NoError(t, err)
+
+	require.True(t, schemeAllowed(httpOnly, "localhost:8080/next?u=http://example.com"))
+	require.True(t, schemeAllowed(httpOnly, "localhost:8080/next?u=https://example.com"))
+	require.True(t, schemeAllowed(httpOnly, "http://localhost:8080/next?u=http://example.com"))
+	require.False(t, schemeAllowed(httpOnly, "https://localhost:8080/next?u=http://example.com"))
+	require.False(t, schemeAllowed(httpOnly, "ftp://localhost:8080/next"))
+}
+
 // TestUnsafeRedirect_DeniedHopKeepsBodyWithoutLimit covers a client with no
 // body size limit. The redirect reported for a denied hop keeps its body.
 func TestUnsafeRedirect_DeniedHopKeepsBodyWithoutLimit(t *testing.T) {
@@ -256,7 +271,7 @@ func TestUnsafeRedirect_DeniedHopKeepsBodyWithoutLimit(t *testing.T) {
 
 	client, err := New(&options)
 	require.NoError(t, err)
-	t.Cleanup(client.Dialer.Close)
+	t.Cleanup(client.Close)
 
 	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
 	require.NoError(t, err)
@@ -265,6 +280,211 @@ func TestUnsafeRedirect_DeniedHopKeepsBodyWithoutLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusFound, resp.StatusCode)
 	require.Equal(t, "hello", string(resp.Data))
+}
+
+// TestUnsafeRedirect_DeniedHopKeepsGzippedBody covers a gzip-encoded
+// redirect whose decoded body is shorter than its compressed length.
+func TestUnsafeRedirect_DeniedHopKeepsGzippedBody(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	var compressed bytes.Buffer
+	zw := gzip.NewWriter(&compressed)
+	_, err := zw.Write([]byte("hello"))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	require.Greater(t, compressed.Len(), len("hello"))
+
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", denied.URL+"/internal")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(compressed.Len()))
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write(compressed.Bytes())
+	}))
+	defer start.Close()
+
+	client := newUnsafePolicyClient(t, serverPort(t, denied))
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+	require.NoError(t, err)
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "hello", string(resp.Data))
+}
+
+// TestUnsafeRedirect_DeniedHopTruncatesBodyToLimit covers the body cap on a
+// redirect response reported after a denied hop.
+func TestUnsafeRedirect_DeniedHopTruncatesBodyToLimit(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", denied.URL+"/internal")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer start.Close()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{serverPort(t, denied)}})
+	require.NoError(t, err)
+
+	options := DefaultOptions
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.NetworkPolicy = np
+	options.MaxResponseBodySizeToRead = 3
+
+	client, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+	require.NoError(t, err)
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "hel", string(resp.Data))
+}
+
+// TestUnsafeRedirect_DeniedHopBoundsSavedBody covers the saved redirect body
+// when the read limit is zero or larger than the bound.
+func TestUnsafeRedirect_DeniedHopBoundsSavedBody(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", denied.URL+"/internal")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write(bytes.Repeat([]byte("a"), 2*maxSavedRedirectBody))
+	}))
+	defer start.Close()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{serverPort(t, denied)}})
+	require.NoError(t, err)
+
+	options := DefaultOptions
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.NetworkPolicy = np
+	options.MaxResponseBodySizeToRead = 0
+
+	client, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+	require.NoError(t, err)
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Len(t, resp.Data, maxSavedRedirectBody)
+}
+
+// TestRedirect_DeniedHopKeepsBodyWithoutLimit covers the default client with
+// no body size limit. The redirect reported for a denied hop keeps its body.
+func TestRedirect_DeniedHopKeepsBodyWithoutLimit(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer denied.Close()
+
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", denied.URL+"/internal")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer start.Close()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{serverPort(t, denied)}})
+	require.NoError(t, err)
+
+	options := DefaultOptions
+	options.FollowRedirects = true
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.NetworkPolicy = np
+	options.MaxResponseBodySizeToRead = 0
+
+	client, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, start.URL+"/start", nil)
+	require.NoError(t, err)
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "hello", string(resp.Data))
+}
+
+// TestUnsafe_CloseClosesUnsafeDialer makes sure HTTPX.Close releases the
+// unsafe dialer and the DNS entries it cached.
+func TestUnsafe_CloseClosesUnsafeDialer(t *testing.T) {
+	dnsAddr := startTestDNS(t, "127.0.0.1")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{1}})
+	require.NoError(t, err)
+
+	options := DefaultOptions
+	options.Unsafe = true
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.NetworkPolicy = np
+	options.Resolvers = []string{dnsAddr}
+
+	client, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, "http://pinned.test:"+strconv.Itoa(serverPort(t, server))+"/", nil)
+	require.NoError(t, err)
+	_, err = client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, client.unsafeDialer)
+	_, err = client.unsafeDialer.GetDNSDataFromCache("pinned.test")
+	require.NoError(t, err, "the unsafe dialer did not resolve the name")
+
+	client.Close()
+	_, err = client.unsafeDialer.GetDNSDataFromCache("pinned.test")
+	require.Error(t, err, "HTTPX.Close did not close the unsafe dialer")
+}
+
+// TestNetworkPolicyHasFilters covers nil, empty and restrictive policies.
+func TestNetworkPolicyHasFilters(t *testing.T) {
+	require.False(t, NetworkPolicyHasFilters(nil))
+
+	empty, err := networkpolicy.New(networkpolicy.Options{})
+	require.NoError(t, err)
+	require.False(t, NetworkPolicyHasFilters(empty))
+
+	restricted, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{8080}})
+	require.NoError(t, err)
+	require.True(t, NetworkPolicyHasFilters(restricted))
 }
 
 // TestUnsafe_CustomResolversWithNetworkPolicy covers -r in unsafe mode. A
@@ -311,7 +531,7 @@ func TestUnsafe_CustomResolversWithNetworkPolicy(t *testing.T) {
 				options.Resolvers = []string{dnsAddr}
 				client, err := New(&options)
 				require.NoError(t, err)
-				t.Cleanup(client.Dialer.Close)
+				t.Cleanup(client.Close)
 
 				hits.Store(0)
 				target := scheme + "://pinned.test:" + strconv.Itoa(serverPort(t, server)) + "/"
