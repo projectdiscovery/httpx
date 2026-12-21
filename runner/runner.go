@@ -230,8 +230,8 @@ func New(options *Options) (*Runner, error) {
 	}
 
 	if options.StoreResponseDir != "" {
-		// Don't remove index files if skip-dedupe is enabled (we want to append, not truncate)
-		if !options.SkipDedupe {
+		// Don't remove index files if resume or skip-dedupe is enabled (we want to append, not truncate)
+		if !options.Resume && !options.SkipDedupe {
 			_ = os.RemoveAll(filepath.Join(options.StoreResponseDir, "response", "index.txt"))
 			_ = os.RemoveAll(filepath.Join(options.StoreResponseDir, "screenshot", "index_screenshot.txt"))
 		}
