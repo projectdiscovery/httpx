@@ -2513,6 +2513,9 @@ func probeTargetHost(host string, tried *urlutil.URL) string {
 	// fragment is data, and a query may even begin with one.
 	if i := strings.Index(suffix, "://"); i >= 0 && !strings.ContainsAny(suffix[:i], "/?#") {
 		suffix = suffix[i+3:]
+	} else {
+		// a protocol-relative input names its host after the "//"
+		suffix = strings.TrimPrefix(suffix, "//")
 	}
 	// A fragment is not a path, so its contents do not start one either.
 	if i := strings.IndexAny(suffix, "/?#"); i >= 0 {

@@ -180,6 +180,15 @@ func TestProbeTargetHostFollowsThePortThatWasTried(t *testing.T) {
 	require.Equal(t, "user:pass@localhost:80/a?b=1",
 		probeTargetHost("user:pass@localhost:443/a?b=1", parse("http://user:pass@localhost:80/a?b=1")),
 		"the userinfo the input carried has to survive the port rewrite")
+	require.Equal(t, "example.com:80/a",
+		probeTargetHost("//example.com:443/a", parse("http://example.com:80/a")),
+		"a protocol-relative input's host is not part of its path")
+	require.Equal(t, "example.com:80",
+		probeTargetHost("//example.com:443", parse("http://example.com:80")),
+		"a protocol-relative input with no path keeps none")
+	require.Equal(t, "user:pass@example.com:80?b=1",
+		probeTargetHost("//user:pass@example.com:443?b=1", parse("http://user:pass@example.com:80?b=1")),
+		"a protocol-relative input keeps its userinfo and query")
 }
 
 // TestSilentPlaintextProbeStartsTheOtherSchemeAtTheHalfTimeout covers a port
