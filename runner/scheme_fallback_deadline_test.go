@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/projectdiscovery/httpx/common/httpx"
 	urlutil "github.com/projectdiscovery/utils/url"
 	"github.com/stretchr/testify/require"
 )
@@ -348,7 +349,21 @@ func TestFollowRedirectKeepsTheRedirectWhenItsTargetHangs(t *testing.T) {
 	require.Equal(t, http.StatusFound, results[0].StatusCode,
 		"the redirect the host answered with is reported even though its target hangs")
 	require.Equal(t, "http", results[0].Scheme)
-	require.Less(t, elapsed, 2*time.Duration(timeout)*time.Second)
+	// A followed redirect gets the whole chain's queueing budget at once, not one
+	// hop's worth: rateLimitRedirectHeadroom is the slot interval times -maxr, the
+	// deadline is extended to it on the first follow, and the h2 probe does the
+	// same per hop (TestRedirectHeadroomOnlyAppliesAfterRedirect,
+	// TestHTTP2ProbeSlotWaitOutlivesTimeout and
+	// TestHTTP2RequestDeadlineCarriesOneSlotPerHop pin that). A target that never
+	// answers therefore spends that budget, so the bound is the chain budget plus
+	// the timeout rather than twice the timeout.
+	chainBudget := time.Duration(timeout) * time.Second
+	if hops := httpx.DefaultOptions.MaxRedirects; hops > 0 {
+		// a slot takes one second with one thread and -rl 10
+		chainBudget += time.Duration(hops) * time.Second
+	}
+	require.Less(t, elapsed, chainBudget+2*time.Second,
+		"the redirect was kept, but the scan took %s against a chain budget of %s", elapsed, chainBudget)
 }
 
 // TestDiscardedOtherSchemeRequestIsCancelled covers a guessed scheme that

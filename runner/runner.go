@@ -230,8 +230,8 @@ func New(options *Options) (*Runner, error) {
 	}
 
 	if options.StoreResponseDir != "" {
-		// Don't remove index files if skip-dedupe is enabled (we want to append, not truncate)
-		if !options.SkipDedupe {
+		// Don't remove index files if resuming or skip-dedupe is enabled (we want to append, not truncate)
+		if !options.ShouldLoadResume() && !options.SkipDedupe {
 			_ = os.RemoveAll(filepath.Join(options.StoreResponseDir, "response", "index.txt"))
 			_ = os.RemoveAll(filepath.Join(options.StoreResponseDir, "screenshot", "index_screenshot.txt"))
 		}
@@ -259,11 +259,27 @@ func New(options *Options) (*Runner, error) {
 		return nil, err
 	}
 	httpxOptions.NetworkPolicy = np
+	// The HTTP/2 probe's client follows redirects of its own and waits for a
+	// rate-limit slot on each, so it needs the same per-hop headroom the main
+	// client gets from ClientTimeout.
+	httpxOptions.RedirectHeadroom = rateLimitInterval(options)
 	httpxOptions.CDNCheckClient = options.CDNCheckClient
 
 	// Enables automatically tlsgrab if tlsprobe is requested
 	httpxOptions.TLSGrab = options.TLSGrab || options.TLSProbe
 	httpxOptions.Timeout = time.Duration(options.Timeout) * time.Second
+	// A redirect takes its slot inside the request, and the client's total
+	// timeout covers every hop of the chain, so it also has to cover the queueing
+	// of all the hops the client may follow. Without the headroom a slow limiter
+	// spends the destination's timeout on the wait. Only the client deadline
+	// grows: the plain timeout is what the pipeline probe and the unsafe client
+	// use, and neither follows redirects. A zero timeout means no timeout and
+	// keeps no headroom.
+	if httpxOptions.Timeout > 0 {
+		if headroom := rateLimitRedirectHeadroom(options); headroom > 0 {
+			httpxOptions.ClientTimeout = httpxOptions.Timeout + headroom
+		}
+	}
 	httpxOptions.RetryMax = options.Retries
 	httpxOptions.FollowRedirects = options.FollowRedirects
 	httpxOptions.FollowHostRedirects = options.FollowHostRedirects
@@ -440,7 +456,7 @@ func New(options *Options) (*Runner, error) {
 		if err != nil {
 			return nil, err
 		}
-		if policyHasFilters(np) {
+		if httpx.NetworkPolicyHasFilters(np) {
 			browser.SetNetworkPolicy(np, runner.hp.Dialer)
 		}
 		runner.browser = browser
@@ -583,15 +599,6 @@ func (runner *Runner) createNetworkpolicyInstance(options *Options) (*networkpol
 	return np, err
 }
 
-// policyHasFilters reports whether np restricts any host, address, port or scheme.
-func policyHasFilters(np *networkpolicy.NetworkPolicy) bool {
-	if np == nil || np.Options == nil {
-		return false
-	}
-	o := np.Options
-	return len(o.DenyList)+len(o.AllowList)+len(o.AllowSchemeList)+len(o.DenySchemeList)+len(o.AllowPortList)+len(o.DenyPortList) > 0
-}
-
 func appendToList(list []string, values ...string) []string {
 	for _, value := range values {
 		switch {
@@ -718,28 +725,34 @@ func (r *Runner) prepareInput() {
 	}
 
 	if r.options.ShowStatistics {
-		r.stats.AddStatic("totalHosts", numHosts)
-		r.stats.AddCounter("hosts", 0)
-		r.stats.AddStatic("startedAt", time.Now())
-		r.stats.AddCounter("requests", 0)
-		r.stats.AddDynamic("summary", makePrintCallback())
-		err := r.stats.Start()
-		if err != nil {
-			gologger.Warning().Msgf("Could not create statistics: %s\n", err)
-		} else if stats, ok := r.stats.(*clistats.Statistics); ok {
-			if requested := r.options.metricsPort(); stats.Options.ListenPort != requested {
-				gologger.Info().Msgf("Metrics port %d is not available, using %d\n", requested, stats.Options.ListenPort)
-			}
-			gologger.Verbose().Msgf("Started metrics server at %s\n", net.JoinHostPort(stats.Options.ListenHost, strconv.Itoa(stats.Options.ListenPort)))
-		}
-
-		r.stats.GetStatResponse(time.Duration(r.options.StatsInterval)*time.Second, func(s string, err error) error {
-			if err != nil && r.options.Verbose {
-				gologger.Error().Msgf("Could not read statistics: %s\n", err)
-			}
-			return nil
-		})
+		r.startStats(numHosts)
 	}
+}
+
+// startStats starts the -stats progress line and metrics server. totalHosts
+// is 0 when it is not known up front, as with -stream.
+func (r *Runner) startStats(totalHosts int) {
+	r.stats.AddStatic("totalHosts", totalHosts)
+	r.stats.AddCounter("hosts", 0)
+	r.stats.AddStatic("startedAt", time.Now())
+	r.stats.AddCounter("requests", 0)
+	r.stats.AddDynamic("summary", makePrintCallback())
+	err := r.stats.Start()
+	if err != nil {
+		gologger.Warning().Msgf("Could not create statistics: %s\n", err)
+	} else if stats, ok := r.stats.(*clistats.Statistics); ok {
+		if requested := r.options.metricsPort(); stats.Options.ListenPort != requested {
+			gologger.Info().Msgf("Metrics port %d is not available, using %d\n", requested, stats.Options.ListenPort)
+		}
+		gologger.Verbose().Msgf("Started metrics server at %s\n", net.JoinHostPort(stats.Options.ListenHost, strconv.Itoa(stats.Options.ListenPort)))
+	}
+
+	r.stats.GetStatResponse(time.Duration(r.options.StatsInterval)*time.Second, func(s string, err error) error {
+		if err != nil && r.options.Verbose {
+			gologger.Error().Msgf("Could not read statistics: %s\n", err)
+		}
+		return nil
+	})
 }
 
 func (r *Runner) setSeen(k string) {
@@ -1110,51 +1123,56 @@ func (r *Runner) countProbeAllIPs(target string, count int) int {
 	return len(ips)
 }
 
-var (
-	lastRequestsCount float64
-)
-
 func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
-	builder := &strings.Builder{}
+	var (
+		mu                sync.Mutex
+		lastRequestsCount float64
+	)
 	return func(stats clistats.StatisticsClient) interface{} {
 		startedAt, _ := stats.GetStatic("startedAt")
 		duration := time.Since(startedAt.(time.Time))
 
-		builder.WriteRune('[')
-		builder.WriteString(clistats.FmtDuration(duration))
-		builder.WriteRune(']')
-
+		mu.Lock()
 		var currentRequests float64
 		if reqs, _ := stats.GetCounter("requests"); reqs > 0 {
 			currentRequests = float64(reqs)
 		}
+		incrementRequests := currentRequests - lastRequestsCount
+		if incrementRequests < 0 {
+			incrementRequests = 0
+		}
+		lastRequestsCount = currentRequests
+		mu.Unlock()
+
+		var builder strings.Builder
+		builder.WriteRune('[')
+		builder.WriteString(clistats.FmtDuration(duration))
+		builder.WriteRune(']')
 
 		builder.WriteString(" | RPS: ")
-		incrementRequests := currentRequests - lastRequestsCount
 		builder.WriteString(clistats.String(uint64(incrementRequests / duration.Seconds())))
 
 		builder.WriteString(" | Requests: ")
-		_, _ = fmt.Fprintf(builder, "%.0f", currentRequests)
+		_, _ = fmt.Fprintf(&builder, "%.0f", currentRequests)
 
 		hosts, _ := stats.GetCounter("hosts")
 		totalHosts, _ := stats.GetStatic("totalHosts")
 
 		builder.WriteString(" | Hosts: ")
 		builder.WriteString(clistats.String(hosts))
-		builder.WriteRune('/')
-		builder.WriteString(clistats.String(totalHosts))
-		builder.WriteRune(' ')
-		builder.WriteRune('(')
-		builder.WriteString(clistats.String(uint64(float64(hosts) / float64(totalHosts.(int)) * 100.0)))
-		builder.WriteRune('%')
-		builder.WriteRune(')')
+		if total, _ := totalHosts.(int); total > 0 {
+			builder.WriteRune('/')
+			builder.WriteString(clistats.String(total))
+			builder.WriteRune(' ')
+			builder.WriteRune('(')
+			builder.WriteString(clistats.String(uint64(float64(hosts) / float64(total) * 100.0)))
+			builder.WriteRune('%')
+			builder.WriteRune(')')
+		}
 
 		builder.WriteRune('\n')
 		statString := builder.String()
 		fmt.Fprintf(os.Stderr, "%s", statString)
-		builder.Reset()
-
-		lastRequestsCount = currentRequests
 		return statString
 	}
 }
@@ -1216,6 +1234,9 @@ func (r *Runner) RunEnumeration() {
 		streamChan, err = r.streamInput()
 		if err != nil {
 			gologger.Fatal().Msgf("Could not stream input: %s\n", err)
+		}
+		if r.options.ShowStatistics {
+			r.startStats(0)
 		}
 	} else {
 		r.prepareInput()
@@ -2724,9 +2745,36 @@ func (r *Runner) buildAndSend(ctx context.Context, target httpx.Target, scanopts
 	// Apply auth strategies if auth provider is configured
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(url); len(strategies) > 0 {
+			lastCookieHeader := -1
+			if scanopts.Unsafe {
+				// A -H Cookie line is a raw header key in unsafe mode. Merge it
+				// before the auth strategies so a cookie strategy adds to that
+				// one line, unless a header strategy sets Cookie itself, since
+				// that would replace the merged header. In that case merge after
+				// the last Cookie header strategy applies so its value and the
+				// -H cookie stay on one line.
+				for i, strategy := range strategies {
+					hs, ok := strategy.(*authx.HeadersAuthStrategy)
+					if !ok {
+						continue
+					}
+					for _, header := range hs.Data.Headers {
+						if strings.EqualFold(header.Key, "Cookie") {
+							lastCookieHeader = i
+							break
+						}
+					}
+				}
+				if lastCookieHeader == -1 {
+					httpx.MergeUnsafeCookieHeaders(out.req.Header)
+				}
+			}
 			before := out.req.Header.Clone()
-			for _, strategy := range strategies {
+			for i, strategy := range strategies {
 				strategy.ApplyOnRR(out.req)
+				if i == lastCookieHeader {
+					httpx.MergeUnsafeCookieHeaders(out.req.Header)
+				}
 				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
 					out.queryAuth = append(out.queryAuth, qs.Data.Params...)
 				}
@@ -3975,6 +4023,54 @@ func extractPotentialFavIconsURLs(resp []byte) (candidates []string, baseHref st
 	})
 
 	return candidates, baseHref, nil
+}
+
+// rateLimitRedirectHeadroom is the queueing one request can see before its last
+// redirect is sent: every hop the client may follow waits for its own slot, so
+// the slack has to scale with the number of hops. It is zero when the limiter is
+// unlimited or redirects are not followed, so a plain probe keeps the timeout
+// the user asked for.
+func rateLimitRedirectHeadroom(options *Options) time.Duration {
+	if !options.FollowRedirects && !options.FollowHostRedirects {
+		return 0
+	}
+	interval := rateLimitInterval(options)
+	if interval == 0 {
+		return 0
+	}
+	// runner.New keeps the client default when this option is not positive.
+	hops := options.MaxRedirects
+	if hops <= 0 {
+		hops = httpx.DefaultOptions.MaxRedirects
+	}
+	return interval * time.Duration(hops)
+}
+
+// rateLimitInterval is the longest a single rate-limit take can wait, which is
+// what a followed redirect may have to wait for its slot. The limiter hands out
+// its whole burst at once and refills it once per period, so a take on an empty
+// bucket waits for the next tick, not for one slot's share of it. Other workers
+// may already be queued ahead, and every refill serves one burst across the
+// whole queue.
+func rateLimitInterval(options *Options) time.Duration {
+	var period time.Duration
+	var burst int
+	if options.RateLimitMinute > 0 {
+		period = time.Minute
+		burst = options.RateLimitMinute
+	} else if options.RateLimit > 0 {
+		period = time.Second
+		burst = options.RateLimit
+	}
+	if burst <= 0 {
+		return 0
+	}
+	waiters := options.Threads
+	if waiters < 1 {
+		waiters = 1
+	}
+	periods := (waiters + burst - 1) / burst
+	return period * time.Duration(periods)
 }
 
 // SaveResumeConfig to file

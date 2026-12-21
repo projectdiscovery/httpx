@@ -2,6 +2,7 @@ package authx
 
 import (
 	"net/http"
+	"net/url"
 
 	"github.com/projectdiscovery/retryablehttp-go"
 	urlutil "github.com/projectdiscovery/utils/url"
@@ -25,7 +26,18 @@ func NewQueryAuthStrategy(data *Secret) *QueryAuthStrategy {
 func (s *QueryAuthStrategy) Apply(req *http.Request) {
 	q := urlutil.NewOrderedParams()
 	q.Decode(req.URL.RawQuery)
+	existing := make(map[string]struct{})
+	q.Iterate(func(key string, _ []string) bool {
+		if decoded, err := url.QueryUnescape(key); err == nil {
+			key = decoded
+		}
+		existing[key] = struct{}{}
+		return true
+	})
 	for _, p := range s.Data.Params {
+		if _, ok := existing[p.Key]; ok {
+			continue
+		}
 		q.Add(p.Key, p.Value)
 	}
 	req.URL.RawQuery = q.Encode()
