@@ -2574,22 +2574,26 @@ retry:
 	}
 	// fix the final output url
 	// query auth values are needed on the wire but stay out of the reported URL
-	fullURL := stripQueryAuth(req.String(), queryAuthParams)
+	var rawURL string
+	if r.options.Unsafe {
+		rawURL = req.String()
+	} else {
+		u := *req.Request.URL
+		rawFragment := u.Fragment
+		u.Fragment, u.RawFragment = "", ""
+		rawURL = u.String()
+		if rawFragment != "" {
+			rawURL += "#" + rawFragment
+		}
+	}
+	fullURL := stripQueryAuth(rawURL, queryAuthParams)
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
-	} else {
-		// unsafe mode keeps the path as sent on the wire, otherwise if the full
-		// url doesn't end with the custom path we pick the original input value
-		if r.options.Unsafe {
-			if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
-				fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
-			} else {
-				fullURL = parsedURL.String()
-			}
+	} else if r.options.Unsafe {
+		// unsafe mode keeps the path as sent on the wire
+		if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
+			fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
 		} else {
-			if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
-				parsedURL.Path = scanopts.RequestURI
-			}
 			fullURL = parsedURL.String()
 		}
 	}
@@ -3817,8 +3821,14 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 	query, fragment, hasFragment := strings.Cut(query, "#")
 	pairs := strings.Split(query, "&")
 	for _, p := range params {
+		encodedKey := urlutil.ParamEncode(p.Key)
+		encodedValue := urlutil.ParamEncode(p.Value)
 		for i := len(pairs) - 1; i >= 0; i-- {
 			key, value, _ := strings.Cut(pairs[i], "=")
+			if (key == p.Key || key == encodedKey) && (value == p.Value || value == encodedValue) {
+				pairs = append(pairs[:i], pairs[i+1:]...)
+				break
+			}
 			k, errKey := url.QueryUnescape(key)
 			v, errValue := url.QueryUnescape(value)
 			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {
