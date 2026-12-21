@@ -755,11 +755,11 @@ func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 	if !ok || req.Response == nil {
 		return
 	}
-	var bodyReader io.Reader = req.Response.Body
-	if h.Options.MaxResponseBodySizeToRead > 0 {
-		bodyReader = io.LimitReader(req.Response.Body, h.Options.MaxResponseBodySizeToRead)
+	keepLimit := int64(maxSavedRedirectBody)
+	if h.Options.MaxResponseBodySizeToRead > 0 && h.Options.MaxResponseBodySizeToRead < keepLimit {
+		keepLimit = h.Options.MaxResponseBodySizeToRead
 	}
-	body, err := io.ReadAll(bodyReader)
+	body, err := io.ReadAll(io.LimitReader(req.Response.Body, keepLimit))
 	_ = req.Response.Body.Close()
 	req.Response.Body = http.NoBody
 	if err != nil {
