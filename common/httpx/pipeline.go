@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -68,16 +70,26 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 		addr = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 	}
 	// dummy method while awaiting for full rawhttp implementation
-	dummyReq := fmt.Sprintf("%s / HTTP/1.1\nHost: %s\n\n", method, addr)
 	timeout := 10 * time.Second
 	if h.Options != nil && h.Options.Timeout > 0 {
 		timeout = h.Options.Timeout
 	}
-	conn, err := h.pipelineDial(protocol, addr, timeout)
+	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = conn.Close() }()
+	requestTarget := "/"
+	if dialInfo.forwardProxy {
+		requestTarget = protocol + "://" + addr + "/"
+	}
+	var proxyHeader string
+	if dialInfo.forwardProxy {
+		if auth := proxyAuthorization(dialInfo.proxyURL); auth != "" {
+			proxyHeader = "Proxy-Authorization: " + auth + "\n"
+		}
+	}
+	dummyReq := fmt.Sprintf("%s %s HTTP/1.1\nHost: %s\n%s\n", method, requestTarget, addr, proxyHeader)
 	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		return false
 	}
@@ -118,25 +130,36 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	return gotReplies >= pipelineMinReplies
 }
 
-func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error) {
+// pipelineDialInfo records how the pipeline probe reached the target through
+// a proxy, so the probe request line matches the route.
+type pipelineDialInfo struct {
+	forwardProxy bool
+	proxyURL     *url.URL
+}
+
+func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, pipelineDialInfo, error) {
+	var info pipelineDialInfo
 	protocol = strings.ToLower(protocol)
 	if protocol != "http" && protocol != "https" {
-		return nil, fmt.Errorf("unsupported protocol %q", protocol)
+		return nil, info, fmt.Errorf("unsupported protocol %q", protocol)
 	}
 	if !schemeAllowed(h.NetworkPolicy, protocol+"://"+addr) {
-		return nil, fmt.Errorf("network policy denies the scheme of %s", protocol+"://"+addr)
+		return nil, info, fmt.Errorf("network policy denies the scheme of %s", protocol+"://"+addr)
 	}
+	var targetHost string
 	if h.NetworkPolicy != nil {
-		targetHost, portStr, splitErr := net.SplitHostPort(addr)
+		var portStr string
+		var splitErr error
+		targetHost, portStr, splitErr = net.SplitHostPort(addr)
 		if splitErr != nil {
-			return nil, splitErr
+			return nil, info, splitErr
 		}
 		targetPort, portErr := strconv.Atoi(portStr)
 		if portErr != nil || targetPort < 1 || targetPort > 65535 {
-			return nil, fmt.Errorf("invalid port %q", portStr)
+			return nil, info, fmt.Errorf("invalid port %q", portStr)
 		}
 		if !h.NetworkPolicy.Validate(targetHost) || !h.NetworkPolicy.ValidatePort(targetPort) {
-			return nil, fmt.Errorf("network policy denies %s", addr)
+			return nil, info, fmt.Errorf("network policy denies %s", addr)
 		}
 	}
 
@@ -144,20 +167,43 @@ func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.
 	defer cancel()
 
 	probeReq := &http.Request{URL: &url.URL{Scheme: protocol, Host: addr}}
-	proxyURL, err := h.proxyForRequest(probeReq)
-	if err != nil {
-		return nil, err
+	var proxyURL *url.URL
+	var err error
+	// Unsafe requests bypass the proxy in doUnsafeWithOptions, so the probe
+	// follows the same direct route instead of dropping pipeline detection.
+	if h.Options == nil || !h.Options.Unsafe {
+		proxyURL, err = h.proxyForRequest(probeReq)
+		if err != nil {
+			return nil, info, err
+		}
 	}
 
 	var conn net.Conn
 	switch {
 	case proxyURL != nil:
+		if h.hasNetworkPolicyAddressFilters() {
+			if err := h.validateResolvedTarget(targetHost); err != nil {
+				return nil, info, err
+			}
+		}
+		info.proxyURL = proxyURL
 		var pd proxy.Dialer
 		pd, err = h.newProxyDialer(proxyURL)
 		if err != nil {
-			return nil, err
+			return nil, info, err
 		}
-		if cd, ok := pd.(proxy.ContextDialer); ok {
+		if hd, ok := pd.(*httpConnectDialer); ok {
+			conn, err = hd.DialContext(ctx, "tcp", addr)
+			if err != nil && protocol == "http" && isCONNECTRejected(err) {
+				// Forward-only proxies reject CONNECT on plain HTTP ports.
+				// Fall back to an absolute-form request through the proxy.
+				conn, err = hd.dialProxy(ctx)
+				if err == nil {
+					_ = conn.SetDeadline(time.Time{})
+					info.forwardProxy = true
+				}
+			}
+		} else if cd, ok := pd.(proxy.ContextDialer); ok {
 			conn, err = cd.DialContext(ctx, "tcp", addr)
 		} else {
 			conn, err = pd.Dial("tcp", addr)
@@ -167,7 +213,7 @@ func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.
 	case NetworkPolicyHasFilters(h.NetworkPolicy):
 		dialer := h.getUnsafeDialer()
 		if dialer == nil {
-			return nil, fmt.Errorf("could not create network policy dialer")
+			return nil, info, fmt.Errorf("could not create network policy dialer")
 		}
 		conn, err = dialer.Dial(ctx, "tcp", addr)
 	default:
@@ -175,11 +221,11 @@ func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return nil, err
+		return nil, info, err
 	}
 
 	if protocol == "http" {
-		return conn, nil
+		return conn, info, nil
 	}
 
 	tlsCfg := insecureProbeTLSConfig.Clone()
@@ -191,7 +237,75 @@ func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.
 	tlsConn := tls.Client(conn, tlsCfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
-		return nil, err
+		return nil, info, err
 	}
-	return tlsConn, nil
+	return tlsConn, info, nil
+}
+
+// isCONNECTRejected reports whether err is a proxy status saying the CONNECT
+// method or port is not allowed, so an absolute-form request may still work.
+func isCONNECTRejected(err error) bool {
+	var connectErr *proxyConnectError
+	if !errors.As(err, &connectErr) {
+		return false
+	}
+	switch connectErr.statusCode {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	}
+	return false
+}
+
+// hasNetworkPolicyAddressFilters reports whether the network policy has any
+// address or CIDR rule. Hostname regex rules are checked by Validate.
+func (h *HTTPX) hasNetworkPolicyAddressFilters() bool {
+	if h.NetworkPolicy == nil || h.NetworkPolicy.Options == nil {
+		return false
+	}
+	options := h.NetworkPolicy.Options
+	for _, list := range [][]string{options.DenyList, options.AllowList} {
+		for _, entry := range list {
+			if _, err := netip.ParsePrefix(entry); err == nil {
+				return true
+			}
+			if _, err := netip.ParseAddr(entry); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validateResolvedTarget checks the addresses the target hostname resolves to
+// against the address rules of the network policy. A proxy resolves the
+// hostname itself, so the policy has to check the resolved addresses before
+// dialing it.
+func (h *HTTPX) validateResolvedTarget(host string) error {
+	if host == "" {
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	dialer := h.Dialer
+	if dialer == nil {
+		dialer = h.getUnsafeDialer()
+	}
+	if dialer == nil {
+		return fmt.Errorf("could not create network policy dialer")
+	}
+	data, err := dialer.GetDNSData(host)
+	if err != nil {
+		return err
+	}
+	ips := append(append([]string{}, data.A...), data.AAAA...)
+	if len(ips) == 0 {
+		return fmt.Errorf("no addresses found for %s", host)
+	}
+	for _, ip := range ips {
+		if !h.NetworkPolicy.ValidateAddress(ip) {
+			return fmt.Errorf("network policy denies %s (%s)", host, ip)
+		}
+	}
+	return nil
 }

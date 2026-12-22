@@ -3,6 +3,7 @@ package httpx
 import (
 	"bufio"
 	"crypto/tls"
+	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -86,18 +87,28 @@ func TestSupportPipelineIgnoresStatusLineInBody(t *testing.T) {
 	require.False(t, h.SupportPipeline("http", "GET", "127.0.0.1", port))
 }
 
+func newTestTLSConfig(t *testing.T) *tls.Config {
+	t.Helper()
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	tlsCfg := ts.TLS.Clone()
+	ts.Close()
+	return tlsCfg
+}
+
 func startPipeliningServer(t *testing.T, useTLS bool, conns *int32) (string, int) {
+	t.Helper()
+	var tlsCfg *tls.Config
+	if useTLS {
+		tlsCfg = newTestTLSConfig(t)
+	}
+	return startPipeliningServerWithTLS(t, tlsCfg, conns)
+}
+
+func startPipeliningServerWithTLS(t *testing.T, tlsCfg *tls.Config, conns *int32) (string, int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
-
-	var tlsCfg *tls.Config
-	if useTLS {
-		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-		tlsCfg = ts.TLS.Clone()
-		ts.Close()
-	}
 
 	go func() {
 		for {
@@ -131,12 +142,82 @@ func startPipeliningServer(t *testing.T, useTLS bool, conns *int32) (string, int
 	return host, port
 }
 
+// startPipelineProxy is an HTTP proxy that accepts CONNECT tunnels and
+// absolute-form plain HTTP requests. When targetAddr is set, it always tunnels
+// to that address instead of the requested host. It counts CONNECT attempts
+// and received requests, and checks wantAuth when set.
+func startPipelineProxy(t *testing.T, targetAddr string, rejectConnect bool, wantAuth string, connects, requests *int32) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if requests != nil {
+					atomic.AddInt32(requests, 1)
+				}
+				if wantAuth != "" && req.Header.Get("Proxy-Authorization") != wantAuth {
+					_, _ = c.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"))
+					return
+				}
+				upAddr := req.Host
+				if req.Method == http.MethodConnect {
+					atomic.AddInt32(connects, 1)
+					if rejectConnect {
+						_, _ = c.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+						return
+					}
+				} else {
+					if !req.URL.IsAbs() {
+						return
+					}
+					upAddr = req.URL.Host
+				}
+				if targetAddr != "" {
+					upAddr = targetAddr
+				}
+				up, err := net.Dial("tcp", upAddr)
+				if err != nil {
+					return
+				}
+				defer func() { _ = up.Close() }()
+				if req.Method == http.MethodConnect {
+					_, _ = c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+				} else {
+					if err := req.Write(up); err != nil {
+						return
+					}
+				}
+				done := make(chan struct{})
+				go func() {
+					_, _ = io.Copy(up, br)
+					close(done)
+				}()
+				_, _ = io.Copy(c, up)
+				<-done
+			}(c)
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
 func TestSupportPipelineGoesThroughProxy(t *testing.T) {
 	for _, proto := range []string{"http", "https"} {
 		t.Run(proto, func(t *testing.T) {
-			var serverConns, connects int32
+			var serverConns, connects, requests int32
 			host, port := startPipeliningServer(t, proto == "https", &serverConns)
-			proxyURL := startConnectProxy(t, &connects)
+			proxyURL := startPipelineProxy(t, "", false, "", &connects, &requests)
 
 			opts := DefaultOptions
 			opts.Proxy = proxyURL
@@ -146,10 +227,155 @@ func TestSupportPipelineGoesThroughProxy(t *testing.T) {
 			t.Cleanup(h.Close)
 
 			require.True(t, h.SupportPipeline(proto, "GET", host, port))
-			require.Equal(t, int32(1), atomic.LoadInt32(&connects), "expected pipeline probe to use proxy CONNECT")
+			require.Equal(t, int32(1), atomic.LoadInt32(&connects), "expected one CONNECT tunnel through proxy")
+			require.Equal(t, int32(1), atomic.LoadInt32(&requests), "proxy did not see the probe request")
 			require.Equal(t, int32(1), atomic.LoadInt32(&serverConns), "expected single proxied connection to target")
 		})
 	}
+}
+
+func TestSupportPipelinePlainHTTPUsesForwardProxy(t *testing.T) {
+	var serverConns, connects, requests int32
+	host, port := startPipeliningServer(t, false, &serverConns)
+	proxyURL := startPipelineProxy(t, "", true, "", &connects, &requests)
+
+	opts := DefaultOptions
+	opts.Proxy = proxyURL
+	opts.Timeout = 2 * time.Second
+	h, err := New(&opts)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	require.True(t, h.SupportPipeline("http", "GET", host, port))
+	require.Equal(t, int32(1), atomic.LoadInt32(&connects), "plain http probe did not try CONNECT first")
+	require.GreaterOrEqual(t, atomic.LoadInt32(&requests), int32(2), "forward proxy did not receive the absolute-form probe")
+	require.Equal(t, int32(1), atomic.LoadInt32(&serverConns))
+}
+
+func TestSupportPipelineForwardProxySendsAuth(t *testing.T) {
+	var serverConns, connects, requests int32
+	host, port := startPipeliningServer(t, false, &serverConns)
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:pass"))
+	proxyURL := startPipelineProxy(t, "", true, wantAuth, &connects, &requests)
+	proxyURL = strings.Replace(proxyURL, "http://", "http://user:pass@", 1)
+
+	opts := DefaultOptions
+	opts.Proxy = proxyURL
+	opts.Timeout = 2 * time.Second
+	h, err := New(&opts)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	require.True(t, h.SupportPipeline("http", "GET", host, port))
+	require.GreaterOrEqual(t, atomic.LoadInt32(&requests), int32(2))
+	require.Equal(t, int32(1), atomic.LoadInt32(&serverConns))
+}
+
+func TestSupportPipelineProxyChecksResolvedTargetPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		deny string
+		want bool
+	}{
+		{name: "denied resolved cidr", deny: "10.0.0.0/8", want: false},
+		{name: "allowed resolved address", deny: "192.168.0.0/16", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var serverConns, connects, requests int32
+			host, port := startPipeliningServer(t, false, &serverConns)
+			proxyURL := startPipelineProxy(t, net.JoinHostPort(host, strconv.Itoa(port)), true, "", &connects, &requests)
+			dnsAddr := startTestDNS(t, "10.0.0.5")
+
+			np, err := networkpolicy.New(networkpolicy.Options{DenyList: []string{tc.deny}})
+			require.NoError(t, err)
+
+			opts := DefaultOptions
+			opts.Proxy = proxyURL
+			opts.Resolvers = []string{dnsAddr}
+			opts.NetworkPolicy = np
+			opts.Timeout = 3 * time.Second
+			h, err := New(&opts)
+			require.NoError(t, err)
+			t.Cleanup(h.Close)
+
+			require.Equal(t, tc.want, h.SupportPipeline("http", "GET", "pipeline.internal", port))
+			if tc.want {
+				require.GreaterOrEqual(t, atomic.LoadInt32(&requests), int32(2), "allowed target was not probed through proxy")
+				require.Equal(t, int32(1), atomic.LoadInt32(&serverConns))
+			} else {
+				require.Equal(t, int32(0), atomic.LoadInt32(&requests), "probe dialed proxy for denied target")
+				require.Equal(t, int32(0), atomic.LoadInt32(&connects))
+				require.Equal(t, int32(0), atomic.LoadInt32(&serverConns))
+			}
+		})
+	}
+}
+
+func TestSupportPipelineUsesSNI(t *testing.T) {
+	cfg := newTestTLSConfig(t)
+	cert := cfg.Certificates[0]
+	sniCh := make(chan string, 1)
+	cfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		select {
+		case sniCh <- hello.ServerName:
+		default:
+		}
+		return &cert, nil
+	}
+	var serverConns int32
+	_, port := startPipeliningServerWithTLS(t, cfg, &serverConns)
+
+	opts := DefaultOptions
+	opts.SniName = "pipeline.sni"
+	opts.Timeout = 2 * time.Second
+	h, err := New(&opts)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	require.True(t, h.SupportPipeline("https", "GET", "127.0.0.1", port))
+	select {
+	case got := <-sniCh:
+		require.Equal(t, "pipeline.sni", got)
+	case <-time.After(time.Second):
+		t.Fatal("HTTPS pipeline probe did not send the configured SNI")
+	}
+}
+
+func TestSupportPipelineUnsafeSkipsProxy(t *testing.T) {
+	var serverConns, proxyConns int32
+	host, port := startPipeliningServer(t, false, &serverConns)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				atomic.AddInt32(&proxyConns, 1)
+				br := bufio.NewReader(conn)
+				_, _ = http.ReadRequest(br)
+				_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
+			}(c)
+		}
+	}()
+
+	opts := DefaultOptions
+	opts.Unsafe = true
+	opts.Proxy = "http://" + ln.Addr().String()
+	opts.Timeout = 2 * time.Second
+	opts.RetryMax = 0
+	opts.CdnCheck = "false"
+	h, err := New(&opts)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	require.True(t, h.SupportPipeline("http", "GET", host, port))
+	require.Equal(t, int32(0), atomic.LoadInt32(&proxyConns), "unsafe request bypassed the proxy but probe used it")
+	require.Equal(t, int32(1), atomic.LoadInt32(&serverConns))
 }
 
 func TestSupportPipelineProxyFailureDoesNotFallbackDirect(t *testing.T) {
@@ -243,9 +469,26 @@ func TestSupportPipelineRespectsNetworkPolicy(t *testing.T) {
 		require.Equal(t, int32(0), atomic.LoadInt32(&serverConns), "pipeline probe bypassed NetworkPolicy when Dialer was nil")
 	})
 
+	t.Run("denied resolved cidr with nil Dialer", func(t *testing.T) {
+		var serverConns int32
+		_, port := startPipeliningServer(t, false, &serverConns)
+		dnsAddr := startTestDNS(t, "127.0.0.1")
+
+		np, err := networkpolicy.New(networkpolicy.Options{
+			DenyList: []string{"127.0.0.0/8"},
+		})
+		require.NoError(t, err)
+
+		h := &HTTPX{NetworkPolicy: np, Options: &Options{Timeout: 2 * time.Second, Resolvers: []string{dnsAddr}}}
+		t.Cleanup(h.Close)
+
+		require.False(t, h.SupportPipeline("http", "GET", "pipeline.internal", port))
+		require.Equal(t, int32(0), atomic.LoadInt32(&serverConns), "pipeline probe bypassed NetworkPolicy when Dialer was nil")
+	})
+
 	t.Run("denied port with proxy configured", func(t *testing.T) {
 		var serverConns, connects int32
-		host, port := startPipeliningServer(t, false, &serverConns)
+		host, port := startPipeliningServer(t, true, &serverConns)
 		proxyURL := startConnectProxy(t, &connects)
 
 		np, err := networkpolicy.New(networkpolicy.Options{
@@ -261,7 +504,7 @@ func TestSupportPipelineRespectsNetworkPolicy(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(h.Close)
 
-		require.False(t, h.SupportPipeline("http", "GET", host, port))
+		require.False(t, h.SupportPipeline("https", "GET", host, port))
 		require.Equal(t, int32(0), atomic.LoadInt32(&connects), "pipeline probe dialed proxy for denied target port")
 		require.Equal(t, int32(0), atomic.LoadInt32(&serverConns))
 	})
