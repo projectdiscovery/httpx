@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,6 +95,35 @@ func TestClientCertificate(t *testing.T) {
 			require.Equal(t, "httpx-client", string(resp.RawData))
 		})
 	}
+
+	t.Run("unsafe proxy rejected alpn", func(t *testing.T) {
+		var connects int32
+		proxyURL := startConnectProxy(t, &connects)
+		do := func(certs []tls.Certificate) (*Response, error) {
+			options := DefaultOptions
+			options.Timeout = 5 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = true
+			options.Proxy = proxyURL
+			options.ClientCertificates = certs
+			ht, err := New(&options)
+			require.NoError(t, err)
+			t.Cleanup(ht.Close)
+			req, err := retryablehttp.NewRequest(http.MethodGet, alpnServer.URL, nil)
+			require.NoError(t, err)
+			return ht.Do(req, UnsafeOptions{})
+		}
+
+		_, err := do(nil)
+		require.Error(t, err, "the server should refuse a client without a certificate")
+
+		before := atomic.LoadInt32(&connects)
+		resp, err := do([]tls.Certificate{cert})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Equal(t, "httpx-client", string(resp.RawData))
+		require.Greater(t, atomic.LoadInt32(&connects), before, "the retry should traverse the proxy")
+	})
 
 	t.Run("http2 probe", func(t *testing.T) {
 		supports := func(certs []tls.Certificate) bool {

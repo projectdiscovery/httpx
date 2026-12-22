@@ -1195,7 +1195,13 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 				return nil, requestURLs, dialErr
 			}
 			opts.FastDialer = proxyDialer
-			resp, err = h.unsafeClientForProxy(proxyURL, proxyDialer).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+			resp, err = h.unsafeClientForProxy(proxyURL, proxyDialer, false).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+			if err != nil && h.Options != nil && len(h.Options.ClientCertificates) > 0 && rejectedALPN(err) {
+				if retryDialer, retryErr := h.proxyDialerForURLWithoutALPN(proxyURL); retryErr == nil {
+					opts.FastDialer = retryDialer
+					resp, err = h.unsafeClientForProxy(proxyURL, retryDialer, true).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+				}
+			}
 		} else {
 			// The unsafe dialer carries the network policy, so a hop to a denied
 			// address fails instead of reaching it. Plain HTTP otherwise dials

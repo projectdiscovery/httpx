@@ -21,6 +21,8 @@ import (
 
 const defaultMaxConnectHeaderBytes = 10 << 20
 
+const noALPNProxyKeySuffix = "\x00without-alpn"
+
 type funcDialer struct {
 	dial func(ctx context.Context, network, address string) (net.Conn, error)
 }
@@ -72,7 +74,21 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 // proxyDialerForURL returns a cached fastdialer.Dialer configured to route
 // connections through proxyURL.
 func (h *HTTPX) proxyDialerForURL(proxyURL *url.URL) (*fastdialer.Dialer, error) {
+	return h.proxyDialerForURLWithALPN(proxyURL, true)
+}
+
+// proxyDialerForURLWithoutALPN returns a cached proxy dialer that omits ALPN so
+// a client-certificate handshake rejected with no_application_protocol can
+// retry through the same proxy.
+func (h *HTTPX) proxyDialerForURLWithoutALPN(proxyURL *url.URL) (*fastdialer.Dialer, error) {
+	return h.proxyDialerForURLWithALPN(proxyURL, false)
+}
+
+func (h *HTTPX) proxyDialerForURLWithALPN(proxyURL *url.URL, withALPN bool) (*fastdialer.Dialer, error) {
 	key := proxyURL.String()
+	if !withALPN {
+		key += noALPNProxyKeySuffix
+	}
 	h.ztlsProxyMu.Lock()
 	defer h.ztlsProxyMu.Unlock()
 	if d, ok := h.ztlsProxyDialers[key]; ok {
@@ -95,6 +111,14 @@ func (h *HTTPX) proxyDialerForURL(proxyURL *url.URL) (*fastdialer.Dialer, error)
 	}
 	opts.WithDialerHistory = false
 	opts.ProxyDialer = &pd
+	if !withALPN {
+		tlsCfg := fastdialer.DefaultTLSConfig.Clone()
+		if opts.TLSConfig != nil {
+			tlsCfg = opts.TLSConfig.Clone()
+		}
+		tlsCfg.NextProtos = nil
+		opts.TLSConfig = tlsCfg
+	}
 	d, err := fastdialer.NewDialer(opts)
 	if err != nil {
 		return nil, err
@@ -108,8 +132,11 @@ func (h *HTTPX) proxyDialerForURL(proxyURL *url.URL) (*fastdialer.Dialer, error)
 
 // unsafeClientForProxy returns a cached rawhttp.Client dedicated to proxyURL so
 // pooled connections are never mixed with direct requests or other proxies.
-func (h *HTTPX) unsafeClientForProxy(proxyURL *url.URL, dialer *fastdialer.Dialer) *rawhttp.Client {
+func (h *HTTPX) unsafeClientForProxy(proxyURL *url.URL, dialer *fastdialer.Dialer, withoutALPN bool) *rawhttp.Client {
 	key := proxyURL.String()
+	if withoutALPN {
+		key += noALPNProxyKeySuffix
+	}
 	h.ztlsProxyMu.Lock()
 	defer h.ztlsProxyMu.Unlock()
 	if c, ok := h.unsafeProxyClients[key]; ok {
