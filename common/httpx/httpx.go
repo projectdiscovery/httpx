@@ -489,7 +489,7 @@ func (h *HTTPX) Do(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*Re
 
 	var gzipRetry bool
 get_response:
-	httpresp, err := h.getResponse(req, unsafeOptions, callerCtx)
+	httpresp, requestURLs, err := h.getResponseWithURLs(req, unsafeOptions, callerCtx)
 	if httpresp == nil && err != nil {
 		return nil, err
 	}
@@ -698,6 +698,8 @@ get_response:
 			return nil, err
 		}
 		resp.Chain = chain
+	} else {
+		resp.requestURLs = requestURLs
 	}
 
 	resp.Duration = time.Since(timeStart)
@@ -840,10 +842,21 @@ type UnsafeOptions struct {
 	URIPath string
 }
 
+// getResponseWithURLs returns the response and the request URLs of unsafe
+// redirect hops, which do not keep a net/http request chain.
+func (h *HTTPX) getResponseWithURLs(req *retryablehttp.Request, unsafeOptions UnsafeOptions, caller context.Context) (*http.Response, []string, error) {
+	if h.Options.Unsafe {
+		return h.doUnsafeWithOptions(req, unsafeOptions)
+	}
+	resp, err := h.getResponse(req, unsafeOptions, caller)
+	return resp, nil, err
+}
+
 // getResponse returns response from safe / unsafe request
 func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOptions, caller context.Context) (resp *http.Response, err error) {
 	if h.Options.Unsafe {
-		return h.doUnsafeWithOptions(req, unsafeOptions)
+		resp, _, err = h.doUnsafeWithOptions(req, unsafeOptions)
+		return resp, err
 	}
 	if caller == nil {
 		caller = req.Context()
@@ -1034,12 +1047,12 @@ func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 }
 
 // doUnsafe does an unsafe http request
-func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*http.Response, error) {
+func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (*http.Response, []string, error) {
 	method := req.Method
 	targetURL := req.String()
 	headers, body, err := FrameUnsafeBody(req.Header, req.Body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if headers != nil {
 		headers = headers.Clone()
@@ -1076,6 +1089,7 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	// body so it can be reported when the next hop cannot be followed, the
 	// same way the default client reports it.
 	var lastResp *http.Response
+	var requestURLs []string
 	for hops := 0; ; hops++ {
 		// The unsafe dialer carries the network policy, so a hop to a denied
 		// address fails instead of reaching it. Plain HTTP otherwise dials
@@ -1092,34 +1106,35 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		// are checked here for every hop.
 		if !schemeAllowed(h.NetworkPolicy, currentURL) {
 			if lastResp != nil {
-				return lastResp, nil
+				return lastResp, requestURLs, nil
 			}
-			return nil, fmt.Errorf("network policy denies the scheme of %s", currentURL)
+			return nil, requestURLs, fmt.Errorf("network policy denies the scheme of %s", currentURL)
 		}
 		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
 		if err != nil {
 			if lastResp != nil && req.Context().Err() == nil {
 				gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, err)
-				return lastResp, nil
+				return lastResp, requestURLs, nil
 			}
-			return nil, err
+			return nil, requestURLs, err
 		}
+		requestURLs = append(requestURLs, currentURL)
 		if !follow || hops >= maxRedirects || !isUnsafeRedirect(resp.StatusCode) {
-			return resp, nil
+			return resp, requestURLs, nil
 		}
 		loc := unsafeHeaderValue(resp.Header, "Location")
 		if loc == "" {
-			return resp, nil
+			return resp, requestURLs, nil
 		}
 		nextURL, err := resolveUnsafeRedirect(currentURL, loc)
 		if err != nil {
-			return resp, nil
+			return resp, requestURLs, nil
 		}
 		if !isHTTPSchemeURL(nextURL) {
-			return resp, nil
+			return resp, requestURLs, nil
 		}
 		if hostOnly && !sameUnsafeHost(currentURL, nextURL) {
-			return resp, nil
+			return resp, requestURLs, nil
 		}
 		// Release the current hop's connection before waiting in OnRedirect,
 		// keeping the body in case this response has to be reported.
@@ -1135,10 +1150,10 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		}
 		closeErr := resp.Body.Close()
 		if readErr != nil {
-			return nil, readErr
+			return nil, requestURLs, readErr
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			return nil, requestURLs, closeErr
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(redirectBody))
 		// rawhttp reports the compressed length for a gzip body it decoded,
@@ -1147,7 +1162,7 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		lastResp = resp
 		if h.Options.OnRedirect != nil {
 			if err := h.Options.OnRedirect(req.Context()); err != nil {
-				return nil, err
+				return nil, requestURLs, err
 			}
 		}
 		if currentParsed, parseErr := urlutil.ParseURL(currentURL, true); parseErr == nil {
