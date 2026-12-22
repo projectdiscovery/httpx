@@ -1127,10 +1127,12 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 	var (
 		mu                sync.Mutex
 		lastRequestsCount float64
+		lastUpdatedAt     time.Time
 	)
 	return func(stats clistats.StatisticsClient) interface{} {
+		now := time.Now()
 		startedAt, _ := stats.GetStatic("startedAt")
-		duration := time.Since(startedAt.(time.Time))
+		duration := now.Sub(startedAt.(time.Time))
 
 		mu.Lock()
 		var currentRequests float64
@@ -1142,7 +1144,20 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 			incrementRequests = 0
 		}
 		lastRequestsCount = currentRequests
+
+		var interval time.Duration
+		if lastUpdatedAt.IsZero() {
+			interval = duration
+		} else {
+			interval = now.Sub(lastUpdatedAt)
+		}
+		lastUpdatedAt = now
 		mu.Unlock()
+
+		var rps uint64
+		if secs := interval.Seconds(); secs > 0 {
+			rps = uint64(incrementRequests / secs)
+		}
 
 		var builder strings.Builder
 		builder.WriteRune('[')
@@ -1150,7 +1165,7 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 		builder.WriteRune(']')
 
 		builder.WriteString(" | RPS: ")
-		builder.WriteString(clistats.String(uint64(incrementRequests / duration.Seconds())))
+		builder.WriteString(clistats.String(rps))
 
 		builder.WriteString(" | Requests: ")
 		_, _ = fmt.Fprintf(&builder, "%.0f", currentRequests)
