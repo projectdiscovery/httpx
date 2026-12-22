@@ -2550,7 +2550,9 @@ func (r *Runner) decidePolicy(protocol, inputScheme string, guessed bool, u *url
 		return protocol, policySend
 	}
 	other := otherScheme(protocol)
-	if !r.schemeAllowed(u, other) {
+	// The other scheme is reached on its own default port, so that is the
+	// endpoint the policy is asked about.
+	if !r.endpointAllowed(otherSchemeURL(u, protocol)) {
 		return protocol, policyBlockInput
 	}
 	switch {
@@ -2923,7 +2925,13 @@ retry:
 		switch decision {
 		case policySendOtherScheme:
 			gologger.Debug().Msgf("Network policy denies %s for %s, trying %s\n", protocol, URL.Hostname(), chosen)
+			// The other scheme is reached on its own default port, as the race and
+			// the sequential fallback reach it: an explicit :80 or :443 moves with it.
+			switchedPort := otherSchemeURL(URL, protocol).Port()
 			protocol, URL.Scheme = chosen, chosen
+			if switchedPort != URL.Port() {
+				URL.UpdatePort(switchedPort)
+			}
 			// The other scheme is the one the policy denies, so the sequential
 			// fallback must not send it: it would replay a request that changes
 			// state, on a scheme that is not allowed anyway.

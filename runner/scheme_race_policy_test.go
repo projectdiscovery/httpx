@@ -3,6 +3,7 @@ package runner
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -190,6 +191,77 @@ func TestDecidePolicy(t *testing.T) {
 			require.Equal(t, tc.wantScheme, scheme)
 		})
 	}
+}
+
+// A bare host with an explicit default port whose guessed scheme the policy
+// denies moves to the other scheme's default port, as the race and the
+// sequential fallback do, and the policy is asked about that port.
+func TestPolicySchemeSwitchMovesTheDefaultPort(t *testing.T) {
+	onlyHTTPSOn443, err := networkpolicy.New(networkpolicy.Options{
+		AllowSchemeList: []string{"https"},
+		AllowPortList:   []int{443},
+	})
+	require.NoError(t, err)
+	u, err := urlutil.ParseURL("http://example.com:80", false)
+	require.NoError(t, err)
+	r := &Runner{hp: &httpx.HTTPX{Options: &httpx.Options{NetworkPolicy: onlyHTTPSOn443}, NetworkPolicy: onlyHTTPSOn443}}
+	scheme, decision := r.decidePolicy(httpx.HTTP, "", true, u)
+	require.Equal(t, policySendOtherScheme, decision,
+		"https on its own port 443 is allowed, so the input is not blocked")
+	require.Equal(t, httpx.HTTPS, scheme)
+
+	onlyHTTPOn80, err := networkpolicy.New(networkpolicy.Options{
+		AllowSchemeList: []string{"http"},
+		AllowPortList:   []int{80},
+	})
+	require.NoError(t, err)
+	httpsURL, err := urlutil.ParseURL("https://example.com:443", false)
+	require.NoError(t, err)
+	r = &Runner{hp: &httpx.HTTPX{Options: &httpx.Options{NetworkPolicy: onlyHTTPOn80}, NetworkPolicy: onlyHTTPOn80}}
+	scheme, decision = r.decidePolicy(httpx.HTTPS, "", true, httpsURL)
+	require.Equal(t, policySendOtherScheme, decision,
+		"http on its own port 80 is allowed, so the input is not blocked")
+	require.Equal(t, httpx.HTTP, scheme)
+
+	var mu sync.Mutex
+	var seen []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.Host+" "+r.URL.String())
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+
+	requests := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(seen, "\n")
+	}
+
+	denyHTTP, err := networkpolicy.New(networkpolicy.Options{DenySchemeList: []string{"http"}})
+	require.NoError(t, err)
+	_, _ = scanTargetsWith(t, []string{"example.invalid:80"}, 2, func(o *Options) {
+		o.Proxy = proxy.URL
+		o.Networkpolicy = denyHTTP
+	})
+	require.Contains(t, requests(), "CONNECT example.invalid:443",
+		"the https attempt has to go to the https default port, not to :80")
+	require.NotContains(t, requests(), "CONNECT example.invalid:80")
+
+	mu.Lock()
+	seen = nil
+	mu.Unlock()
+
+	denyHTTPS, err := networkpolicy.New(networkpolicy.Options{DenySchemeList: []string{"https"}})
+	require.NoError(t, err)
+	_, _ = scanTargetsWith(t, []string{"example.invalid:443"}, 2, func(o *Options) {
+		o.Proxy = proxy.URL
+		o.Networkpolicy = denyHTTPS
+	})
+	require.Contains(t, requests(), "http://example.invalid/",
+		"the plaintext attempt has to go to the http default port, not to :443")
+	require.NotContains(t, requests(), ":443")
 }
 
 // A bare host whose guessed scheme is denied has to be tried on the scheme the
