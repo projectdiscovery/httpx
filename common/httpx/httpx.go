@@ -1110,6 +1110,10 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 					return nil, err
 				}
 				if proxyURL != nil && pinnedIP(hopReq) != "" {
+					if lastResp != nil && req.Context().Err() == nil {
+						gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, ErrPinnedThroughProxy)
+						return lastResp, nil
+					}
 					return nil, ErrPinnedThroughProxy
 				}
 			}

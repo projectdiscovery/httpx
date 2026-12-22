@@ -105,6 +105,9 @@ func (h *HTTPX) proxyDialerForURL(proxyURL *url.URL) (*fastdialer.Dialer, error)
 	var opts fastdialer.Options
 	if h.Options != nil {
 		opts = newFastdialerOptions(h.Options)
+		if h.Options.Timeout > 0 {
+			opts.DialerTimeout = h.Options.Timeout
+		}
 	} else {
 		opts = fastdialer.DefaultOptions
 	}

@@ -279,6 +279,7 @@ func TestDoUnsafe_RedirectThroughProxy(t *testing.T) {
 
 	opts := DefaultOptions
 	opts.Unsafe = true
+	opts.FollowRedirects = true
 	opts.HTTPProxy = proxyURL
 	opts.Timeout = 3 * time.Second
 
