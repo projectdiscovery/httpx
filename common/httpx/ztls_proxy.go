@@ -76,30 +76,9 @@ func (h *HTTPX) proxyDialerForURL(proxyURL *url.URL) (*fastdialer.Dialer, error)
 		return d, nil
 	}
 
-	var forward proxy.Dialer = proxy.Direct
-	var proxyDial func(ctx context.Context, network, address string) (net.Conn, error)
-	if h.Dialer != nil {
-		proxyDial = h.Dialer.Dial
-		forward = funcDialer{dial: h.Dialer.Dial}
-	}
-
-	var pd proxy.Dialer
-	var err error
-	switch strings.ToLower(proxyURL.Scheme) {
-	case "socks5", "socks5h":
-		pd, err = proxy.FromURL(proxyURL, forward)
-		if err != nil {
-			return nil, err
-		}
-	case "http", "https":
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
-	case "":
-		if proxyURL.Host == "" {
-			return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
-		}
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+	pd, err := h.newProxyDialer(proxyURL)
+	if err != nil {
+		return nil, err
 	}
 
 	var opts fastdialer.Options
@@ -155,9 +134,42 @@ func (h *HTTPX) proxyTLSConfig() *tls.Config {
 	return insecureProbeTLSConfig.Clone()
 }
 
+// newProxyDialer builds a proxy dialer for proxyURL, routing the connection
+// to the proxy itself through h.Dialer when available.
+func (h *HTTPX) newProxyDialer(proxyURL *url.URL) (proxy.Dialer, error) {
+	if proxyURL == nil || proxyURL.Hostname() == "" {
+		return nil, fmt.Errorf("proxy URL is missing host")
+	}
+	var forward proxy.Dialer = proxy.Direct
+	var proxyDial func(ctx context.Context, network, address string) (net.Conn, error)
+	dialer := h.Dialer
+	if dialer == nil && NetworkPolicyHasFilters(h.NetworkPolicy) {
+		dialer = h.getUnsafeDialer()
+		if dialer == nil {
+			return nil, fmt.Errorf("could not create network policy dialer")
+		}
+	}
+	if dialer != nil {
+		proxyDial = dialer.Dial
+		forward = funcDialer{dial: dialer.Dial}
+	}
+
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "socks5", "socks5h":
+		return proxy.FromURL(proxyURL, forward)
+	case "http", "https", "":
+		return &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}, nil
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+	}
+}
+
 // proxyForTLSGrab returns the proxy that the HTTP transport uses for the
 // request of r, or nil when the request goes directly to the target.
 func (h *HTTPX) proxyForTLSGrab(r *http.Response) (*url.URL, error) {
+	if r == nil {
+		return nil, nil
+	}
 	return h.proxyForRequest(r.Request)
 }
 
@@ -204,11 +216,32 @@ type httpConnectDialer struct {
 	maxHeaderBytes int64
 }
 
+// proxyConnectError reports a non-200 CONNECT response from the proxy.
+type proxyConnectError struct {
+	statusCode int
+	status     string
+}
+
+func (e *proxyConnectError) Error() string {
+	return "proxy CONNECT failed: " + e.status
+}
+
+// proxyAuthorization returns the Proxy-Authorization header value for
+// proxyURL, or "" when the proxy URL carries no credentials.
+func proxyAuthorization(proxyURL *url.URL) string {
+	if proxyURL == nil || proxyURL.User == nil {
+		return ""
+	}
+	password, _ := proxyURL.User.Password()
+	auth := proxyURL.User.Username() + ":" + password
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(auth))
+}
+
 func (d *httpConnectDialer) Dial(network, address string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address)
 }
 
-func (d *httpConnectDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+func (d *httpConnectDialer) dialProxy(ctx context.Context) (net.Conn, error) {
 	proxyAddress := d.proxyURL.Host
 	if _, _, err := net.SplitHostPort(proxyAddress); err != nil {
 		port := "80"
@@ -246,6 +279,14 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		}
 		conn = tlsConn
 	}
+	return conn, nil
+}
+
+func (d *httpConnectDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := d.dialProxy(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	connectReq := &http.Request{
 		Method: http.MethodConnect,
@@ -253,10 +294,8 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		Host:   address,
 		Header: make(http.Header),
 	}
-	if d.proxyURL.User != nil {
-		password, _ := d.proxyURL.User.Password()
-		auth := d.proxyURL.User.Username() + ":" + password
-		connectReq.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
+	if auth := proxyAuthorization(d.proxyURL); auth != "" {
+		connectReq.Header.Set("Proxy-Authorization", auth)
 	}
 	if err := connectReq.Write(conn); err != nil {
 		_ = conn.Close()
@@ -277,7 +316,7 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 	// tunnel bytes or consume bytes already read after the headers.
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
-		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
+		return nil, &proxyConnectError{statusCode: resp.StatusCode, status: resp.Status}
 	}
 	_ = conn.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {

@@ -1121,14 +1121,14 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 				hopReq := (&http.Request{URL: hopParsed}).WithContext(req.Context())
 				proxyURL, err = h.lookupProxyURL(hopReq)
 				if err != nil {
-					return nil, err
+					return nil, requestURLs, err
 				}
 				if proxyURL != nil && pinnedIP(hopReq) != "" {
 					if lastResp != nil && req.Context().Err() == nil {
 						gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, ErrPinnedThroughProxy)
-						return lastResp, nil
+						return lastResp, requestURLs, nil
 					}
-					return nil, ErrPinnedThroughProxy
+					return nil, requestURLs, ErrPinnedThroughProxy
 				}
 			}
 		}
@@ -1138,9 +1138,9 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 			if dialErr != nil {
 				if lastResp != nil && req.Context().Err() == nil {
 					gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, dialErr)
-					return lastResp, nil
+					return lastResp, requestURLs, nil
 				}
-				return nil, dialErr
+				return nil, requestURLs, dialErr
 			}
 			opts.FastDialer = proxyDialer
 			resp, err = h.unsafeClientForProxy(proxyURL, proxyDialer).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
