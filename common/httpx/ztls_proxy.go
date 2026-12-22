@@ -42,6 +42,9 @@ func (h *HTTPX) Close() {
 	if h.unsafeDialer != nil {
 		h.unsafeDialer.Close()
 	}
+	if h.unsafeRetryDialer != nil {
+		h.unsafeRetryDialer.Close()
+	}
 	h.ztlsProxyMu.Lock()
 	dialers := h.ztlsProxyDialers
 	h.ztlsProxyDialers = nil
