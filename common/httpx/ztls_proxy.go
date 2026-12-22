@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/rawhttp"
 	"golang.org/x/net/proxy"
 )
 
@@ -32,7 +33,8 @@ func (d funcDialer) DialContext(ctx context.Context, network, address string) (n
 	return d.dial(ctx, network, address)
 }
 
-// Close closes the shared dialer and any cached proxy dialers created for ZTLSGrab.
+// Close closes the shared dialer and any cached proxy dialers/clients created
+// for ZTLSGrab and unsafe proxy requests.
 func (h *HTTPX) Close() {
 	if h.Dialer != nil {
 		h.Dialer.Close()
@@ -43,6 +45,7 @@ func (h *HTTPX) Close() {
 	h.ztlsProxyMu.Lock()
 	dialers := h.ztlsProxyDialers
 	h.ztlsProxyDialers = nil
+	h.unsafeProxyClients = nil
 	h.ztlsProxyMu.Unlock()
 	for _, d := range dialers {
 		if d != nil {
@@ -60,7 +63,12 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 	if err != nil || proxyURL == nil {
 		return h.Dialer, err
 	}
+	return h.proxyDialerForURL(proxyURL)
+}
 
+// proxyDialerForURL returns a cached fastdialer.Dialer configured to route
+// connections through proxyURL.
+func (h *HTTPX) proxyDialerForURL(proxyURL *url.URL) (*fastdialer.Dialer, error) {
 	key := proxyURL.String()
 	h.ztlsProxyMu.Lock()
 	defer h.ztlsProxyMu.Unlock()
@@ -73,7 +81,15 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 		return nil, err
 	}
 
-	opts := newFastdialerOptions(h.Options)
+	var opts fastdialer.Options
+	if h.Options != nil {
+		opts = newFastdialerOptions(h.Options)
+		if h.Options.Timeout > 0 {
+			opts.DialerTimeout = h.Options.Timeout
+		}
+	} else {
+		opts = fastdialer.DefaultOptions
+	}
 	opts.WithDialerHistory = false
 	opts.ProxyDialer = &pd
 	d, err := fastdialer.NewDialer(opts)
@@ -85,6 +101,23 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 	}
 	h.ztlsProxyDialers[key] = d
 	return d, nil
+}
+
+// unsafeClientForProxy returns a cached rawhttp.Client dedicated to proxyURL so
+// pooled connections are never mixed with direct requests or other proxies.
+func (h *HTTPX) unsafeClientForProxy(proxyURL *url.URL, dialer *fastdialer.Dialer) *rawhttp.Client {
+	key := proxyURL.String()
+	h.ztlsProxyMu.Lock()
+	defer h.ztlsProxyMu.Unlock()
+	if c, ok := h.unsafeProxyClients[key]; ok {
+		return c
+	}
+	c := rawhttp.NewClient(&rawhttp.Options{FastDialer: dialer})
+	if h.unsafeProxyClients == nil {
+		h.unsafeProxyClients = map[string]*rawhttp.Client{}
+	}
+	h.unsafeProxyClients[key] = c
+	return c
 }
 
 // proxyTLSConfig clones the HTTP transport's base TLS config for HTTPS proxy
@@ -140,14 +173,26 @@ func (h *HTTPX) proxyForTLSGrab(r *http.Response) (*url.URL, error) {
 	return h.proxyForRequest(r.Request)
 }
 
-// proxyForRequest returns the configured or environment proxy for req, or nil
-// when the request goes directly to the target.
+// proxyForRequest returns the configured or environment proxy URL for req, or
+// nil when req should connect directly (for example when pinned to an IP or
+// matched by NO_PROXY).
 func (h *HTTPX) proxyForRequest(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
 	}
-	var proxyURL *url.URL
-	var err error
+	// A host pinned to an ip is never reached through a proxy.
+	if pinnedIP(req) != "" {
+		return nil, nil
+	}
+	return h.lookupProxyURL(req)
+}
+
+// lookupProxyURL returns the configured or environment proxy URL for req
+// without checking whether req's host is pinned to an IP.
+func (h *HTTPX) lookupProxyURL(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
+	}
 	if h.Options != nil {
 		proxyStr := h.Options.Proxy
 		if proxyStr == "" {
@@ -157,20 +202,10 @@ func (h *HTTPX) proxyForRequest(req *http.Request) (*url.URL, error) {
 			proxyStr = h.Options.SocksProxy
 		}
 		if proxyStr != "" {
-			proxyURL, err = url.Parse(proxyStr)
+			return url.Parse(proxyStr)
 		}
 	}
-	if proxyURL == nil && err == nil {
-		proxyURL, err = http.ProxyFromEnvironment(req)
-	}
-	if err != nil {
-		return nil, err
-	}
-	// A host pinned to an ip cannot be reached through a proxy.
-	if proxyURL != nil && pinnedIP(req) != "" {
-		return nil, ErrPinnedThroughProxy
-	}
-	return proxyURL, nil
+	return http.ProxyFromEnvironment(req)
 }
 
 // httpConnectDialer dials targets through an HTTP or HTTPS proxy with CONNECT.

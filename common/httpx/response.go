@@ -27,6 +27,7 @@ type Response struct {
 	Pipeline      bool
 	Duration      time.Duration
 	Chain         []httputil.ChainItem
+	requestURLs   []string
 }
 
 // ChainItem request=>response
@@ -93,6 +94,21 @@ func (r *Response) GetChainAsSlice() (chain []ChainItem) {
 		})
 	}
 	return
+}
+
+// GetRequestURLs returns the request URL of every hop that received a
+// response, including unsafe redirects whose Chain is not built.
+func (r *Response) GetRequestURLs() []string {
+	if len(r.requestURLs) > 0 {
+		return r.requestURLs
+	}
+	urls := make([]string, 0, len(r.Chain))
+	for _, item := range r.Chain {
+		if item.RequestURL != "" {
+			urls = append(urls, item.RequestURL)
+		}
+	}
+	return urls
 }
 
 // HasChain redirects

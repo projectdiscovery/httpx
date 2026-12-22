@@ -699,7 +699,16 @@ func (r *Runner) prepareInput() {
 		if err != nil {
 			gologger.Fatal().Msgf("No input provided: %s", err)
 		}
+		format := r.getInputFormat()
 		for _, file := range files {
+			if format != nil {
+				numTargetsFile, err := r.loadFromFormat(file, format)
+				if err != nil {
+					gologger.Fatal().Msgf("Could not parse input file '%s': %s\n", file, err)
+				}
+				numHosts += numTargetsFile
+				continue
+			}
 			finput, err := os.Open(file)
 			if err != nil {
 				gologger.Fatal().Msgf("Could not read input file '%s': %s\n", r.options.InputFile, err)
@@ -925,23 +934,30 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 		}
 
+		streamFormatFile := func(file string, format inputformats.Format) bool {
+			finput, err := os.Open(file)
+			if err != nil {
+				r.setInputError(fmt.Errorf("could not open input file '%s': %w", file, err))
+				return false
+			}
+			defer finput.Close() //nolint:errcheck
+			if err := format.Parse(finput, func(item string) bool {
+				item = strings.TrimSpace(item)
+				if r.options.SkipDedupe || r.testAndSet(item) {
+					return trySend(item)
+				}
+				return !r.IsInterrupted()
+			}); err != nil {
+				r.setInputError(fmt.Errorf("could not parse input file '%s': %w", file, err))
+				return false
+			}
+			return !r.IsInterrupted()
+		}
+
 		if fileutil.FileExists(r.options.InputFile) {
 			// check if input mode is specified for special format handling
 			if format := r.getInputFormat(); format != nil {
-				finput, err := os.Open(r.options.InputFile)
-				if err != nil {
-					gologger.Error().Msgf("Could not open input file '%s': %s\n", r.options.InputFile, err)
-					return
-				}
-				defer finput.Close() //nolint:errcheck
-				if err := format.Parse(finput, func(item string) bool {
-					item = strings.TrimSpace(item)
-					if r.options.SkipDedupe || r.testAndSet(item) {
-						return trySend(item)
-					}
-					return !r.IsInterrupted()
-				}); err != nil {
-					gologger.Error().Msgf("Could not parse input file '%s': %s\n", r.options.InputFile, err)
+				if !streamFormatFile(r.options.InputFile, format) {
 					return
 				}
 			} else {
@@ -960,7 +976,14 @@ func (r *Runner) streamInput() (chan string, error) {
 			if err != nil {
 				gologger.Fatal().Msgf("No input provided: %s", err)
 			}
+			format := r.getInputFormat()
 			for _, file := range files {
+				if format != nil {
+					if !streamFormatFile(file, format) {
+						return
+					}
+					continue
+				}
 				for item, err := range inputFileLines(file) {
 					if err != nil {
 						r.setInputError(fmt.Errorf("could not read input file '%s': %w", file, err))
@@ -2598,6 +2621,11 @@ retry:
 		}
 	}
 
+	chainQueryAuth := r.chainQueryAuthParams(resp, queryAuthParams)
+	if len(queryAuthParams) > 0 {
+		requestDump = []byte(stripQueryAuthFromDump(string(requestDump), queryAuthParams))
+	}
+
 	if r.options.Debug || r.options.DebugRequests {
 		gologger.Info().Msgf("Dumped HTTP request for %s\n\n", fullURL)
 		gologger.Print().Msgf("%s", string(requestDump))
@@ -2713,12 +2741,13 @@ retry:
 		builder.WriteRune(']')
 	}
 
+	location := stripQueryAuth(resp.GetHeader("Location"), chainQueryAuth)
 	if scanopts.OutputLocation {
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
-			builder.WriteString(aurora.Magenta(resp.GetHeader("Location")).String())
+			builder.WriteString(aurora.Magenta(location).String())
 		} else {
-			builder.WriteString(resp.GetHeader("Location"))
+			builder.WriteString(location)
 		}
 		builder.WriteRune(']')
 	}
@@ -2780,7 +2809,14 @@ retry:
 			bodyPreview = httputilz.NormalizeSpaces(bodyPreview)
 		}
 		if len(bodyPreview) > r.options.ResponseBodyPreviewSize {
-			bodyPreview = bodyPreview[:r.options.ResponseBodyPreviewSize]
+			runes := 0
+			for i := range bodyPreview {
+				if runes == r.options.ResponseBodyPreviewSize {
+					bodyPreview = bodyPreview[:i]
+					break
+				}
+				runes++
+			}
 		}
 		bodyPreview = strings.TrimSpace(bodyPreview)
 		builder.WriteString(" [")
@@ -3026,11 +3062,12 @@ retry:
 		}
 	}
 
-	var finalURL string
+	var rawFinalURL, finalURL string
 	if resp.HasChain() {
 		// Populate finalURL with the last URL in the chain, but just print it out in CLI mode if OutputLocation is set.
 		// This way, we can still use the finalURL in JSON output.
-		finalURL = resp.GetChainLastURL()
+		rawFinalURL = resp.GetChainLastURL()
+		finalURL = stripQueryAuth(rawFinalURL, chainQueryAuth)
 		if scanopts.OutputLocation {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -3046,8 +3083,8 @@ retry:
 	var faviconData []byte
 	if scanopts.Favicon {
 		var err error
-		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, finalURL, true)
-		faviconURL = stripQueryAuth(faviconURL, queryAuthParams)
+		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, rawFinalURL, true)
+		faviconURL = stripQueryAuth(faviconURL, chainQueryAuth)
 		if err == nil {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -3060,6 +3097,8 @@ retry:
 			gologger.Warning().Msgf("could not calculate favicon hash for path %v : %s", faviconPath, err)
 		}
 	}
+
+	stripQueryAuthFromChain(resp.Chain, chainQueryAuth)
 
 	hashesMap := make(map[string]interface{})
 	if scanopts.Hashes != "" {
@@ -3329,7 +3368,7 @@ retry:
 		ChainStatusCodes: chainStatusCodes,
 		Chain:            chainItems,
 		StatusCode:       resp.StatusCode,
-		Location:         resp.GetHeader("Location"),
+		Location:         location,
 		ContentType:      resp.GetHeaderPart("Content-Type", ";"),
 		Title:            title,
 		Generator:        generator,
@@ -3823,17 +3862,24 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 	for _, p := range params {
 		encodedKey := urlutil.ParamEncode(p.Key)
 		encodedValue := urlutil.ParamEncode(p.Value)
+		decodedKey, errDecodedKey := url.QueryUnescape(p.Key)
+		if errDecodedKey != nil {
+			decodedKey = p.Key
+		}
+		decodedValue, errDecodedValue := url.QueryUnescape(p.Value)
+		if errDecodedValue != nil {
+			decodedValue = p.Value
+		}
 		for i := len(pairs) - 1; i >= 0; i-- {
 			key, value, _ := strings.Cut(pairs[i], "=")
 			if (key == p.Key || key == encodedKey) && (value == p.Value || value == encodedValue) {
 				pairs = append(pairs[:i], pairs[i+1:]...)
-				break
+				continue
 			}
 			k, errKey := url.QueryUnescape(key)
 			v, errValue := url.QueryUnescape(value)
-			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {
+			if errKey == nil && errValue == nil && (k == p.Key || k == decodedKey) && (v == p.Value || v == decodedValue) {
 				pairs = append(pairs[:i], pairs[i+1:]...)
-				break
 			}
 		}
 	}
@@ -3845,4 +3891,96 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 		out += "#" + fragment
 	}
 	return out
+}
+
+// chainQueryAuthParams collects query auth parameters from the initial request
+// and any redirect hops so final_url and Location do not expose secrets applied
+// to the initial target or a redirect destination.
+func (r *Runner) chainQueryAuthParams(resp *httpx.Response, initial []authx.KV) []authx.KV {
+	if r.authProvider == nil || resp == nil {
+		return initial
+	}
+	urls := resp.GetRequestURLs()
+	if len(urls) <= 1 {
+		return initial
+	}
+	seen := make(map[authx.KV]struct{}, len(initial))
+	params := make([]authx.KV, 0, len(initial))
+	addParams := func(kvs []authx.KV) {
+		for _, kv := range kvs {
+			if _, ok := seen[kv]; ok {
+				continue
+			}
+			seen[kv] = struct{}{}
+			params = append(params, kv)
+		}
+	}
+	addParams(initial)
+	for _, requestURL := range urls {
+		if requestURL == "" {
+			continue
+		}
+		parsed, err := url.Parse(requestURL)
+		if err != nil {
+			continue
+		}
+		for _, strategy := range r.authProvider.LookupURL(parsed) {
+			if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
+				addParams(qs.Data.Params)
+			}
+		}
+	}
+	return params
+}
+
+// stripQueryAuthFromChain removes query auth secrets from the chain copies
+// kept for stored responses and JSON output while keeping the wire requests.
+func stripQueryAuthFromChain(chain []pdhttputil.ChainItem, params []authx.KV) {
+	if len(params) == 0 {
+		return
+	}
+	for i := range chain {
+		chain[i].RequestURL = stripQueryAuth(chain[i].RequestURL, params)
+		chain[i].Location = stripQueryAuth(chain[i].Location, params)
+		chain[i].Request = []byte(stripQueryAuthFromDump(string(chain[i].Request), params))
+		chain[i].Response = []byte(stripQueryAuthFromDump(string(chain[i].Response), params))
+	}
+}
+
+// stripQueryAuthFromDump removes query auth secrets from a raw HTTP request
+// or response dump's request target and URL-bearing headers.
+func stripQueryAuthFromDump(dump string, params []authx.KV) string {
+	if dump == "" || len(params) == 0 {
+		return dump
+	}
+	sep := "\r\n"
+	headerEnd := strings.Index(dump, sep+sep)
+	if headerEnd == -1 {
+		sep = "\n"
+		headerEnd = strings.Index(dump, sep+sep)
+	}
+	if headerEnd == -1 {
+		headerEnd = len(dump)
+	}
+	header, rest := dump[:headerEnd], dump[headerEnd:]
+	lines := strings.Split(header, sep)
+	for i, line := range lines {
+		if i == 0 {
+			parts := strings.SplitN(line, " ", 3)
+			if len(parts) == 3 && !strings.HasPrefix(parts[0], "HTTP/") {
+				parts[1] = stripQueryAuth(parts[1], params)
+				lines[i] = strings.Join(parts, " ")
+			}
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "referer", "location", "content-location":
+			lines[i] = name + ":" + stripQueryAuth(value, params)
+		}
+	}
+	return strings.Join(lines, sep) + rest
 }
