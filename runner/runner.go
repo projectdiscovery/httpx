@@ -699,7 +699,16 @@ func (r *Runner) prepareInput() {
 		if err != nil {
 			gologger.Fatal().Msgf("No input provided: %s", err)
 		}
+		format := r.getInputFormat()
 		for _, file := range files {
+			if format != nil {
+				numTargetsFile, err := r.loadFromFormat(file, format)
+				if err != nil {
+					gologger.Fatal().Msgf("Could not parse input file '%s': %s\n", file, err)
+				}
+				numHosts += numTargetsFile
+				continue
+			}
 			finput, err := os.Open(file)
 			if err != nil {
 				gologger.Fatal().Msgf("Could not read input file '%s': %s\n", r.options.InputFile, err)
@@ -925,23 +934,30 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 		}
 
+		streamFormatFile := func(file string, format inputformats.Format) bool {
+			finput, err := os.Open(file)
+			if err != nil {
+				r.setInputError(fmt.Errorf("could not open input file '%s': %w", file, err))
+				return false
+			}
+			defer finput.Close() //nolint:errcheck
+			if err := format.Parse(finput, func(item string) bool {
+				item = strings.TrimSpace(item)
+				if r.options.SkipDedupe || r.testAndSet(item) {
+					return trySend(item)
+				}
+				return !r.IsInterrupted()
+			}); err != nil {
+				r.setInputError(fmt.Errorf("could not parse input file '%s': %w", file, err))
+				return false
+			}
+			return !r.IsInterrupted()
+		}
+
 		if fileutil.FileExists(r.options.InputFile) {
 			// check if input mode is specified for special format handling
 			if format := r.getInputFormat(); format != nil {
-				finput, err := os.Open(r.options.InputFile)
-				if err != nil {
-					gologger.Error().Msgf("Could not open input file '%s': %s\n", r.options.InputFile, err)
-					return
-				}
-				defer finput.Close() //nolint:errcheck
-				if err := format.Parse(finput, func(item string) bool {
-					item = strings.TrimSpace(item)
-					if r.options.SkipDedupe || r.testAndSet(item) {
-						return trySend(item)
-					}
-					return !r.IsInterrupted()
-				}); err != nil {
-					gologger.Error().Msgf("Could not parse input file '%s': %s\n", r.options.InputFile, err)
+				if !streamFormatFile(r.options.InputFile, format) {
 					return
 				}
 			} else {
@@ -960,7 +976,14 @@ func (r *Runner) streamInput() (chan string, error) {
 			if err != nil {
 				gologger.Fatal().Msgf("No input provided: %s", err)
 			}
+			format := r.getInputFormat()
 			for _, file := range files {
+				if format != nil {
+					if !streamFormatFile(file, format) {
+						return
+					}
+					continue
+				}
 				for item, err := range inputFileLines(file) {
 					if err != nil {
 						r.setInputError(fmt.Errorf("could not read input file '%s': %w", file, err))
