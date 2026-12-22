@@ -56,9 +56,12 @@ type HTTPX struct {
 	unsafeDialer     *fastdialer.Dialer
 
 	// ztlsProxyDialers caches dialers that reach targets through a proxy,
-	// used by ZTLSGrab so that the TLS grab follows the proxy of the request.
-	ztlsProxyMu      sync.Mutex
-	ztlsProxyDialers map[string]*fastdialer.Dialer
+	// used by ZTLSGrab and unsafe requests so they follow the request's proxy.
+	// unsafeProxyClients keeps one rawhttp client per proxy URL so pooled
+	// connections are never shared with direct requests or another proxy.
+	ztlsProxyMu        sync.Mutex
+	ztlsProxyDialers   map[string]*fastdialer.Dialer
+	unsafeProxyClients map[string]*rawhttp.Client
 }
 
 // New httpx instance
@@ -1052,14 +1055,21 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		}
 	}
 	opts := *rawhttp.DefaultOptions
-	opts.Timeout = h.Options.Timeout
-	if opts.SNI == "" {
-		opts.SNI = h.Options.SniName
+	if h.Options != nil {
+		opts.Timeout = h.Options.Timeout
+		if opts.SNI == "" {
+			opts.SNI = h.Options.SniName
+		}
 	}
 	callerFastDialer := opts.FastDialer
-	follow := h.Options.FollowRedirects || h.Options.FollowHostRedirects
-	hostOnly := h.Options.FollowHostRedirects
-	maxRedirects := h.Options.MaxRedirects
+	follow := opts.FollowRedirects || opts.FollowHostRedirects
+	hostOnly := opts.FollowHostRedirects
+	maxRedirects := opts.MaxRedirects
+	if h.Options != nil {
+		follow = h.Options.FollowRedirects || h.Options.FollowHostRedirects
+		hostOnly = h.Options.FollowHostRedirects
+		maxRedirects = h.Options.MaxRedirects
+	}
 	// Drive redirects hop-by-hop so each redirect goes through OnRedirect
 	// (e.g. rate limiting and context cancellation) instead of rawhttp
 	// sending redirect hops internally outside the limiter.
@@ -1077,26 +1087,63 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	// same way the default client reports it.
 	var lastResp *http.Response
 	for hops := 0; ; hops++ {
-		// The unsafe dialer carries the network policy, so a hop to a denied
-		// address fails instead of reaching it. Plain HTTP otherwise dials
-		// with net.DialTimeout, which checks nothing, so it uses the same
-		// dialer whenever the policy restricts anything. A caller that sets
-		// rawhttp.DefaultOptions.FastDialer brings its own dialer, and the
-		// host, address and port rules are then up to that dialer.
-		if callerFastDialer == nil && (isHTTPSURL(currentURL) || NetworkPolicyHasFilters(h.NetworkPolicy)) {
-			opts.FastDialer = h.getUnsafeDialer()
-		} else {
-			opts.FastDialer = callerFastDialer
-		}
 		// The dialer never sees the scheme, so the scheme lists of the policy
-		// are checked here for every hop.
+		// are checked here for every hop, including proxied hops.
 		if !schemeAllowed(h.NetworkPolicy, currentURL) {
 			if lastResp != nil {
 				return lastResp, nil
 			}
 			return nil, fmt.Errorf("network policy denies the scheme of %s", currentURL)
 		}
-		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+		var proxyURL *url.URL
+		if callerFastDialer == nil {
+			var hopParsed *url.URL
+			if parsed, parseErr := urlutil.ParseURL(currentURL, true); parseErr == nil && parsed.URL != nil {
+				hopParsed = parsed.URL
+			} else if stdParsed, stdErr := url.Parse(currentURL); stdErr == nil {
+				hopParsed = stdParsed
+			}
+			if hopParsed != nil {
+				hopReq := (&http.Request{URL: hopParsed}).WithContext(req.Context())
+				proxyURL, err = h.lookupProxyURL(hopReq)
+				if err != nil {
+					return nil, err
+				}
+				if proxyURL != nil && pinnedIP(hopReq) != "" {
+					if lastResp != nil && req.Context().Err() == nil {
+						gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, ErrPinnedThroughProxy)
+						return lastResp, nil
+					}
+					return nil, ErrPinnedThroughProxy
+				}
+			}
+		}
+		var resp *http.Response
+		if proxyURL != nil && callerFastDialer == nil {
+			proxyDialer, dialErr := h.proxyDialerForURL(proxyURL)
+			if dialErr != nil {
+				if lastResp != nil && req.Context().Err() == nil {
+					gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, dialErr)
+					return lastResp, nil
+				}
+				return nil, dialErr
+			}
+			opts.FastDialer = proxyDialer
+			resp, err = h.unsafeClientForProxy(proxyURL, proxyDialer).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+		} else {
+			// The unsafe dialer carries the network policy, so a hop to a denied
+			// address fails instead of reaching it. Plain HTTP otherwise dials
+			// with net.DialTimeout, which checks nothing, so it uses the same
+			// dialer whenever the policy restricts anything. A caller that sets
+			// rawhttp.DefaultOptions.FastDialer brings its own dialer, and the
+			// host, address and port rules are then up to that dialer.
+			if callerFastDialer == nil && (isHTTPSURL(currentURL) || NetworkPolicyHasFilters(h.NetworkPolicy)) {
+				opts.FastDialer = h.getUnsafeDialer()
+			} else {
+				opts.FastDialer = callerFastDialer
+			}
+			resp, err = rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+		}
 		if err != nil {
 			if lastResp != nil && req.Context().Err() == nil {
 				gologger.Debug().Msgf("Could not follow redirect to %s: %s\n", currentURL, err)
