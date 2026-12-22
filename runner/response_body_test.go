@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 )
@@ -83,4 +84,32 @@ func TestResponseBodyInStdout(t *testing.T) {
 		require.Len(t, results, 1)
 		require.Empty(t, results[0].ResponseBody)
 	})
+}
+
+func TestBodyPreviewTruncatesByRunes(t *testing.T) {
+	tests := []struct {
+		name  string
+		body  string
+		limit int
+		strip string
+		want  string
+	}{
+		{name: "cjk plain", body: "\u65e5\u672c\u8a9e\u30c6\u30b9\u30c8", limit: 4, want: "\u65e5\u672c\u8a9e\u30c6"},
+		{name: "cjk html stripped", body: "<p>\u65e5\u672c\u8a9e\u30c6\u30b9\u30c8</p>", limit: 4, strip: "html", want: "\u65e5\u672c\u8a9e\u30c6"},
+		{name: "cjk shorter than limit", body: "\u65e5", limit: 2, want: "\u65e5"},
+		{name: "emoji", body: "\U0001f600\U0001f389\U0001f680", limit: 2, want: "\U0001f600\U0001f389"},
+		{name: "ascii", body: "abcdef", limit: 4, want: "abcd"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			results := scanBody(t, tc.body, func(options *Options) {
+				options.ResponseBodyPreviewSize = tc.limit
+				options.StripFilter = tc.strip
+			})
+			require.Len(t, results, 1)
+			require.Equal(t, tc.want, results[0].BodyPreview)
+			require.True(t, utf8.ValidString(results[0].BodyPreview))
+		})
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/rawhttp"
 	"golang.org/x/net/proxy"
 )
 
@@ -32,7 +33,8 @@ func (d funcDialer) DialContext(ctx context.Context, network, address string) (n
 	return d.dial(ctx, network, address)
 }
 
-// Close closes the shared dialer and any cached proxy dialers created for ZTLSGrab.
+// Close closes the shared dialer and any cached proxy dialers/clients created
+// for ZTLSGrab and unsafe proxy requests.
 func (h *HTTPX) Close() {
 	if h.Dialer != nil {
 		h.Dialer.Close()
@@ -43,6 +45,7 @@ func (h *HTTPX) Close() {
 	h.ztlsProxyMu.Lock()
 	dialers := h.ztlsProxyDialers
 	h.ztlsProxyDialers = nil
+	h.unsafeProxyClients = nil
 	h.ztlsProxyMu.Unlock()
 	for _, d := range dialers {
 		if d != nil {
@@ -60,7 +63,12 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 	if err != nil || proxyURL == nil {
 		return h.Dialer, err
 	}
+	return h.proxyDialerForURL(proxyURL)
+}
 
+// proxyDialerForURL returns a cached fastdialer.Dialer configured to route
+// connections through proxyURL.
+func (h *HTTPX) proxyDialerForURL(proxyURL *url.URL) (*fastdialer.Dialer, error) {
 	key := proxyURL.String()
 	h.ztlsProxyMu.Lock()
 	defer h.ztlsProxyMu.Unlock()
@@ -68,32 +76,20 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 		return d, nil
 	}
 
-	var forward proxy.Dialer = proxy.Direct
-	var proxyDial func(ctx context.Context, network, address string) (net.Conn, error)
-	if h.Dialer != nil {
-		proxyDial = h.Dialer.Dial
-		forward = funcDialer{dial: h.Dialer.Dial}
+	pd, err := h.newProxyDialer(proxyURL)
+	if err != nil {
+		return nil, err
 	}
 
-	var pd proxy.Dialer
-	switch strings.ToLower(proxyURL.Scheme) {
-	case "socks5", "socks5h":
-		pd, err = proxy.FromURL(proxyURL, forward)
-		if err != nil {
-			return nil, err
+	var opts fastdialer.Options
+	if h.Options != nil {
+		opts = newFastdialerOptions(h.Options)
+		if h.Options.Timeout > 0 {
+			opts.DialerTimeout = h.Options.Timeout
 		}
-	case "http", "https":
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
-	case "":
-		if proxyURL.Host == "" {
-			return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
-		}
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+	} else {
+		opts = fastdialer.DefaultOptions
 	}
-
-	opts := newFastdialerOptions(h.Options)
 	opts.WithDialerHistory = false
 	opts.ProxyDialer = &pd
 	d, err := fastdialer.NewDialer(opts)
@@ -105,6 +101,23 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 	}
 	h.ztlsProxyDialers[key] = d
 	return d, nil
+}
+
+// unsafeClientForProxy returns a cached rawhttp.Client dedicated to proxyURL so
+// pooled connections are never mixed with direct requests or other proxies.
+func (h *HTTPX) unsafeClientForProxy(proxyURL *url.URL, dialer *fastdialer.Dialer) *rawhttp.Client {
+	key := proxyURL.String()
+	h.ztlsProxyMu.Lock()
+	defer h.ztlsProxyMu.Unlock()
+	if c, ok := h.unsafeProxyClients[key]; ok {
+		return c
+	}
+	c := rawhttp.NewClient(&rawhttp.Options{FastDialer: dialer})
+	if h.unsafeProxyClients == nil {
+		h.unsafeProxyClients = map[string]*rawhttp.Client{}
+	}
+	h.unsafeProxyClients[key] = c
+	return c
 }
 
 // proxyTLSConfig clones the HTTP transport's base TLS config for HTTPS proxy
@@ -121,27 +134,78 @@ func (h *HTTPX) proxyTLSConfig() *tls.Config {
 	return insecureProbeTLSConfig.Clone()
 }
 
+// newProxyDialer builds a proxy dialer for proxyURL, routing the connection
+// to the proxy itself through h.Dialer when available.
+func (h *HTTPX) newProxyDialer(proxyURL *url.URL) (proxy.Dialer, error) {
+	if proxyURL == nil || proxyURL.Hostname() == "" {
+		return nil, fmt.Errorf("proxy URL is missing host")
+	}
+	var forward proxy.Dialer = proxy.Direct
+	var proxyDial func(ctx context.Context, network, address string) (net.Conn, error)
+	dialer := h.Dialer
+	if dialer == nil && NetworkPolicyHasFilters(h.NetworkPolicy) {
+		dialer = h.getUnsafeDialer()
+		if dialer == nil {
+			return nil, fmt.Errorf("could not create network policy dialer")
+		}
+	}
+	if dialer != nil {
+		proxyDial = dialer.Dial
+		forward = funcDialer{dial: dialer.Dial}
+	}
+
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "socks5", "socks5h":
+		return proxy.FromURL(proxyURL, forward)
+	case "http", "https", "":
+		return &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}, nil
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+	}
+}
+
 // proxyForTLSGrab returns the proxy that the HTTP transport uses for the
 // request of r, or nil when the request goes directly to the target.
 func (h *HTTPX) proxyForTLSGrab(r *http.Response) (*url.URL, error) {
-	if r.Request == nil || r.Request.URL == nil {
+	if r == nil {
+		return nil, nil
+	}
+	return h.proxyForRequest(r.Request)
+}
+
+// proxyForRequest returns the configured or environment proxy URL for req, or
+// nil when req should connect directly (for example when pinned to an IP or
+// matched by NO_PROXY).
+func (h *HTTPX) proxyForRequest(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
 		return nil, nil
 	}
 	// A host pinned to an ip is never reached through a proxy.
-	if pinnedIP(r.Request) != "" {
+	if pinnedIP(req) != "" {
 		return nil, nil
 	}
-	proxyStr := h.Options.Proxy
-	if proxyStr == "" {
-		proxyStr = h.Options.HTTPProxy
+	return h.lookupProxyURL(req)
+}
+
+// lookupProxyURL returns the configured or environment proxy URL for req
+// without checking whether req's host is pinned to an IP.
+func (h *HTTPX) lookupProxyURL(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
+		return nil, nil
 	}
-	if proxyStr == "" {
-		proxyStr = h.Options.SocksProxy
+	if h.Options != nil {
+		proxyStr := h.Options.Proxy
+		if proxyStr == "" {
+			proxyStr = h.Options.HTTPProxy
+		}
+		if proxyStr == "" {
+			proxyStr = h.Options.SocksProxy
+		}
+		if proxyStr != "" {
+			return url.Parse(proxyStr)
+		}
 	}
-	if proxyStr != "" {
-		return url.Parse(proxyStr)
-	}
-	return http.ProxyFromEnvironment(r.Request)
+	return http.ProxyFromEnvironment(req)
 }
 
 // httpConnectDialer dials targets through an HTTP or HTTPS proxy with CONNECT.
@@ -152,11 +216,32 @@ type httpConnectDialer struct {
 	maxHeaderBytes int64
 }
 
+// proxyConnectError reports a non-200 CONNECT response from the proxy.
+type proxyConnectError struct {
+	statusCode int
+	status     string
+}
+
+func (e *proxyConnectError) Error() string {
+	return "proxy CONNECT failed: " + e.status
+}
+
+// proxyAuthorization returns the Proxy-Authorization header value for
+// proxyURL, or "" when the proxy URL carries no credentials.
+func proxyAuthorization(proxyURL *url.URL) string {
+	if proxyURL == nil || proxyURL.User == nil {
+		return ""
+	}
+	password, _ := proxyURL.User.Password()
+	auth := proxyURL.User.Username() + ":" + password
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(auth))
+}
+
 func (d *httpConnectDialer) Dial(network, address string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address)
 }
 
-func (d *httpConnectDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+func (d *httpConnectDialer) dialProxy(ctx context.Context) (net.Conn, error) {
 	proxyAddress := d.proxyURL.Host
 	if _, _, err := net.SplitHostPort(proxyAddress); err != nil {
 		port := "80"
@@ -194,6 +279,14 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		}
 		conn = tlsConn
 	}
+	return conn, nil
+}
+
+func (d *httpConnectDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := d.dialProxy(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	connectReq := &http.Request{
 		Method: http.MethodConnect,
@@ -201,10 +294,8 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 		Host:   address,
 		Header: make(http.Header),
 	}
-	if d.proxyURL.User != nil {
-		password, _ := d.proxyURL.User.Password()
-		auth := d.proxyURL.User.Username() + ":" + password
-		connectReq.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth)))
+	if auth := proxyAuthorization(d.proxyURL); auth != "" {
+		connectReq.Header.Set("Proxy-Authorization", auth)
 	}
 	if err := connectReq.Write(conn); err != nil {
 		_ = conn.Close()
@@ -225,7 +316,7 @@ func (d *httpConnectDialer) DialContext(ctx context.Context, network, address st
 	// tunnel bytes or consume bytes already read after the headers.
 	if resp.StatusCode != http.StatusOK {
 		_ = conn.Close()
-		return nil, fmt.Errorf("proxy CONNECT failed: %s", resp.Status)
+		return nil, &proxyConnectError{statusCode: resp.StatusCode, status: resp.Status}
 	}
 	_ = conn.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {
