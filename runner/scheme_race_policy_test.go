@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -456,4 +457,30 @@ func TestPolicySchemeListsAreEnforced(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A policy switch sends the attempt to the other scheme's default port, so the
+// failure budget has to follow it: a host listed on both :80 and :443 is one
+// endpoint, and a failure counted on :443 must skip the attempt rather than be
+// checked against the port the input named.
+func TestPolicySwitchCountsTheSwitchedPort(t *testing.T) {
+	httpsOnly, err := networkpolicy.New(networkpolicy.Options{AllowSchemeList: []string{"https"}})
+	require.NoError(t, err)
+	r, err := New(&Options{HostMaxErrors: 1, Timeout: 2, Networkpolicy: httpsOnly})
+	require.NoError(t, err)
+	defer r.Close()
+
+	// The endpoint the switch reaches is already known to be unresponsive. The
+	// key is the one the runner builds for it: the host with the port it will be
+	// probed on, then the custom ip.
+	switched, err := urlutil.ParseURL("https://pinned.test:443", false)
+	require.NoError(t, err)
+	require.NoError(t, r.HostErrorsCache.Set(pinnedKey(net.JoinHostPort(switched.Host, switched.Port()), ""), 1))
+
+	// A bare host, so the scheme is the policy's to pick and it moves to https
+	// on 443.
+	target := httpx.Target{Host: "pinned.test:80"}
+	res := r.analyze(r.hp, httpx.HTTPorHTTPS, target, http.MethodGet, targetLine{Target: target.Host}, &r.scanopts)
+	require.ErrorContains(t, res.Err, "previously unresponsive",
+		"the budget of :443, the port the switch tries, decides whether this attempt is sent")
 }

@@ -2931,6 +2931,17 @@ retry:
 			protocol, URL.Scheme = chosen, chosen
 			if switchedPort != URL.Port() {
 				URL.UpdatePort(switchedPort)
+				// The endpoint moved with the scheme, so the budget that counts is
+				// the switched port's. Counting under the port the input named
+				// gives a host listed on both :80 and :443 a second budget for the
+				// one endpoint it is probed on, and skips the attempt on a budget
+				// that was never spent.
+				hostPort = pinnedKey(net.JoinHostPort(URL.Host, URL.Port()), target.CustomIP)
+				if r.options.HostMaxErrors >= 0 && r.HostErrorsCache.Has(hostPort) {
+					if numberOfErrors, err := r.HostErrorsCache.GetIFPresent(hostPort); err == nil && numberOfErrors >= r.options.HostMaxErrors {
+						return Result{URL: target.Host, Err: errors.New("skipping as previously unresponsive")}
+					}
+				}
 			}
 			// The other scheme is the one the policy denies, so the sequential
 			// fallback must not send it: it would replay a request that changes
