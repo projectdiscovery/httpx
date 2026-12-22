@@ -1498,8 +1498,9 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				if !matchResponseTime(operator, respTimeTaken, value) {
+				// a failed probe has no response time and matches nothing
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err != nil || !matchResponseTime(operator, respTimeTaken, value) {
 					continue
 				}
 			}
