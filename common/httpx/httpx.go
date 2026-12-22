@@ -1757,7 +1757,7 @@ func isSameHostOrSubdomain(child, parent string) bool {
 func (httpx *HTTPX) Sanitize(respStr string, trimLine, normalizeSpaces bool) string {
 	respStr = httpx.htmlPolicy.Sanitize(respStr)
 	if trimLine {
-		respStr = strings.ReplaceAll(respStr, "\n", "")
+		respStr = strings.ReplaceAll(respStr, "\n", " ")
 	}
 	if normalizeSpaces {
 		respStr = httputilz.NormalizeSpaces(respStr)
