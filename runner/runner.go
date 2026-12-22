@@ -3030,7 +3030,7 @@ retry:
 	if resp.HasChain() {
 		// Populate finalURL with the last URL in the chain, but just print it out in CLI mode if OutputLocation is set.
 		// This way, we can still use the finalURL in JSON output.
-		finalURL = resp.GetChainLastURL()
+		finalURL = stripQueryAuth(resp.GetChainLastURL(), r.chainQueryAuthParams(resp, queryAuthParams))
 		if scanopts.OutputLocation {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -3827,13 +3827,12 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 			key, value, _ := strings.Cut(pairs[i], "=")
 			if (key == p.Key || key == encodedKey) && (value == p.Value || value == encodedValue) {
 				pairs = append(pairs[:i], pairs[i+1:]...)
-				break
+				continue
 			}
 			k, errKey := url.QueryUnescape(key)
 			v, errValue := url.QueryUnescape(value)
 			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {
 				pairs = append(pairs[:i], pairs[i+1:]...)
-				break
 			}
 		}
 	}
@@ -3845,4 +3844,40 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 		out += "#" + fragment
 	}
 	return out
+}
+
+// chainQueryAuthParams collects query auth parameters from the initial request
+// and any redirect hops in resp.Chain so final_url does not expose secrets
+// applied to the initial target or a redirect destination.
+func (r *Runner) chainQueryAuthParams(resp *httpx.Response, initial []authx.KV) []authx.KV {
+	if r.authProvider == nil {
+		return initial
+	}
+	seen := make(map[authx.KV]struct{}, len(initial))
+	params := make([]authx.KV, 0, len(initial))
+	addParams := func(kvs []authx.KV) {
+		for _, kv := range kvs {
+			if _, ok := seen[kv]; ok {
+				continue
+			}
+			seen[kv] = struct{}{}
+			params = append(params, kv)
+		}
+	}
+	addParams(initial)
+	for _, item := range resp.Chain {
+		if item.RequestURL == "" {
+			continue
+		}
+		parsed, err := url.Parse(item.RequestURL)
+		if err != nil {
+			continue
+		}
+		for _, strategy := range r.authProvider.LookupURL(parsed) {
+			if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
+				addParams(qs.Data.Params)
+			}
+		}
+	}
+	return params
 }
