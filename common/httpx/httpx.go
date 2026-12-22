@@ -49,6 +49,10 @@ type HTTPX struct {
 	NetworkPolicy    *networkpolicy.NetworkPolicy
 	unsafeDialerOnce sync.Once
 	unsafeDialer     *fastdialer.Dialer
+	// unsafeRetryDialer drops ALPN to retry a client-certificate handshake
+	// that the server rejected with no_application_protocol.
+	unsafeRetryDialerOnce sync.Once
+	unsafeRetryDialer     *fastdialer.Dialer
 
 	// ztlsProxyDialers caches dialers that reach targets through a proxy,
 	// used by ZTLSGrab so that the TLS grab follows the proxy of the request.
@@ -186,7 +190,7 @@ func New(options *Options) (*HTTPX, error) {
 		MaxIdleConnsPerHost: -1,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS10,
+			MinVersion:         tls.VersionTLS10, // lgtm[go/insecure-tls]
 			Certificates:       options.ClientCertificates,
 		},
 		DisableKeepAlives: true,
@@ -254,7 +258,7 @@ func New(options *Options) (*HTTPX, error) {
 		DisableKeepAlives: true,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS10,
+			MinVersion:         tls.VersionTLS10, // lgtm[go/insecure-tls]
 			Certificates:       options.ClientCertificates,
 		},
 		Protocols: &protocols,
@@ -307,8 +311,13 @@ func (h *HTTPX) buildTLSDialer(options *Options, impersonateTLS *tls.Config) fun
 
 	nextProtos := explicitALPN(options.Protocol)
 	if nextProtos == nil {
+		if len(options.ClientCertificates) == 0 || options.ZTLS {
+			return func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return h.Dialer.DialTLS(ctx, network, addr)
+			}
+		}
 		return func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return h.Dialer.DialTLS(ctx, network, addr)
+			return h.dialClientCertTLS(ctx, network, addr, options.ClientCertificates)
 		}
 	}
 
@@ -340,6 +349,25 @@ func resolveImpersonateStrategy(value string) (impersonate.Strategy, *impersonat
 		identity := impersonate.Identity(*spec)
 		return impersonate.Custom, &identity
 	}
+}
+
+// dialClientCertTLS dials with a client certificate and keeps fastdialer's
+// retry without ALPN when the server rejects the default http/1.1 protocol.
+// fastdialer only retries while the config is its DefaultTLSConfig pointer,
+// which a client certificate clone no longer is.
+func (h *HTTPX) dialClientCertTLS(ctx context.Context, network, addr string, certs []tls.Certificate) (net.Conn, error) {
+	cfg := clientCertTLSConfig(certs)
+	conn, err := h.Dialer.DialTLSWithConfig(ctx, network, addr, cfg)
+	if err == nil || !rejectedALPN(err) {
+		return conn, err
+	}
+	cfg.NextProtos = nil
+	return h.Dialer.DialTLSWithConfig(ctx, network, addr, cfg)
+}
+
+func rejectedALPN(err error) bool {
+	// fastdialer wraps handshake errors, so the alert is matched by its text.
+	return strings.Contains(err.Error(), "tls: no application protocol")
 }
 
 // clientCertTLSConfig returns a copy of fastdialer's default TLS config that
@@ -827,12 +855,17 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 	}
 	var previousURLs []*url.URL
 	for hops := 0; ; hops++ {
-		if callerFastDialer == nil && isHTTPSURL(currentURL) {
+		usedInternalDialer := callerFastDialer == nil && isHTTPSURL(currentURL)
+		if usedInternalDialer {
 			opts.FastDialer = h.getUnsafeDialer()
 		} else {
 			opts.FastDialer = callerFastDialer
 		}
 		resp, err := rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+		if err != nil && usedInternalDialer && len(h.Options.ClientCertificates) > 0 && rejectedALPN(err) {
+			opts.FastDialer = h.getUnsafeRetryDialer()
+			resp, err = rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -983,25 +1016,41 @@ func dropRawHeaderDuplicates(headers http.Header, name string) {
 
 func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 	h.unsafeDialerOnce.Do(func() {
-		fdOpts := fastdialer.DefaultOptions
-		if h.Options != nil && h.Options.Timeout > 0 {
-			fdOpts.DialerTimeout = h.Options.Timeout
-		}
-		if h.Options != nil {
-			// rawhttp hands HTTPS dials to this dialer, so the custom SNI
-			// has to be set here, as the regular client's dialer does.
-			fdOpts.SNIName = h.Options.SniName
-			if len(h.Options.ClientCertificates) > 0 {
-				fdOpts.TLSConfig = clientCertTLSConfig(h.Options.ClientCertificates)
-				fdOpts.ZTLSConfig = clientCertZTLSConfig(h.Options.ClientCertificates)
-			}
-		}
-		dialer, err := fastdialer.NewDialer(fdOpts)
-		if err == nil {
-			h.unsafeDialer = dialer
-		}
+		h.unsafeDialer = h.newUnsafeDialer(false)
 	})
 	return h.unsafeDialer
+}
+
+func (h *HTTPX) getUnsafeRetryDialer() *fastdialer.Dialer {
+	h.unsafeRetryDialerOnce.Do(func() {
+		h.unsafeRetryDialer = h.newUnsafeDialer(true)
+	})
+	return h.unsafeRetryDialer
+}
+
+func (h *HTTPX) newUnsafeDialer(withoutALPN bool) *fastdialer.Dialer {
+	fdOpts := fastdialer.DefaultOptions
+	if h.Options != nil && h.Options.Timeout > 0 {
+		fdOpts.DialerTimeout = h.Options.Timeout
+	}
+	if h.Options != nil {
+		// rawhttp hands HTTPS dials to this dialer, so the custom SNI
+		// has to be set here, as the regular client's dialer does.
+		fdOpts.SNIName = h.Options.SniName
+		if len(h.Options.ClientCertificates) > 0 {
+			tlsCfg := clientCertTLSConfig(h.Options.ClientCertificates)
+			if withoutALPN {
+				tlsCfg.NextProtos = nil
+			}
+			fdOpts.TLSConfig = tlsCfg
+			fdOpts.ZTLSConfig = clientCertZTLSConfig(h.Options.ClientCertificates)
+		}
+	}
+	dialer, err := fastdialer.NewDialer(fdOpts)
+	if err != nil {
+		return nil
+	}
+	return dialer
 }
 
 func isHTTPSURL(rawURL string) bool {

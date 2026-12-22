@@ -36,13 +36,13 @@ func newTestClientCert(t *testing.T) tls.Certificate {
 }
 
 // newMTLSServer answers only clients that present a certificate.
-func newMTLSServer(t *testing.T, http2 bool) *httptest.Server {
+func newMTLSServer(t *testing.T, http2 bool, nextProtos ...string) *httptest.Server {
 	t.Helper()
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(r.TLS.PeerCertificates[0].Subject.CommonName))
 	}))
 	server.EnableHTTP2 = http2
-	server.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	server.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert, NextProtos: nextProtos}
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	return server
@@ -51,6 +51,7 @@ func newMTLSServer(t *testing.T, http2 bool) *httptest.Server {
 func TestClientCertificate(t *testing.T) {
 	http1Server := newMTLSServer(t, false)
 	http2Server := newMTLSServer(t, true)
+	alpnServer := newMTLSServer(t, false, "dot")
 	cert := newTestClientCert(t)
 
 	tests := []struct {
@@ -59,7 +60,9 @@ func TestClientCertificate(t *testing.T) {
 		set    func(*Options)
 	}{
 		{name: "default", server: http1Server, set: func(*Options) {}},
+		{name: "default rejected alpn", server: alpnServer, set: func(*Options) {}},
 		{name: "unsafe", server: http1Server, set: func(o *Options) { o.Unsafe = true }},
+		{name: "unsafe rejected alpn", server: alpnServer, set: func(o *Options) { o.Unsafe = true }},
 		{name: "http2 fallback", server: http2Server, set: func(*Options) {}},
 		{name: "explicit alpn", server: http1Server, set: func(o *Options) { o.Protocol = HTTP11 }},
 		{name: "ztls", server: http1Server, set: func(o *Options) { o.ZTLS = true }},
