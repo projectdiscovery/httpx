@@ -1511,8 +1511,8 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				if matchResponseTime(operator, respTimeTaken, value) {
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err == nil && matchResponseTime(operator, respTimeTaken, value) {
 					continue
 				}
 			}
