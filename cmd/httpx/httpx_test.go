@@ -50,3 +50,36 @@ func TestDashboardUploadWithoutCredentials(t *testing.T) {
 	require.NotContains(t, string(output), "UI Dashboard is disabled")
 	require.Contains(t, string(output), "To view results in UI dashboard")
 }
+
+// -stream -im burp must exit non-zero when the input file cannot be parsed,
+// even when -silent suppresses non-fatal log lines.
+func TestStreamInputModeParseErrorExitsNonZero(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "httpx")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	build := exec.Command("go", "build", "-o", binary, ".")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	badXML := filepath.Join(t.TempDir(), "input.xml")
+	require.NoError(t, os.WriteFile(badXML, []byte("this is not xml\n"), 0o600))
+
+	home := t.TempDir()
+	cmd := exec.Command(binary, "-stream", "-im", "burp", "-l", badXML, "-silent")
+	cmd.Env = []string{
+		"HOME=" + home,
+		"USERPROFILE=" + home,
+		"APPDATA=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+	}
+	if runtime.GOOS == "windows" {
+		cmd.Env = append(cmd.Env, "SystemRoot="+os.Getenv("SystemRoot"))
+	}
+
+	output, err = cmd.CombinedOutput()
+	require.Error(t, err, string(output))
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.NotEqual(t, 0, exitErr.ExitCode())
+}
