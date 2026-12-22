@@ -2713,12 +2713,14 @@ retry:
 		builder.WriteRune(']')
 	}
 
+	chainQueryAuth := r.chainQueryAuthParams(resp, queryAuthParams)
+	location := stripQueryAuth(resp.GetHeader("Location"), chainQueryAuth)
 	if scanopts.OutputLocation {
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
-			builder.WriteString(aurora.Magenta(resp.GetHeader("Location")).String())
+			builder.WriteString(aurora.Magenta(location).String())
 		} else {
-			builder.WriteString(resp.GetHeader("Location"))
+			builder.WriteString(location)
 		}
 		builder.WriteRune(']')
 	}
@@ -3026,11 +3028,12 @@ retry:
 		}
 	}
 
-	var finalURL string
+	var rawFinalURL, finalURL string
 	if resp.HasChain() {
 		// Populate finalURL with the last URL in the chain, but just print it out in CLI mode if OutputLocation is set.
 		// This way, we can still use the finalURL in JSON output.
-		finalURL = stripQueryAuth(resp.GetChainLastURL(), r.chainQueryAuthParams(resp, queryAuthParams))
+		rawFinalURL = resp.GetChainLastURL()
+		finalURL = stripQueryAuth(rawFinalURL, chainQueryAuth)
 		if scanopts.OutputLocation {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -3046,8 +3049,8 @@ retry:
 	var faviconData []byte
 	if scanopts.Favicon {
 		var err error
-		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, finalURL, true)
-		faviconURL = stripQueryAuth(faviconURL, queryAuthParams)
+		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, rawFinalURL, true)
+		faviconURL = stripQueryAuth(faviconURL, chainQueryAuth)
 		if err == nil {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -3329,7 +3332,7 @@ retry:
 		ChainStatusCodes: chainStatusCodes,
 		Chain:            chainItems,
 		StatusCode:       resp.StatusCode,
-		Location:         resp.GetHeader("Location"),
+		Location:         location,
 		ContentType:      resp.GetHeaderPart("Content-Type", ";"),
 		Title:            title,
 		Generator:        generator,

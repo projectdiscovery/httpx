@@ -349,4 +349,118 @@ static:
 		require.Equal(t, srv.URL+"/done?keep=1", results[0].FinalURL)
 		require.NotContains(t, results[0].str, "DUP-SECRET")
 	})
+
+	t.Run("strips echoed query auth from Location header output", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/next?"+r.URL.RawQuery, http.StatusFound)
+		}))
+		defer srv.Close()
+
+		host := strings.TrimPrefix(srv.URL, "http://")
+		secrets := filepath.Join(t.TempDir(), "secrets.yaml")
+		require.NoError(t, os.WriteFile(secrets, []byte(fmt.Sprintf(`id: test
+info:
+  name: test
+static:
+  - type: Query
+    domains:
+      - %s
+    params:
+      - key: api_key
+        value: LOC-SECRET
+`, host)), 0o600))
+
+		var results []Result
+		options := &Options{
+			Methods:         "GET",
+			InputTargetHost: goflags.StringSlice{srv.URL + "/start?keep=1"},
+			SecretFile:      secrets,
+			Location:        true,
+			NoColor:         true,
+			Threads:         1,
+			Timeout:         5,
+			OnResult:        func(r Result) { results = append(results, r) },
+		}
+		require.NoError(t, options.ValidateOptions())
+		r, err := New(options)
+		require.NoError(t, err)
+		r.RunEnumeration()
+		r.Close()
+
+		require.Len(t, results, 1)
+		require.NoError(t, results[0].Err)
+		require.Equal(t, "/next?keep=1", results[0].Location)
+		require.NotContains(t, results[0].str, "LOC-SECRET")
+	})
+
+	t.Run("keeps raw final URL for favicon fetch while stripping FaviconURL", func(t *testing.T) {
+		var mu sync.Mutex
+		var faviconQueries []string
+		dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("token") != "DEST-FAV-SECRET" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			faviconQueries = append(faviconQueries, r.URL.RawQuery)
+			callNum := len(faviconQueries)
+			mu.Unlock()
+			if callNum == 1 {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<link rel="icon" href="#icon">`))
+				return
+			}
+			w.Header().Set("Content-Type", "image/gif")
+			_, _ = w.Write([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00;"))
+		}))
+		defer dst.Close()
+
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, dst.URL+"/page?keep=1", http.StatusFound)
+		}))
+		defer src.Close()
+
+		dstHost := strings.TrimPrefix(dst.URL, "http://")
+		secrets := filepath.Join(t.TempDir(), "secrets.yaml")
+		require.NoError(t, os.WriteFile(secrets, []byte(fmt.Sprintf(`id: test
+info:
+  name: test
+static:
+  - type: Query
+    domains:
+      - %s
+    params:
+      - key: token
+        value: DEST-FAV-SECRET
+`, dstHost)), 0o600))
+
+		var results []Result
+		options := &Options{
+			Methods:         "GET",
+			InputTargetHost: goflags.StringSlice{src.URL + "/start"},
+			SecretFile:      secrets,
+			FollowRedirects: true,
+			Favicon:         true,
+			NoColor:         true,
+			Threads:         1,
+			Timeout:         5,
+			OnResult:        func(r Result) { results = append(results, r) },
+		}
+		require.NoError(t, options.ValidateOptions())
+		r, err := New(options)
+		require.NoError(t, err)
+		r.RunEnumeration()
+		r.Close()
+
+		require.Len(t, results, 1)
+		require.NoError(t, results[0].Err)
+		mu.Lock()
+		nCalls := len(faviconQueries)
+		mu.Unlock()
+		require.GreaterOrEqual(t, nCalls, 2, "expected authenticated page and fragment-only favicon fetches")
+		require.NotEmpty(t, results[0].FavIconMMH3)
+		require.Equal(t, dst.URL+"/page?keep=1", results[0].FinalURL)
+		require.NotContains(t, results[0].FaviconURL, "DEST-FAV-SECRET")
+		require.Contains(t, results[0].FaviconURL, "keep=1")
+	})
 }
