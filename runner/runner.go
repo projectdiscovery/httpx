@@ -1521,28 +1521,10 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				switch operator {
-				// take negation of >= and >
-				case greaterThanEq, greaterThan:
-					if respTimeTaken < value {
-						continue
-					}
-				// take negation of <= and <
-				case lessThanEq, lessThan:
-					if respTimeTaken > value {
-						continue
-					}
-				// take negation of =
-				case equal:
-					if respTimeTaken != value {
-						continue
-					}
-				// take negation of !=
-				case notEq:
-					if respTimeTaken == value {
-						continue
-					}
+				// a failed probe has no response time and matches nothing
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err != nil || !matchResponseTime(operator, respTimeTaken, value) {
+					continue
 				}
 			}
 
@@ -1552,32 +1534,9 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				switch operator {
-				case greaterThanEq:
-					if respTimeTaken >= value {
-						continue
-					}
-				case lessThanEq:
-					if respTimeTaken <= value {
-						continue
-					}
-				case equal:
-					if respTimeTaken == value {
-						continue
-					}
-				case lessThan:
-					if respTimeTaken < value {
-						continue
-					}
-				case greaterThan:
-					if respTimeTaken > value {
-						continue
-					}
-				case notEq:
-					if respTimeTaken != value {
-						continue
-					}
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err == nil && matchResponseTime(operator, respTimeTaken, value) {
+					continue
 				}
 			}
 
