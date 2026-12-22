@@ -52,3 +52,23 @@ func (f FilterOperator) Parse(flagValue string) (string, time.Duration, error) {
 	}
 	return operator, value, nil
 }
+
+// matchResponseTime reports whether actual satisfies operator and value.
+func matchResponseTime(operator string, actual, value time.Duration) bool {
+	switch operator {
+	case greaterThanEq:
+		return actual >= value
+	case greaterThan:
+		return actual > value
+	case lessThanEq:
+		return actual <= value
+	case lessThan:
+		return actual < value
+	case equal:
+		return actual == value
+	case notEq:
+		return actual != value
+	default:
+		return false
+	}
+}
