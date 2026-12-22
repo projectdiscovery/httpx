@@ -2780,7 +2780,14 @@ retry:
 			bodyPreview = httputilz.NormalizeSpaces(bodyPreview)
 		}
 		if len(bodyPreview) > r.options.ResponseBodyPreviewSize {
-			bodyPreview = bodyPreview[:r.options.ResponseBodyPreviewSize]
+			runes := 0
+			for i := range bodyPreview {
+				if runes == r.options.ResponseBodyPreviewSize {
+					bodyPreview = bodyPreview[:i]
+					break
+				}
+				runes++
+			}
 		}
 		bodyPreview = strings.TrimSpace(bodyPreview)
 		builder.WriteString(" [")
