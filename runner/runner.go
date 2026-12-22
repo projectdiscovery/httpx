@@ -2767,6 +2767,8 @@ retry:
 			bodyPreview = strings.ReplaceAll(bodyPreview, "\n", "\\n")
 			bodyPreview = httputilz.NormalizeSpaces(bodyPreview)
 		}
+		// trim before truncating, so leading space does not use up the limit
+		bodyPreview = strings.TrimSpace(bodyPreview)
 		if len(bodyPreview) > r.options.ResponseBodyPreviewSize {
 			runes := 0
 			for i := range bodyPreview {

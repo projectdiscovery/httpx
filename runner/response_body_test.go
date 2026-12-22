@@ -99,6 +99,7 @@ func TestBodyPreviewTruncatesByRunes(t *testing.T) {
 		{name: "cjk shorter than limit", body: "\u65e5", limit: 2, want: "\u65e5"},
 		{name: "emoji", body: "\U0001f600\U0001f389\U0001f680", limit: 2, want: "\U0001f600\U0001f389"},
 		{name: "ascii", body: "abcdef", limit: 4, want: "abcd"},
+		{name: "leading newline", body: "<p>\nhello</p>", limit: 4, strip: "html", want: "hell"},
 	}
 
 	for _, tc := range tests {
