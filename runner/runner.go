@@ -2372,6 +2372,9 @@ func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, 
 	origProtocol := protocol
 	if protocol == httpx.HTTPorHTTPS || protocol == httpx.HTTPandHTTPS {
 		protocol = determineMostLikelySchemeOrder(target.Host)
+		if protocol == httpx.HTTP && r.shouldPreferHTTPSForCredentials(hp, target.Host) {
+			protocol = httpx.HTTPS
+		}
 	}
 	retried := false
 	tlsUpgraded := false
