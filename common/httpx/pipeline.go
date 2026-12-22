@@ -3,12 +3,18 @@ package httpx
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 // SupportPipeline checks if the target host supports HTTP1.1 pipelining by sending x probes
@@ -50,6 +56,7 @@ func countFramedResponses(data []byte, method string) int {
 }
 
 func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
+	protocol = strings.ToLower(protocol)
 	addr := host
 	if port == 0 {
 		port = 80
@@ -58,7 +65,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 		}
 	}
 	if _, _, err := net.SplitHostPort(host); err != nil && port > 0 {
-		addr = fmt.Sprintf("%s:%d", host, port)
+		addr = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 	}
 	// dummy method while awaiting for full rawhttp implementation
 	dummyReq := fmt.Sprintf("%s / HTTP/1.1\nHost: %s\n\n", method, addr)
@@ -66,7 +73,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	if h.Options != nil && h.Options.Timeout > 0 {
 		timeout = h.Options.Timeout
 	}
-	conn, err := pipelineDial(protocol, addr, timeout)
+	conn, err := h.pipelineDial(protocol, addr, timeout)
 	if err != nil {
 		return false
 	}
@@ -111,13 +118,80 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	return gotReplies >= pipelineMinReplies
 }
 
-func pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: timeout}
-	// http
-	if protocol == "http" {
-		return dialer.Dial("tcp", addr)
+func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, error) {
+	protocol = strings.ToLower(protocol)
+	if protocol != "http" && protocol != "https" {
+		return nil, fmt.Errorf("unsupported protocol %q", protocol)
+	}
+	if !schemeAllowed(h.NetworkPolicy, protocol+"://"+addr) {
+		return nil, fmt.Errorf("network policy denies the scheme of %s", protocol+"://"+addr)
+	}
+	if h.NetworkPolicy != nil {
+		targetHost, portStr, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			return nil, splitErr
+		}
+		targetPort, portErr := strconv.Atoi(portStr)
+		if portErr != nil || targetPort < 1 || targetPort > 65535 {
+			return nil, fmt.Errorf("invalid port %q", portStr)
+		}
+		if !h.NetworkPolicy.Validate(targetHost) || !h.NetworkPolicy.ValidatePort(targetPort) {
+			return nil, fmt.Errorf("network policy denies %s", addr)
+		}
 	}
 
-	// https
-	return tls.DialWithDialer(dialer, "tcp", addr, insecureProbeTLSConfig.Clone())
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	probeReq := &http.Request{URL: &url.URL{Scheme: protocol, Host: addr}}
+	proxyURL, err := h.proxyForRequest(probeReq)
+	if err != nil {
+		return nil, err
+	}
+
+	var conn net.Conn
+	switch {
+	case proxyURL != nil:
+		var pd proxy.Dialer
+		pd, err = h.newProxyDialer(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		if cd, ok := pd.(proxy.ContextDialer); ok {
+			conn, err = cd.DialContext(ctx, "tcp", addr)
+		} else {
+			conn, err = pd.Dial("tcp", addr)
+		}
+	case h.Dialer != nil:
+		conn, err = h.Dialer.Dial(ctx, "tcp", addr)
+	case NetworkPolicyHasFilters(h.NetworkPolicy):
+		dialer := h.getUnsafeDialer()
+		if dialer == nil {
+			return nil, fmt.Errorf("could not create network policy dialer")
+		}
+		conn, err = dialer.Dial(ctx, "tcp", addr)
+	default:
+		dialer := &net.Dialer{Timeout: timeout}
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if protocol == "http" {
+		return conn, nil
+	}
+
+	tlsCfg := insecureProbeTLSConfig.Clone()
+	if h.Options != nil && h.Options.SniName != "" {
+		tlsCfg.ServerName = h.Options.SniName
+	} else if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil && net.ParseIP(host) == nil {
+		tlsCfg.ServerName = host
+	}
+	tlsConn := tls.Client(conn, tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
 }

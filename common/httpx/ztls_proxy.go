@@ -68,29 +68,9 @@ func (h *HTTPX) ztlsGrabDialer(r *http.Response) (*fastdialer.Dialer, error) {
 		return d, nil
 	}
 
-	var forward proxy.Dialer = proxy.Direct
-	var proxyDial func(ctx context.Context, network, address string) (net.Conn, error)
-	if h.Dialer != nil {
-		proxyDial = h.Dialer.Dial
-		forward = funcDialer{dial: h.Dialer.Dial}
-	}
-
-	var pd proxy.Dialer
-	switch strings.ToLower(proxyURL.Scheme) {
-	case "socks5", "socks5h":
-		pd, err = proxy.FromURL(proxyURL, forward)
-		if err != nil {
-			return nil, err
-		}
-	case "http", "https":
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
-	case "":
-		if proxyURL.Host == "" {
-			return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
-		}
-		pd = &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+	pd, err := h.newProxyDialer(proxyURL)
+	if err != nil {
+		return nil, err
 	}
 
 	opts := newFastdialerOptions(h.Options)
@@ -121,27 +101,76 @@ func (h *HTTPX) proxyTLSConfig() *tls.Config {
 	return insecureProbeTLSConfig.Clone()
 }
 
+// newProxyDialer builds a proxy dialer for proxyURL, routing the connection
+// to the proxy itself through h.Dialer when available.
+func (h *HTTPX) newProxyDialer(proxyURL *url.URL) (proxy.Dialer, error) {
+	if proxyURL == nil || proxyURL.Hostname() == "" {
+		return nil, fmt.Errorf("proxy URL is missing host")
+	}
+	var forward proxy.Dialer = proxy.Direct
+	var proxyDial func(ctx context.Context, network, address string) (net.Conn, error)
+	dialer := h.Dialer
+	if dialer == nil && NetworkPolicyHasFilters(h.NetworkPolicy) {
+		dialer = h.getUnsafeDialer()
+		if dialer == nil {
+			return nil, fmt.Errorf("could not create network policy dialer")
+		}
+	}
+	if dialer != nil {
+		proxyDial = dialer.Dial
+		forward = funcDialer{dial: dialer.Dial}
+	}
+
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "socks5", "socks5h":
+		return proxy.FromURL(proxyURL, forward)
+	case "http", "https", "":
+		return &httpConnectDialer{proxyURL: proxyURL, tlsConfig: h.proxyTLSConfig(), dialContext: proxyDial}, nil
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", proxyURL.Scheme)
+	}
+}
+
 // proxyForTLSGrab returns the proxy that the HTTP transport uses for the
 // request of r, or nil when the request goes directly to the target.
 func (h *HTTPX) proxyForTLSGrab(r *http.Response) (*url.URL, error) {
-	if r.Request == nil || r.Request.URL == nil {
+	if r == nil {
 		return nil, nil
 	}
-	// A host pinned to an ip is never reached through a proxy.
-	if pinnedIP(r.Request) != "" {
+	return h.proxyForRequest(r.Request)
+}
+
+// proxyForRequest returns the configured or environment proxy for req, or nil
+// when the request goes directly to the target.
+func (h *HTTPX) proxyForRequest(req *http.Request) (*url.URL, error) {
+	if req == nil || req.URL == nil {
 		return nil, nil
 	}
-	proxyStr := h.Options.Proxy
-	if proxyStr == "" {
-		proxyStr = h.Options.HTTPProxy
+	var proxyURL *url.URL
+	var err error
+	if h.Options != nil {
+		proxyStr := h.Options.Proxy
+		if proxyStr == "" {
+			proxyStr = h.Options.HTTPProxy
+		}
+		if proxyStr == "" {
+			proxyStr = h.Options.SocksProxy
+		}
+		if proxyStr != "" {
+			proxyURL, err = url.Parse(proxyStr)
+		}
 	}
-	if proxyStr == "" {
-		proxyStr = h.Options.SocksProxy
+	if proxyURL == nil && err == nil {
+		proxyURL, err = http.ProxyFromEnvironment(req)
 	}
-	if proxyStr != "" {
-		return url.Parse(proxyStr)
+	if err != nil {
+		return nil, err
 	}
-	return http.ProxyFromEnvironment(r.Request)
+	// A host pinned to an ip cannot be reached through a proxy.
+	if proxyURL != nil && pinnedIP(req) != "" {
+		return nil, ErrPinnedThroughProxy
+	}
+	return proxyURL, nil
 }
 
 // httpConnectDialer dials targets through an HTTP or HTTPS proxy with CONNECT.
