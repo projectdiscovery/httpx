@@ -229,6 +229,9 @@ func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.
 	}
 
 	tlsCfg := insecureProbeTLSConfig.Clone()
+	if h.Options != nil {
+		tlsCfg.Certificates = h.Options.ClientCertificates
+	}
 	if h.Options != nil && h.Options.SniName != "" {
 		tlsCfg.ServerName = h.Options.SniName
 	} else if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil && net.ParseIP(host) == nil {
