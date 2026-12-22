@@ -693,7 +693,7 @@ get_response:
 
 	// build the redirect flow by reverse cycling the response<-request chain
 	if !h.Options.Unsafe {
-		chain, err := pdhttputil.GetChain(httpresp)
+		chain, err := getChain(httpresp)
 		if err != nil {
 			return nil, err
 		}
@@ -703,6 +703,46 @@ get_response:
 	resp.Duration = time.Since(timeStart)
 
 	return &resp, nil
+}
+
+// getChain builds the redirect chain from r without mutating any *http.Request
+// that net/http's transport write loop may still be reading. httputil.DumpRequest
+// temporarily clears and restores req.Body in place even when body is false, so
+// we dump a shallow copy with Body cleared instead.
+func getChain(r *http.Response) ([]pdhttputil.ChainItem, error) {
+	var chain []pdhttputil.ChainItem
+	for lastresp := r; lastresp != nil; {
+		lastreq := lastresp.Request
+		clone := *lastreq
+		clone.Body = nil
+		if clone.ProtoMajor == 0 && clone.ProtoMinor == 0 && lastresp.ProtoMajor != 0 {
+			clone.Proto, clone.ProtoMajor, clone.ProtoMinor = lastresp.Proto, lastresp.ProtoMajor, lastresp.ProtoMinor
+		}
+		lastreqDump, err := httputil.DumpRequest(&clone, false)
+		if err != nil {
+			return nil, err
+		}
+		lastrespDump, err := httputil.DumpResponse(lastresp, false)
+		if err != nil {
+			return nil, err
+		}
+		var location string
+		if l, err := lastresp.Location(); err == nil {
+			location = l.String()
+		}
+		chain = append(chain, pdhttputil.ChainItem{
+			Request:    lastreqDump,
+			Response:   lastrespDump,
+			StatusCode: lastresp.StatusCode,
+			Location:   location,
+			RequestURL: lastreq.URL.String(),
+		})
+		lastresp = lastreq.Response
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain, nil
 }
 
 // maxPreallocSize bounds the buffer a response body reserves up front from the
