@@ -99,7 +99,9 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 	if contentTypes, ok := headers["Content-Type"]; ok {
 		contentType := strings.ToLower(strings.Join(contentTypes, ";"))
 		// the charset parameter value can be a quoted string (charset="gbk")
-		contentType = strings.NewReplacer(`"`, "", `'`, "").Replace(contentType)
+		if strings.ContainsAny(contentType, `"'`) {
+			contentType = strings.Map(dropQuotes, contentType)
+		}
 
 		switch {
 		case charsetParamIs(contentType, "gb2312"), charsetParamIs(contentType, "gbk"):
@@ -126,16 +128,7 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 	}
 
 	// Charset declared in a meta tag. This runs when the header is missing too.
-	var match = reContentType.FindSubmatch(data)
-	var mcontentType = ""
-	if len(match) != 0 {
-		for i, v := range match {
-			if string(v) != "" && i != 0 {
-				mcontentType = string(v)
-			}
-		}
-		mcontentType = strings.TrimRight(strings.ToLower(mcontentType), ",.")
-	}
+	mcontentType := metaCharset(data)
 	switch mcontentType {
 	case "gb2312", "gbk":
 		return Decodegbk(data)
@@ -143,4 +136,70 @@ func DecodeData(data []byte, headers http.Header) ([]byte, error) {
 		return Decodebig5(data)
 	}
 	return decodeCharset(data, mcontentType)
+}
+
+// dropQuotes removes the quotes around a charset parameter value.
+func dropQuotes(r rune) rune {
+	if r == '"' || r == '\'' {
+		return -1
+	}
+	return r
+}
+
+// metaCharset returns the charset declared by the first meta tag of the page
+// that declares one, lowercased and stripped of the trailing separators, or ""
+// when the page declares none.
+//
+// It walks the "<" of the page and runs the pattern only on one that starts a
+// meta tag: the pattern is case-insensitive, so searching the whole page with
+// it walks every byte through the regexp engine, which on a large page costs
+// more than reading the body does.
+func metaCharset(data []byte) string {
+	for rest := data; len(rest) > 0; {
+		start := bytes.IndexByte(rest, '<')
+		if start < 0 {
+			return ""
+		}
+		rest = rest[start:]
+		if !isMetaTagStart(rest) {
+			rest = rest[1:]
+			continue
+		}
+		// the pattern cannot cross a ">", so search this tag once and move past
+		// it: a meta tag that starts inside this one can only match where the
+		// pattern already looked. A page with no ">" left is searched to its
+		// end, as dev did, and the walk ends.
+		tag := rest
+		if end := bytes.IndexByte(rest, '>'); end >= 0 {
+			tag = rest[:end+1]
+		}
+		if m := reContentType.FindSubmatch(tag); m != nil {
+			return strings.TrimRight(strings.ToLower(string(m[1])), ",.")
+		}
+		rest = rest[len(tag):]
+	}
+	return ""
+}
+
+// isMetaTagStart reports whether tag begins a meta tag: "<meta" in any case,
+// followed by what the pattern's word boundary needs.
+func isMetaTagStart(tag []byte) bool {
+	const name = "meta"
+	if len(tag) < 1+len(name) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := tag[1+i] | 0x20
+		if c != name[i] {
+			return false
+		}
+	}
+	if len(tag) > 1+len(name) {
+		c := tag[1+len(name)]
+		// a word character after the name makes it a longer word
+		if c == '_' || ('0' <= c && c <= '9') || ('a' <= c|0x20 && c|0x20 <= 'z') {
+			return false
+		}
+	}
+	return true
 }

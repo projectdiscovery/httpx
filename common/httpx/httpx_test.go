@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/projectdiscovery/rawhttp"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/stretchr/testify/require"
 	ztls "github.com/zmap/zcrypto/tls"
@@ -520,6 +521,7 @@ func TestDoUnsafe_bodyFramedAcrossRedirect(t *testing.T) {
 			options.Timeout = 2 * time.Second
 			options.RetryMax = 0
 			options.Unsafe = true
+			options.FollowRedirects = true
 			ht, err := New(&options)
 			require.NoError(t, err)
 
@@ -677,6 +679,10 @@ func captureRequestHead(t *testing.T) (string, <-chan string) {
 		head, _, _ := strings.Cut(string(data), "\r\n\r\n")
 		heads <- head
 		_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+		_, _ = io.Copy(io.Discard, conn)
 	}()
 	return ln.Addr().String(), heads
 }
@@ -828,4 +834,435 @@ func TestNewRequestOmitsAcceptCharset(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, req.Header, "Accept-Charset")
 	require.Equal(t, "httpx", req.Header.Get("User-Agent"))
+}
+
+func TestDoUnsafe_OnRedirectCalledPerHop(t *testing.T) {
+	paths := make(chan string, 4)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		switch r.URL.Path {
+		case "/hop0":
+			http.Redirect(w, r, "/hop1", http.StatusFound)
+		case "/hop1":
+			http.Redirect(w, r, "hop2", http.StatusTemporaryRedirect)
+		default:
+			_, _ = w.Write([]byte("done"))
+		}
+	}))
+	defer ts.Close()
+
+	var hookCalls atomic.Int32
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.OnRedirect = func(ctx context.Context) error {
+		hookCalls.Add(1)
+		return nil
+	}
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/hop0")
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, int32(2), hookCalls.Load())
+	require.Equal(t, "/hop0", <-paths)
+	require.Equal(t, "/hop1", <-paths)
+	require.Equal(t, "/hop2", <-paths)
+}
+
+func TestDoUnsafe_OnRedirectErrorStopsRedirect(t *testing.T) {
+	var nextHit atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/next", http.StatusFound)
+			return
+		}
+		nextHit.Store(true)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.OnRedirect = func(ctx context.Context) error {
+		return context.Canceled
+	}
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/start")
+	require.NoError(t, err)
+	_, err = ht.Do(req, UnsafeOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, nextHit.Load(), "redirect target should not be requested when OnRedirect fails")
+}
+
+func TestDoUnsafe_MaxRedirectsStopsHook(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	}))
+	defer ts.Close()
+
+	var hookCalls atomic.Int32
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.MaxRedirects = 2
+	options.Unsafe = true
+	options.FollowRedirects = true
+	options.OnRedirect = func(ctx context.Context) error {
+		hookCalls.Add(1)
+		return nil
+	}
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+
+	req, err := ht.NewRequest(http.MethodGet, ts.URL+"/loop")
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, int32(2), hookCalls.Load())
+}
+
+func TestDoUnsafe_RedirectsFollowConfiguredOptions(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/hop0":
+			http.Redirect(w, r, "/hop1", http.StatusFound)
+			return
+		case "/ftp":
+			http.Redirect(w, r, "ftp://"+r.Host+"/leak", http.StatusFound)
+			return
+		case "/ws":
+			http.Redirect(w, r, "ws://"+r.Host+"/leak", http.StatusFound)
+			return
+		case "/wss":
+			http.Redirect(w, r, "wss://"+r.Host+"/leak", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("done"))
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name            string
+		path            string
+		followRedirects bool
+		followHost      bool
+		zeroMaxRedirect bool
+		wantStatus      int
+		wantHits        int32
+	}{
+		{name: "no flags", wantStatus: http.StatusFound, wantHits: 1},
+		{name: "follow redirects", followRedirects: true, wantStatus: http.StatusOK, wantHits: 2},
+		{name: "follow host redirects", followHost: true, wantStatus: http.StatusOK, wantHits: 2},
+		{name: "zero max redirects", followRedirects: true, zeroMaxRedirect: true, wantStatus: http.StatusFound, wantHits: 1},
+		{name: "follow redirects rejects ftp location", path: "/ftp", followRedirects: true, wantStatus: http.StatusFound, wantHits: 1},
+		{name: "follow redirects rejects ws location", path: "/ws", followRedirects: true, wantStatus: http.StatusFound, wantHits: 1},
+		{name: "follow redirects rejects wss location", path: "/wss", followRedirects: true, wantStatus: http.StatusFound, wantHits: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.path
+			if path == "" {
+				path = "/hop0"
+			}
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 2 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = true
+			options.FollowRedirects = tc.followRedirects
+			options.FollowHostRedirects = tc.followHost
+			if tc.zeroMaxRedirect {
+				options.MaxRedirects = 0
+			}
+			ht, err := New(&options)
+			require.NoError(t, err)
+			defer ht.Dialer.Close()
+
+			hits.Store(0)
+			req, err := ht.NewRequest(http.MethodGet, ts.URL+path)
+			require.NoError(t, err)
+			resp, err := ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.wantHits, hits.Load())
+		})
+	}
+}
+
+func TestDoUnsafe_FollowHostRedirects(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		followRedirects bool
+	}{
+		{name: "FollowRedirects_false", followRedirects: false},
+		{name: "FollowRedirects_true", followRedirects: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var otherHit atomic.Bool
+			otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				otherHit.Store(true)
+				_, _ = w.Write([]byte("other"))
+			}))
+			defer otherSrv.Close()
+			var sameHostOtherPortHit atomic.Bool
+			sameHostOtherPortSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sameHostOtherPortHit.Store(true)
+				_, _ = w.Write([]byte("same-host-other-port"))
+			}))
+			defer sameHostOtherPortSrv.Close()
+
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/same":
+					http.Redirect(w, r, "/done", http.StatusFound)
+				case "/same-host-other-port":
+					http.Redirect(w, r, sameHostOtherPortSrv.URL+"/done", http.StatusFound)
+				case "/cross":
+					http.Redirect(w, r, strings.Replace(otherSrv.URL, "127.0.0.1", "localhost", 1)+"/leak", http.StatusFound)
+				case "/ftp":
+					http.Redirect(w, r, "ftp://"+r.Host+"/leak", http.StatusFound)
+				default:
+					_, _ = w.Write([]byte("same-done"))
+				}
+			}))
+			defer ts.Close()
+
+			var hookCalls atomic.Int32
+			options := DefaultOptions
+			options.CdnCheck = "false"
+			options.Timeout = 2 * time.Second
+			options.RetryMax = 0
+			options.Unsafe = true
+			options.FollowRedirects = tc.followRedirects
+			options.FollowHostRedirects = true
+			options.OnRedirect = func(ctx context.Context) error {
+				hookCalls.Add(1)
+				return nil
+			}
+			ht, err := New(&options)
+			require.NoError(t, err)
+			defer ht.Dialer.Close()
+			t.Cleanup(func() {
+				if ht.unsafeDialer != nil {
+					ht.unsafeDialer.Close()
+				}
+			})
+
+			req, err := ht.NewRequest(http.MethodGet, ts.URL+"/same")
+			require.NoError(t, err)
+			resp, err := ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, int32(1), hookCalls.Load())
+
+			hookCalls.Store(0)
+			req, err = ht.NewRequest(http.MethodGet, ts.URL+"/same-host-other-port")
+			require.NoError(t, err)
+			resp, err = ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, int32(1), hookCalls.Load())
+			require.True(t, sameHostOtherPortHit.Load(), "same-hostname redirect across ports must be followed under FollowHostRedirects")
+
+			hookCalls.Store(0)
+			req, err = ht.NewRequest(http.MethodGet, ts.URL+"/cross")
+			require.NoError(t, err)
+			resp, err = ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusFound, resp.StatusCode)
+			require.Equal(t, int32(0), hookCalls.Load())
+			require.False(t, otherHit.Load(), "cross-origin redirect must not be followed under FollowHostRedirects")
+
+			req, err = ht.NewRequest(http.MethodGet, ts.URL+"/ftp")
+			require.NoError(t, err)
+			resp, err = ht.Do(req, UnsafeOptions{})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusFound, resp.StatusCode)
+			require.Equal(t, int32(0), hookCalls.Load())
+		})
+	}
+}
+
+func TestDoUnsafe_ReusesPerHTTPXFastDialer(t *testing.T) {
+	origFastDialer := rawhttp.DefaultOptions.FastDialer
+	t.Cleanup(func() {
+		rawhttp.DefaultOptions.FastDialer = origFastDialer
+	})
+	rawhttp.DefaultOptions.FastDialer = nil
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+	t.Cleanup(func() {
+		if ht.unsafeDialer != nil {
+			ht.unsafeDialer.Close()
+		}
+	})
+
+	require.Nil(t, ht.unsafeDialer, "unsafeDialer should initialize lazily")
+
+	req1, err := ht.NewRequest(http.MethodGet, ts.URL+"/first")
+	require.NoError(t, err)
+	resp1, err := ht.Do(req1, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp1.StatusCode)
+
+	firstDialer := ht.unsafeDialer
+	require.NotNil(t, firstDialer)
+	require.NotSame(t, ht.Dialer, firstDialer, "unsafeDialer must stay isolated from HTTPX.Dialer")
+	require.Nil(t, rawhttp.DefaultOptions.FastDialer, "rawhttp.DefaultOptions.FastDialer must not be mutated")
+
+	req2, err := ht.NewRequest(http.MethodGet, ts.URL+"/second")
+	require.NoError(t, err)
+	resp2, err := ht.Do(req2, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	require.Same(t, firstDialer, ht.unsafeDialer, "subsequent -unsafe HTTPS requests must reuse the same per-HTTPX fastdialer")
+}
+
+func TestDoUnsafe_PlainHTTPSkipsFastDialer(t *testing.T) {
+	origFastDialer := rawhttp.DefaultOptions.FastDialer
+	origFollow := rawhttp.DefaultOptions.FollowRedirects
+	origFollowHost := rawhttp.DefaultOptions.FollowHostRedirects
+	t.Cleanup(func() {
+		rawhttp.DefaultOptions.FastDialer = origFastDialer
+		rawhttp.DefaultOptions.FollowRedirects = origFollow
+		rawhttp.DefaultOptions.FollowHostRedirects = origFollowHost
+	})
+	rawhttp.DefaultOptions.FastDialer = nil
+	rawhttp.DefaultOptions.FollowRedirects = true
+	rawhttp.DefaultOptions.FollowHostRedirects = false
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/done", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("plain-ok"))
+	}))
+	defer httpSrv.Close()
+
+	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/to-http" {
+			http.Redirect(w, r, httpSrv.URL+"/done", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("tls-ok"))
+	}))
+	defer httpsSrv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+	options.Unsafe = true
+	options.FollowRedirects = true
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Dialer.Close()
+	t.Cleanup(func() {
+		if ht.unsafeDialer != nil {
+			ht.unsafeDialer.Close()
+		}
+	})
+
+	req, err := ht.NewRequest(http.MethodGet, httpSrv.URL+"/start")
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "plain-ok", string(resp.Data))
+	require.Nil(t, ht.unsafeDialer, "plain http:// unsafe probes must not initialize fastdialer")
+	require.Nil(t, rawhttp.DefaultOptions.FastDialer)
+
+	// Redirecting from https:// to http:// initializes unsafeDialer for the TLS hop
+	// and completes the plain HTTP hop cleanly without mutating DefaultOptions.
+	req2, err := ht.NewRequest(http.MethodGet, httpsSrv.URL+"/to-http")
+	require.NoError(t, err)
+	resp2, err := ht.Do(req2, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp2.StatusCode)
+	require.Equal(t, "plain-ok", string(resp2.Data))
+	require.NotNil(t, ht.unsafeDialer)
+	require.Nil(t, rawhttp.DefaultOptions.FastDialer)
+}
+
+func TestIsHTTPSURL(t *testing.T) {
+	require.True(t, isHTTPSURL("https://example.com"))
+	require.True(t, isHTTPSURL("HTTPS://example.com:8443/path"))
+	require.False(t, isHTTPSURL("http://example.com"))
+	require.False(t, isHTTPSURL("http://https://example.com"))
+	require.False(t, isHTTPSURL(""))
+}
+
+func TestSameUnsafeHost(t *testing.T) {
+	require.True(t, sameUnsafeHost("http://example.com/a", "http://example.com:80/b"))
+	require.True(t, sameUnsafeHost("https://EXAMPLE.COM:443/a", "https://example.com/b"))
+	require.True(t, sameUnsafeHost("http://example.com/a", "https://example.com/a"))
+	require.True(t, sameUnsafeHost("http://example.com:8080/a", "https://example.com:8081/a"))
+	require.True(t, sameUnsafeHost("http://intranet:8080/hop", "http://intranet/next"))
+	require.False(t, sameUnsafeHost("http://example.com/a", "http://other.example.com/a"))
+	require.False(t, sameUnsafeHost("http://example.com/a", "ftp://example.com/x"))
+	require.False(t, sameUnsafeHost("http://example.com/a", "ws://example.com/x"))
+	require.False(t, sameUnsafeHost("https://example.com/a", "wss://example.com/x"))
+	require.False(t, sameUnsafeHost("https://secret.com/a", "https://\u017fecret.com/b"))
+	require.False(t, sameUnsafeHost("https://kelvin.com/a", "https://\u212aelvin.com/b"))
+}
+
+func TestResolveUnsafeRedirectSingleLabelHost(t *testing.T) {
+	tests := []struct {
+		name       string
+		currentURL string
+		loc        string
+		want       string
+	}{
+		{name: "absolute path", currentURL: "http://intranet/hop", loc: "/next", want: "http://intranet:80/next"},
+		{name: "relative path", currentURL: "http://intranet/hop", loc: "next", want: "http://intranet:80/next"},
+		{name: "protocol relative", currentURL: "http://intranet/hop", loc: "//intranet/next", want: "http://intranet:80/next"},
+		{name: "https protocol relative", currentURL: "https://intranet/hop", loc: "//intranet/next", want: "https://intranet:443/next"},
+		{name: "absolute http", currentURL: "http://intranet:8080/hop", loc: "http://intranet/next", want: "http://intranet:80/next"},
+		{name: "absolute https", currentURL: "http://intranet:8080/hop", loc: "https://intranet/next", want: "https://intranet:443/next"},
+		{name: "absolute_ipv6", currentURL: "http://[::1]:8080/hop", loc: "http://[::1]/next", want: "http://[::1]:80/next"},
+		{name: "protocol_relative_ipv6", currentURL: "http://[::1]:8080/hop", loc: "//[::1]/next", want: "http://[::1]:80/next"},
+		{name: "absolute path ipv6", currentURL: "http://[::1]/hop", loc: "/next", want: "http://[::1]:80/next"},
+		{name: "absolute ipv6 explicit port", currentURL: "http://[::1]/hop", loc: "http://[::1]:8080/next", want: "http://[::1]:8080/next"},
+		{name: "absolute explicit port", currentURL: "http://intranet/hop", loc: "http://intranet:8080/next", want: "http://intranet:8080/next"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveUnsafeRedirect(tc.currentURL, tc.loc)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }

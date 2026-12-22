@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -46,6 +47,15 @@ type Options struct {
 	ExtractCSP bool
 	// Timeout is the maximum time to wait for the request
 	Timeout time.Duration
+	// RedirectHeadroom is the longest a single rate-limit slot can take to be
+	// granted, so a redirect that has to wait for one is not charged to the
+	// request's own timeout. The runner sets it from its limiter; zero means the
+	// scan has no limiter to wait for.
+	RedirectHeadroom time.Duration
+	// ClientTimeout is the total deadline once a redirect is followed, including
+	// the queueing of every redirect hop. Zero means Timeout. A request that does
+	// not redirect keeps Timeout.
+	ClientTimeout time.Duration
 	// RetryMax is the maximum number of retries
 	RetryMax      int
 	CustomHeaders map[string][]string
@@ -76,6 +86,11 @@ type Options struct {
 	Protocol                  Proto
 	Trace                     bool
 	AuthProvider              authprovider.AuthProvider
+	// OnRedirect is called before each followed redirect is sent, so a caller
+	// that limits its request rate can count the hop as the request it is. It
+	// gets the redirect request's context, and returning an error stops the
+	// redirect.
+	OnRedirect func(ctx context.Context) error
 }
 
 // DefaultOptions contains the default options
@@ -100,11 +115,23 @@ var DefaultOptions = Options{
 }
 
 func (options *Options) parseCustomCookies() {
-	// parse and fill the custom field across all case-variant Cookie headers
+	// parse and fill the custom field across all case-variant Cookie headers,
+	// including the raw "Cookie: ..." keys unsafe mode uses for -H lines
 	var rawCookies []string
-	for k, v := range options.CustomHeaders {
-		if strings.EqualFold(k, "cookie") {
-			rawCookies = append(rawCookies, v...)
+	for k, values := range options.CustomHeaders {
+		name, rest, hasColon := strings.Cut(k, ":")
+		if !strings.EqualFold(strings.TrimSpace(name), "cookie") {
+			continue
+		}
+		if hasColon {
+			if rest = strings.TrimSpace(rest); rest != "" {
+				rawCookies = append(rawCookies, rest)
+			}
+		}
+		for _, value := range values {
+			if value = strings.TrimSpace(value); value != "" {
+				rawCookies = append(rawCookies, value)
+			}
 		}
 	}
 	if len(rawCookies) == 0 {

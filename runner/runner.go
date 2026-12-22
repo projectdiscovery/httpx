@@ -3,8 +3,8 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/exp/maps"
@@ -33,7 +34,6 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/corona10/goimagehash"
-	"github.com/gocarina/gocsv"
 	"github.com/happyhackingspace/dit"
 	"github.com/mfonda/simhash"
 	asnmap "github.com/projectdiscovery/asnmap/libs"
@@ -46,7 +46,6 @@ import (
 	"github.com/projectdiscovery/mapcidr/asn"
 	"github.com/projectdiscovery/networkpolicy"
 	osutil "github.com/projectdiscovery/utils/os"
-	"github.com/projectdiscovery/utils/structs"
 
 	"github.com/projectdiscovery/gcache"
 	"github.com/logrusorgru/aurora"
@@ -104,6 +103,9 @@ type Runner struct {
 	simHashes          gcache.Cache[uint64, []string]
 	httpApiEndpoint    *Server
 	authProvider       authprovider.AuthProvider
+	// storeNamer remembers the next free suffix per stored response path, so a
+	// repeated response for one URL does not reopen every name already taken.
+	storeNamer storedResponseNamer
 	interruptCh        chan struct{}
 	interruptOnce      sync.Once
 	pinnedProxyWarning sync.Once
@@ -228,8 +230,8 @@ func New(options *Options) (*Runner, error) {
 	}
 
 	if options.StoreResponseDir != "" {
-		// Don't remove index files if skip-dedupe is enabled (we want to append, not truncate)
-		if !options.SkipDedupe {
+		// Don't remove index files if resuming or skip-dedupe is enabled (we want to append, not truncate)
+		if !options.ShouldLoadResume() && !options.SkipDedupe {
 			_ = os.RemoveAll(filepath.Join(options.StoreResponseDir, "response", "index.txt"))
 			_ = os.RemoveAll(filepath.Join(options.StoreResponseDir, "screenshot", "index_screenshot.txt"))
 		}
@@ -237,6 +239,15 @@ func New(options *Options) (*Runner, error) {
 
 	httpxOptions := httpx.DefaultOptions
 	httpxOptions.Trace = options.Trace
+	// A followed redirect is a request too, so it takes a rate-limit slot like
+	// the probe that led to it. The limiter is built further down, so read it
+	// when the redirect happens.
+	httpxOptions.OnRedirect = func(ctx context.Context) error {
+		if runner.ratelimiter == nil {
+			return nil
+		}
+		return runner.ratelimiter.TakeContext(ctx)
+	}
 
 	var np *networkpolicy.NetworkPolicy
 	if options.Networkpolicy != nil {
@@ -248,11 +259,27 @@ func New(options *Options) (*Runner, error) {
 		return nil, err
 	}
 	httpxOptions.NetworkPolicy = np
+	// The HTTP/2 probe's client follows redirects of its own and waits for a
+	// rate-limit slot on each, so it needs the same per-hop headroom the main
+	// client gets from ClientTimeout.
+	httpxOptions.RedirectHeadroom = rateLimitInterval(options)
 	httpxOptions.CDNCheckClient = options.CDNCheckClient
 
 	// Enables automatically tlsgrab if tlsprobe is requested
 	httpxOptions.TLSGrab = options.TLSGrab || options.TLSProbe
 	httpxOptions.Timeout = time.Duration(options.Timeout) * time.Second
+	// A redirect takes its slot inside the request, and the client's total
+	// timeout covers every hop of the chain, so it also has to cover the queueing
+	// of all the hops the client may follow. Without the headroom a slow limiter
+	// spends the destination's timeout on the wait. Only the client deadline
+	// grows: the plain timeout is what the pipeline probe and the unsafe client
+	// use, and neither follows redirects. A zero timeout means no timeout and
+	// keeps no headroom.
+	if httpxOptions.Timeout > 0 {
+		if headroom := rateLimitRedirectHeadroom(options); headroom > 0 {
+			httpxOptions.ClientTimeout = httpxOptions.Timeout + headroom
+		}
+	}
 	httpxOptions.RetryMax = options.Retries
 	httpxOptions.FollowRedirects = options.FollowRedirects
 	httpxOptions.FollowHostRedirects = options.FollowHostRedirects
@@ -429,7 +456,7 @@ func New(options *Options) (*Runner, error) {
 		if err != nil {
 			return nil, err
 		}
-		if policyHasFilters(np) {
+		if httpx.NetworkPolicyHasFilters(np) {
 			browser.SetNetworkPolicy(np, runner.hp.Dialer)
 		}
 		runner.browser = browser
@@ -572,15 +599,6 @@ func (runner *Runner) createNetworkpolicyInstance(options *Options) (*networkpol
 	return np, err
 }
 
-// policyHasFilters reports whether np restricts any host, address, port or scheme.
-func policyHasFilters(np *networkpolicy.NetworkPolicy) bool {
-	if np == nil || np.Options == nil {
-		return false
-	}
-	o := np.Options
-	return len(o.DenyList)+len(o.AllowList)+len(o.AllowSchemeList)+len(o.DenySchemeList)+len(o.AllowPortList)+len(o.DenyPortList) > 0
-}
-
 func appendToList(list []string, values ...string) []string {
 	for _, value := range values {
 		switch {
@@ -619,7 +637,7 @@ func (r *Runner) prepareInputPaths() {
 	if isAbsoluteOrRelativePath && fileutil.FileExists(r.options.RequestURIs) {
 		r.options.requestURIs = fileutilz.LoadFile(r.options.RequestURIs)
 	} else if r.options.RequestURIs != "" {
-		r.options.requestURIs = strings.Split(r.options.RequestURIs, ",")
+		r.options.requestURIs = stringz.SplitByCharAndTrimSpace(r.options.RequestURIs, ",")
 	}
 }
 
@@ -646,13 +664,13 @@ func (r *Runner) prepareInput() {
 			}
 			expandedTarget, err := r.countTargetFromRawTarget(target)
 			if err == nil && expandedTarget > 0 {
-				numHosts += expandedTarget
+				numHosts += r.countProbeAllIPs(target, expandedTarget)
 				r.hm.Set(target, []byte("1")) //nolint
 			} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 				if v, ok := r.hm.Get(target); ok {
 					cnt, _ := strconv.Atoi(string(v))
 					_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-					numHosts += 1
+					numHosts += r.countProbeAllIPs(target, 1)
 				}
 			}
 		}
@@ -681,7 +699,16 @@ func (r *Runner) prepareInput() {
 		if err != nil {
 			gologger.Fatal().Msgf("No input provided: %s", err)
 		}
+		format := r.getInputFormat()
 		for _, file := range files {
+			if format != nil {
+				numTargetsFile, err := r.loadFromFormat(file, format)
+				if err != nil {
+					gologger.Fatal().Msgf("Could not parse input file '%s': %s\n", file, err)
+				}
+				numHosts += numTargetsFile
+				continue
+			}
 			finput, err := os.Open(file)
 			if err != nil {
 				gologger.Fatal().Msgf("Could not read input file '%s': %s\n", r.options.InputFile, err)
@@ -707,28 +734,34 @@ func (r *Runner) prepareInput() {
 	}
 
 	if r.options.ShowStatistics {
-		r.stats.AddStatic("totalHosts", numHosts)
-		r.stats.AddCounter("hosts", 0)
-		r.stats.AddStatic("startedAt", time.Now())
-		r.stats.AddCounter("requests", 0)
-		r.stats.AddDynamic("summary", makePrintCallback())
-		err := r.stats.Start()
-		if err != nil {
-			gologger.Warning().Msgf("Could not create statistics: %s\n", err)
-		} else if stats, ok := r.stats.(*clistats.Statistics); ok {
-			if requested := r.options.metricsPort(); stats.Options.ListenPort != requested {
-				gologger.Info().Msgf("Metrics port %d is not available, using %d\n", requested, stats.Options.ListenPort)
-			}
-			gologger.Verbose().Msgf("Started metrics server at %s\n", net.JoinHostPort(stats.Options.ListenHost, strconv.Itoa(stats.Options.ListenPort)))
-		}
-
-		r.stats.GetStatResponse(time.Duration(r.options.StatsInterval)*time.Second, func(s string, err error) error {
-			if err != nil && r.options.Verbose {
-				gologger.Error().Msgf("Could not read statistics: %s\n", err)
-			}
-			return nil
-		})
+		r.startStats(numHosts)
 	}
+}
+
+// startStats starts the -stats progress line and metrics server. totalHosts
+// is 0 when it is not known up front, as with -stream.
+func (r *Runner) startStats(totalHosts int) {
+	r.stats.AddStatic("totalHosts", totalHosts)
+	r.stats.AddCounter("hosts", 0)
+	r.stats.AddStatic("startedAt", time.Now())
+	r.stats.AddCounter("requests", 0)
+	r.stats.AddDynamic("summary", makePrintCallback())
+	err := r.stats.Start()
+	if err != nil {
+		gologger.Warning().Msgf("Could not create statistics: %s\n", err)
+	} else if stats, ok := r.stats.(*clistats.Statistics); ok {
+		if requested := r.options.metricsPort(); stats.Options.ListenPort != requested {
+			gologger.Info().Msgf("Metrics port %d is not available, using %d\n", requested, stats.Options.ListenPort)
+		}
+		gologger.Verbose().Msgf("Started metrics server at %s\n", net.JoinHostPort(stats.Options.ListenHost, strconv.Itoa(stats.Options.ListenPort)))
+	}
+
+	r.stats.GetStatResponse(time.Duration(r.options.StatsInterval)*time.Second, func(s string, err error) error {
+		if err != nil && r.options.Verbose {
+			gologger.Error().Msgf("Could not read statistics: %s\n", err)
+		}
+		return nil
+	})
 }
 
 func (r *Runner) setSeen(k string) {
@@ -758,6 +791,16 @@ func (r *Runner) duplicate(result *Result) bool {
 
 	_ = r.simHashes.Set(respSimHash, []string{ip})
 	return false
+}
+
+// responseBodyString returns the body of resp as a string, undecoded when the
+// caller asked for the raw bytes. It copies the body, so it is called only
+// where a string is read.
+func responseBodyString(resp *httpx.Response, noDecode bool) string {
+	if noDecode {
+		return string(resp.RawData)
+	}
+	return string(resp.Data)
 }
 
 func (r *Runner) classifyPage(headlessBody, body string, pHash uint64) map[string]any {
@@ -891,23 +934,30 @@ func (r *Runner) streamInput() (chan string, error) {
 			}
 		}
 
+		streamFormatFile := func(file string, format inputformats.Format) bool {
+			finput, err := os.Open(file)
+			if err != nil {
+				r.setInputError(fmt.Errorf("could not open input file '%s': %w", file, err))
+				return false
+			}
+			defer finput.Close() //nolint:errcheck
+			if err := format.Parse(finput, func(item string) bool {
+				item = strings.TrimSpace(item)
+				if r.options.SkipDedupe || r.testAndSet(item) {
+					return trySend(item)
+				}
+				return !r.IsInterrupted()
+			}); err != nil {
+				r.setInputError(fmt.Errorf("could not parse input file '%s': %w", file, err))
+				return false
+			}
+			return !r.IsInterrupted()
+		}
+
 		if fileutil.FileExists(r.options.InputFile) {
 			// check if input mode is specified for special format handling
 			if format := r.getInputFormat(); format != nil {
-				finput, err := os.Open(r.options.InputFile)
-				if err != nil {
-					r.setInputError(fmt.Errorf("could not open input file '%s': %w", r.options.InputFile, err))
-					return
-				}
-				defer finput.Close() //nolint:errcheck
-				if err := format.Parse(finput, func(item string) bool {
-					item = strings.TrimSpace(item)
-					if r.options.SkipDedupe || r.testAndSet(item) {
-						return trySend(item)
-					}
-					return !r.IsInterrupted()
-				}); err != nil {
-					r.setInputError(fmt.Errorf("could not parse input file '%s': %w", r.options.InputFile, err))
+				if !streamFormatFile(r.options.InputFile, format) {
 					return
 				}
 			} else {
@@ -926,7 +976,14 @@ func (r *Runner) streamInput() (chan string, error) {
 			if err != nil {
 				gologger.Fatal().Msgf("No input provided: %s", err)
 			}
+			format := r.getInputFormat()
 			for _, file := range files {
+				if format != nil {
+					if !streamFormatFile(file, format) {
+						return
+					}
+					continue
+				}
 				for item, err := range inputFileLines(file) {
 					if err != nil {
 						r.setInputError(fmt.Errorf("could not read input file '%s': %w", file, err))
@@ -964,13 +1021,13 @@ func (r *Runner) loadAndCloseFile(finput *os.File) (numTargets int, err error) {
 		// Used just to get the exact number of targets
 		expandedTarget, err := r.countTargetFromRawTarget(target)
 		if err == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(err, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
 	}
@@ -1019,13 +1076,13 @@ func (r *Runner) loadFromFormat(filePath string, format inputformats.Format) (nu
 		target = strings.TrimSpace(target)
 		expandedTarget, countErr := r.countTargetFromRawTarget(target)
 		if countErr == nil && expandedTarget > 0 {
-			numTargets += expandedTarget
+			numTargets += r.countProbeAllIPs(target, expandedTarget)
 			r.hm.Set(target, []byte("1")) //nolint
 		} else if r.options.SkipDedupe && errors.Is(countErr, duplicateTargetErr) {
 			if v, ok := r.hm.Get(target); ok {
 				cnt, _ := strconv.Atoi(string(v))
 				_ = r.hm.Set(target, []byte(strconv.Itoa(cnt+1)))
-				numTargets += 1
+				numTargets += r.countProbeAllIPs(target, 1)
 			}
 		}
 		return true
@@ -1062,51 +1119,83 @@ func (r *Runner) countTargetFromRawTarget(rawTarget string) (numTargets int, err
 	return expandedTarget, nil
 }
 
-var (
-	lastRequestsCount float64
-)
+// countProbeAllIPs raises count to the number of addresses target resolves to
+// when -pa probes each of them as a host of its own.
+func (r *Runner) countProbeAllIPs(target string, count int) int {
+	if !r.options.ProbeAllIPS || count != 1 || stringsutil.HasPrefixAny(target, "*", ".") || asn.IsASN(target) || iputil.IsCIDR(target) {
+		return count
+	}
+	// The count only feeds the statistics, so an interrupted run does not wait
+	// out a resolver for inputs it will never send, and a run without -stats
+	// does not look any of them up. Returning the count as it came in keeps the
+	// input bookkeeping below untouched either way.
+	if r.IsInterrupted() || !r.options.ShowStatistics {
+		return count
+	}
+	if line, ok := r.inputOf(target); ok && line.IP != "" {
+		return count
+	}
+	URL, err := r.parseURL(target)
+	if err != nil {
+		return count
+	}
+	ips, _, _, err := getDNSData(r.hp, URL.Hostname())
+	if err != nil || len(ips) == 0 {
+		return count
+	}
+	return len(ips)
+}
 
 func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
-	builder := &strings.Builder{}
+	var (
+		mu                sync.Mutex
+		lastRequestsCount float64
+	)
 	return func(stats clistats.StatisticsClient) interface{} {
 		startedAt, _ := stats.GetStatic("startedAt")
 		duration := time.Since(startedAt.(time.Time))
 
-		builder.WriteRune('[')
-		builder.WriteString(clistats.FmtDuration(duration))
-		builder.WriteRune(']')
-
+		mu.Lock()
 		var currentRequests float64
 		if reqs, _ := stats.GetCounter("requests"); reqs > 0 {
 			currentRequests = float64(reqs)
 		}
+		incrementRequests := currentRequests - lastRequestsCount
+		if incrementRequests < 0 {
+			incrementRequests = 0
+		}
+		lastRequestsCount = currentRequests
+		mu.Unlock()
+
+		var builder strings.Builder
+		builder.WriteRune('[')
+		builder.WriteString(clistats.FmtDuration(duration))
+		builder.WriteRune(']')
 
 		builder.WriteString(" | RPS: ")
-		incrementRequests := currentRequests - lastRequestsCount
 		builder.WriteString(clistats.String(uint64(incrementRequests / duration.Seconds())))
 
 		builder.WriteString(" | Requests: ")
-		_, _ = fmt.Fprintf(builder, "%.0f", currentRequests)
+		_, _ = fmt.Fprintf(&builder, "%.0f", currentRequests)
 
 		hosts, _ := stats.GetCounter("hosts")
 		totalHosts, _ := stats.GetStatic("totalHosts")
 
 		builder.WriteString(" | Hosts: ")
 		builder.WriteString(clistats.String(hosts))
-		builder.WriteRune('/')
-		builder.WriteString(clistats.String(totalHosts))
-		builder.WriteRune(' ')
-		builder.WriteRune('(')
-		builder.WriteString(clistats.String(uint64(float64(hosts) / float64(totalHosts.(int)) * 100.0)))
-		builder.WriteRune('%')
-		builder.WriteRune(')')
+		if total, _ := totalHosts.(int); total > 0 {
+			builder.WriteRune('/')
+			builder.WriteString(clistats.String(total))
+			builder.WriteRune(' ')
+			builder.WriteRune('(')
+			builder.WriteString(clistats.String(uint64(float64(hosts) / float64(total) * 100.0)))
+			builder.WriteRune('%')
+			builder.WriteRune(')')
+		}
 
 		builder.WriteRune('\n')
 		statString := builder.String()
 		fmt.Fprintf(os.Stderr, "%s", statString)
-		builder.Reset()
-
-		lastRequestsCount = currentRequests
 		return statString
 	}
 }
@@ -1115,7 +1204,7 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 func (r *Runner) Close() {
 	// nolint:errcheck // ignore
 	r.hm.Close()
-	r.hp.Dialer.Close()
+	r.hp.Close()
 	if r.ratelimiter != nil {
 		r.ratelimiter.Stop()
 	}
@@ -1169,6 +1258,9 @@ func (r *Runner) RunEnumeration() {
 		if err != nil {
 			gologger.Fatal().Msgf("Could not stream input: %s\n", err)
 		}
+		if r.options.ShowStatistics {
+			r.startStats(0)
+		}
 	} else {
 		r.prepareInput()
 
@@ -1196,6 +1288,11 @@ func (r *Runner) RunEnumeration() {
 
 		var plainFile, jsonFile, csvFile, mdFile, indexFile, indexScreenshotFile *os.File
 		markdownHeaderWritten := false // guard to prevent writing the header multiple times
+		exclusions := newFieldExclusions(r.options.ExcludeOutputFields)
+		var droppedCSVColumns []int
+		// A resumed scan appends to the files of the earlier run, so a header
+		// written unconditionally lands in the middle of them as data.
+		var csvFileHasContent, mdFileHasContent bool
 
 		if r.options.Output != "" && r.options.OutputAll {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
@@ -1204,42 +1301,51 @@ func (r *Runner) RunEnumeration() {
 			defer r.closeOutput(jsonFile)
 			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+".csv")
 			defer r.closeOutput(csvFile)
+			csvFileHasContent = r.options.Resume && hasContent(r.options.Output+".csv")
 			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+".md")
 			defer r.closeOutput(mdFile)
+			mdFileHasContent = r.options.Resume && hasContent(r.options.Output+".md")
 		}
 
 		jsonOrCsvOrMD := (r.options.JSONOutput || r.options.CSVOutput || r.options.MarkDownOutput)
-		jsonAndCsvAndMD := (r.options.JSONOutput && r.options.CSVOutput && r.options.MarkDownOutput)
+		// One structured format keeps the exact -o path. When several write,
+		// each gets its own extension, because two writers on one path
+		// truncate and interleave each other's lines.
+		structuredFormats := 0
+		for _, enabled := range []bool{r.options.JSONOutput, r.options.CSVOutput, r.options.MarkDownOutput} {
+			if enabled {
+				structuredFormats++
+			}
+		}
+		multipleStructuredFormats := structuredFormats > 1
+		formatExt := func(ext string) string {
+			if multipleStructuredFormats {
+				return ext
+			}
+			return ""
+		}
 		if r.options.Output != "" && plainFile == nil && !jsonOrCsvOrMD {
 			plainFile = openOrCreateFile(r.options.Resume, r.options.Output)
 			defer r.closeOutput(plainFile)
 		}
 
 		if r.options.Output != "" && r.options.JSONOutput && jsonFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".json"
-			}
-			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			jsonFile = openOrCreateFile(r.options.Resume, r.options.Output+formatExt(".json"))
 			defer r.closeOutput(jsonFile)
 		}
 
 		if r.options.Output != "" && r.options.CSVOutput && csvFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".csv"
-			}
-			csvFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".csv")
+			csvFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(csvFile)
+			csvFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.Output != "" && r.options.MarkDownOutput && mdFile == nil {
-			ext := ""
-			if jsonAndCsvAndMD {
-				ext = ".md"
-			}
-			mdFile = openOrCreateFile(r.options.Resume, r.options.Output+ext)
+			path := r.options.Output + formatExt(".md")
+			mdFile = openOrCreateFile(r.options.Resume, path)
 			defer r.closeOutput(mdFile)
+			mdFileHasContent = r.options.Resume && hasContent(path)
 		}
 
 		if r.options.CSVOutput {
@@ -1247,16 +1353,23 @@ func (r *Runner) RunEnumeration() {
 			switch outEncoding {
 			case "": // no encoding do nothing
 			case "utf-8", "utf8":
-				r.writeOutput(&csvFile, "\xEF\xBB\xBF")
+				if !csvFileHasContent {
+					r.writeOutput(&csvFile, "\xEF\xBB\xBF")
+				}
 			default: // unknown encoding
 				gologger.Fatal().Msgf("unknown csv output encoding: %s\n", r.options.CSVOutputEncoding)
 			}
 			headers := Result{}.CSVHeader()
-			if !r.options.OutputAll && !jsonAndCsvAndMD {
+			if exclusions != nil {
+				headers, droppedCSVColumns = exclusions.dropCSVHeader(headers)
+			}
+			if !r.options.OutputAll && !multipleStructuredFormats {
 				gologger.Silent().Msgf("%s\n", headers)
 			}
 
-			r.writeOutput(&csvFile, headers+"\n")
+			if !csvFileHasContent {
+				r.writeOutput(&csvFile, headers+"\n")
+			}
 		}
 		if r.options.StoreResponseDir != "" {
 			var err error
@@ -1408,28 +1521,10 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				switch operator {
-				// take negation of >= and >
-				case greaterThanEq, greaterThan:
-					if respTimeTaken < value {
-						continue
-					}
-				// take negation of <= and <
-				case lessThanEq, lessThan:
-					if respTimeTaken > value {
-						continue
-					}
-				// take negation of =
-				case equal:
-					if respTimeTaken != value {
-						continue
-					}
-				// take negation of !=
-				case notEq:
-					if respTimeTaken == value {
-						continue
-					}
+				// a failed probe has no response time and matches nothing
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err != nil || !matchResponseTime(operator, respTimeTaken, value) {
+					continue
 				}
 			}
 
@@ -1439,32 +1534,9 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				switch operator {
-				case greaterThanEq:
-					if respTimeTaken >= value {
-						continue
-					}
-				case lessThanEq:
-					if respTimeTaken <= value {
-						continue
-					}
-				case equal:
-					if respTimeTaken == value {
-						continue
-					}
-				case lessThan:
-					if respTimeTaken < value {
-						continue
-					}
-				case greaterThan:
-					if respTimeTaken > value {
-						continue
-					}
-				case notEq:
-					if respTimeTaken != value {
-						continue
-					}
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err == nil && matchResponseTime(operator, respTimeTaken, value) {
+					continue
 				}
 			}
 
@@ -1474,7 +1546,7 @@ func (r *Runner) RunEnumeration() {
 				continue
 			}
 
-			if !r.options.DisableStdout && (!jsonOrCsvOrMD || jsonAndCsvAndMD || r.options.OutputAll) {
+			if !r.options.DisableStdout && (!jsonOrCsvOrMD || multipleStructuredFormats || r.options.OutputAll) {
 				gologger.Silent().Msgf("%s\n", resp.str)
 			}
 
@@ -1483,7 +1555,6 @@ func (r *Runner) RunEnumeration() {
 				// unsafe results keep the path sent on the wire, which may not be RFC compliant
 				URL, _ := r.parseURL(resp.URL)
 				domainResponseFile := fmt.Sprintf("%s.txt", resp.FileNameHash)
-				screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 				hostFilename := strings.ReplaceAll(URL.Host, ":", "_")
 				domainResponseBaseDir := filepath.Join(r.options.StoreResponseDir, "response")
 				domainScreenshotBaseDir := filepath.Join(r.options.StoreResponseDir, "screenshot")
@@ -1492,7 +1563,9 @@ func (r *Runner) RunEnumeration() {
 
 				var responsePath, screenshotPath, screenshotPathRel string
 				// store response
-				if r.scanopts.StoreResponse || r.scanopts.StoreChain {
+				// A response the analyze step already stored carries its path, and
+				// storing it again would write the same bytes a second time.
+				if (r.scanopts.StoreResponse || r.scanopts.StoreChain) && resp.StoredResponsePath == "" {
 					if r.scanopts.OmitBody && resp.Response != nil {
 						resp.Raw = resp.Response.RawHeaders
 					}
@@ -1511,13 +1584,19 @@ func (r *Runner) RunEnumeration() {
 					data = append(data, respRaw...)
 					data = append(data, []byte("\n\n\n")...)
 					data = append(data, []byte(resp.URL)...)
-					if err := writeResultFile(responseBaseDir, responsePath, data); err != nil {
+					if storedPath, err := writeUniqueResultFile(responseBaseDir, responsePath, data, &r.storeNamer); err != nil {
 						r.setOutputError(err)
+					} else {
+						resp.StoredResponsePath = storedPath
+						// A suffixed name means an earlier response of this target
+						// already took the plain one, so the screenshot has to
+						// follow it instead of overwriting the earlier one.
+						resp.FileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
 					}
-					resp.StoredResponsePath = responsePath
 				}
 
 				if r.scanopts.Screenshot {
+					screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 					screenshotPath = fileutilz.AbsPathOrDefault(filepath.Join(screenshotBaseDir, screenshotResponseFile))
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
 					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
@@ -1531,7 +1610,9 @@ func (r *Runner) RunEnumeration() {
 					}
 				}
 
-				if indexFile != nil {
+				// A response whose storage failed has no path, and a record without
+				// one is a row with an empty field that a later run keeps.
+				if indexFile != nil && resp.StoredResponsePath != "" {
 					indexData := fmt.Sprintf("%s %s (%d %s)\n", resp.StoredResponsePath, resp.URL, resp.StatusCode, http.StatusText(resp.StatusCode))
 					r.writeOutput(&indexFile, indexData)
 				}
@@ -1566,11 +1647,7 @@ func (r *Runner) RunEnumeration() {
 				r.writeOutput(&plainFile, handleStripAnsiCharacters(resp.str, r.options.NoColor)+"\n")
 			}
 
-			if len(r.options.ExcludeOutputFields) > 0 {
-				if filteredData, err := structs.FilterStruct(resp, nil, r.options.ExcludeOutputFields); err == nil {
-					resp = filteredData
-				}
-			}
+			resp = exclusions.filterResult(resp)
 
 			// call the callback function if any
 			// be careful and check for result.Err
@@ -1580,8 +1657,11 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.JSONOutput {
 				row := resp.JSON(&r.scanopts)
+				if exclusions != nil {
+					row = string(exclusions.dropJSON([]byte(row)))
+				}
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1590,8 +1670,11 @@ func (r *Runner) RunEnumeration() {
 
 			if r.options.CSVOutput {
 				row := resp.CSVRow(&r.scanopts)
+				if exclusions != nil {
+					row = dropCSVCells(row, droppedCSVColumns)
+				}
 
-				if !r.options.OutputAll && !jsonAndCsvAndMD {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s\n", row)
 				}
 
@@ -1601,16 +1684,25 @@ func (r *Runner) RunEnumeration() {
 			if r.options.MarkDownOutput || r.options.OutputAll {
 				if !markdownHeaderWritten {
 					header := resp.MarkdownHeader()
-					if !r.options.OutputAll {
+					if exclusions != nil {
+						header = exclusions.dropMarkdownColumns(header)
+					}
+					if !r.options.OutputAll && !multipleStructuredFormats {
 						gologger.Silent().Msgf("%s", header)
 					}
-					r.writeOutput(&mdFile, header)
+					// A file the earlier run already filled keeps its header.
+					if !mdFileHasContent {
+						r.writeOutput(&mdFile, header)
+					}
 					markdownHeaderWritten = true
 				}
 
 				row := resp.MarkdownRow(&r.scanopts)
+				if exclusions != nil {
+					row = exclusions.dropMarkdownColumns(row)
+				}
 
-				if !r.options.OutputAll {
+				if !r.options.OutputAll && !multipleStructuredFormats {
 					gologger.Silent().Msgf("%s", row)
 				}
 				r.writeOutput(&mdFile, row)
@@ -1835,6 +1927,14 @@ func openOrCreateFile(resume bool, filename string) *os.File {
 	return f
 }
 
+// hasContent reports whether a file that was opened for appending already held
+// bytes from an earlier run. A header written into such a file lands in the
+// middle of it as data, so the writers only write a header into an empty file.
+func hasContent(filename string) bool {
+	info, err := os.Stat(filename)
+	return err == nil && info.Size() > 0
+}
+
 func (r *Runner) writeOutput(file **os.File, data string) {
 	if *file == nil {
 		return
@@ -1861,6 +1961,119 @@ func writeResultFile(dir, path string, data []byte) error {
 	return nil
 }
 
+// storedResponseSuffixCacheSize bounds how many base paths the namer remembers.
+// A path only earns an entry once a name was already taken, so a scan that
+// stores one response per target keeps none; the bound is what a scan full of
+// duplicates cannot grow past.
+const storedResponseSuffixCacheSize = 1024
+
+// storedResponseNamer hands out the next suffix to try for a base path, so the
+// k-th stored response for one URL does not re-open the k-1 names already taken.
+// It only hints where to start: the exclusive open still picks the name, so two
+// concurrent responses can never land in one file, and a path the cache has
+// dropped falls back to trying from the start, which costs failed opens and
+// never overwrites.
+type storedResponseNamer struct {
+	mu    sync.Mutex
+	order *list.List // most recently used first
+	next  map[string]*list.Element
+}
+
+// suffixEntry is one remembered base path and the suffix to try next for it.
+type suffixEntry struct {
+	basePath string
+	next     int
+}
+
+// start is the suffix to try first for basePath.
+func (n *storedResponseNamer) start(basePath string) int {
+	if n == nil {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if el, ok := n.next[basePath]; ok {
+		n.order.MoveToFront(el)
+		return el.Value.(*suffixEntry).next
+	}
+	return 0
+}
+
+// advance records that every suffix below idx is taken for basePath. A path
+// whose first name was free is not remembered: there is nothing to skip for it
+// until a second response for it collides.
+func (n *storedResponseNamer) advance(basePath string, idx int) {
+	if n == nil || idx < 2 {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.next == nil {
+		n.next = map[string]*list.Element{}
+		n.order = list.New()
+	}
+	if el, ok := n.next[basePath]; ok {
+		if entry := el.Value.(*suffixEntry); idx > entry.next {
+			entry.next = idx
+		}
+		n.order.MoveToFront(el)
+		return
+	}
+	n.next[basePath] = n.order.PushFront(&suffixEntry{basePath: basePath, next: idx})
+	for len(n.next) > storedResponseSuffixCacheSize {
+		oldest := n.order.Back()
+		if oldest == nil {
+			return
+		}
+		n.order.Remove(oldest)
+		delete(n.next, oldest.Value.(*suffixEntry).basePath)
+	}
+}
+
+// writeUniqueResultFile writes data to path, or to path_1, path_2 ... when the
+// name is taken, and returns the path it wrote. It never replaces an existing
+// file, so two responses for one target (the same target listed twice with -sd,
+// or a repeated scan into the same directory) each keep their own file.
+func writeUniqueResultFile(dir, path string, data []byte, namer *storedResponseNamer) (string, error) {
+	if err := fileutil.CreateFolder(dir); err != nil {
+		return "", fmt.Errorf("could not create directory '%s': %w", dir, err)
+	}
+
+	basePath := strings.TrimSuffix(path, ".txt")
+	// Start where the last response for this base path stopped instead of at
+	// zero: every taken name costs one failed open, so a repeated response that
+	// rescanned them all would cost the square of the repeat count. O_EXCL still
+	// decides the name, so a file another scan left behind is skipped as before.
+	for idx := namer.start(basePath); ; idx++ {
+		targetPath := path
+		if idx > 0 {
+			targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
+		}
+
+		f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if err == nil {
+			_, writeErr := f.Write(data)
+			closeErr := f.Close()
+			if writeErr != nil || closeErr != nil {
+				// The file is this call's own, and it is not the response: drop it so
+				// a retry does not leave a truncated copy next to the good one.
+				_ = os.Remove(targetPath)
+			}
+			if writeErr != nil {
+				return "", fmt.Errorf("could not write file '%s': %w", targetPath, writeErr)
+			}
+			if closeErr != nil {
+				return "", fmt.Errorf("could not close file '%s': %w", targetPath, closeErr)
+			}
+			namer.advance(basePath, idx+1)
+			return targetPath, nil
+		}
+		if !os.IsExist(err) {
+			return "", fmt.Errorf("could not create file '%s': %w", targetPath, err)
+		}
+	}
+}
+
 func (r *Runner) GetScanOpts() ScanOptions {
 	return r.scanopts
 }
@@ -1880,31 +2093,76 @@ func (r *Runner) process(line targetLine, wg *syncutil.AdaptiveWaitGroup, hp *ht
 		}
 	}
 
-	// Interrupted targets still finish, as the resume checkpoint counts them done; an output failure saves no checkpoint.
 	r.processWith(line, func(work func()) {
-		if r.Err() != nil {
-			return
-		}
 		wg.Add()
 		go func() {
 			defer wg.Done()
-			if r.Err() != nil {
-				return
-			}
 			work()
 		}()
-	}, hp, protocol, scanopts, output)
+	}, hp, protocol, scanopts, output, func() {
+		if r.options.ShowStatistics {
+			r.stats.IncrementCounter("hosts", 1)
+		}
+	})
+}
+
+// hostCounter reports a host once the probes it dispatched have finished: the
+// work pool takes them long before they are sent, so a count taken when they are
+// handed over says 100% while most of the scan has not started. report is nil
+// for the probes derived from a host, which are not hosts of their own.
+//
+// pending starts at one for the dispatch loop, so it cannot reach zero while
+// probes are still being handed over.
+type hostCounter struct {
+	pending atomic.Int64
+	report  func()
+}
+
+func newHostCounter(report func()) *hostCounter {
+	counter := &hostCounter{report: report}
+	counter.pending.Store(1)
+	return counter
+}
+
+// dispatched records one probe handed to the work pool.
+func (c *hostCounter) dispatched() {
+	c.pending.Add(1)
+}
+
+// finished records one probe that has run, or the dispatch loop handing over the
+// last one, and reports the host when the count reaches zero.
+func (c *hostCounter) finished() {
+	if c.pending.Add(-1) == 0 && c.report != nil {
+		c.report()
+	}
 }
 
 // processWith probes line, handing each probe to run: the work pool runs it in
 // a goroutine of its own, a probe found in a response runs it inline.
-func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
+func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result, countHost func()) {
 	protocols := []string{protocol}
 	if scanopts.NoFallback || protocol == httpx.HTTPandHTTPS {
 		protocols = []string{httpx.HTTPS, httpx.HTTP}
 	}
 
 	for target := range r.targetsOf(hp, line) {
+		// the probes of this target are counted as one host, whether it is an
+		// input line, one of the addresses of a range or one path of a line
+		counter := newHostCounter(countHost)
+		runTarget := func(work func()) {
+			counter.dispatched()
+			run(func() {
+				// a probe skipped after an output failure still completes the
+				// host it belongs to
+				defer counter.finished()
+				// an interrupted target still counts as done, as the resume
+				// checkpoint counts it; an output failure saves no checkpoint
+				if r.Err() != nil {
+					return
+				}
+				work()
+			})
+		}
 		// if no custom ports specified then test the default ones
 		if len(customport.Ports) == 0 {
 			for _, method := range scanopts.Methods {
@@ -1914,7 +2172,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					}
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
-					run(func() {
+					runTarget(func() {
 						result := r.analyze(hp, prot, target, method, line, scanopts)
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
@@ -1948,7 +2206,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 					// sleep for delay time
 					time.Sleep(r.options.Delay)
 					target := target
-					run(func() {
+					runTarget(func() {
 						if urlx, err := r.parseURL(target.Host); err != nil {
 							gologger.Warning().Msgf("failed to update port of %v got %v", target.Host, err)
 						} else {
@@ -1964,9 +2222,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 				}
 			}
 		}
-		if r.options.ShowStatistics {
-			r.stats.IncrementCounter("hosts", 1)
-		}
+		counter.finished()
 	}
 }
 
@@ -1981,7 +2237,7 @@ func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, 
 			return
 		}
 		if r.testAndSet(name) {
-			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output)
+			r.processWith(targetLine{Target: name}, inline, hp, protocol, scanopts, output, nil)
 		}
 	}
 }
@@ -2000,7 +2256,7 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 			return
 		}
 		if r.testAndSet(domain) {
-			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output)
+			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
 	}
 }
@@ -2171,9 +2427,36 @@ retry:
 	var authHeaders []string
 	if r.authProvider != nil {
 		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
+			lastCookieHeader := -1
+			if scanopts.Unsafe {
+				// A -H Cookie line is a raw header key in unsafe mode. Merge it
+				// before the auth strategies so a cookie strategy adds to that
+				// one line, unless a header strategy sets Cookie itself, since
+				// that would replace the merged header. In that case merge after
+				// the last Cookie header strategy applies so its value and the
+				// -H cookie stay on one line.
+				for i, strategy := range strategies {
+					s, ok := strategy.(*authx.HeadersAuthStrategy)
+					if !ok {
+						continue
+					}
+					for _, header := range s.Data.Headers {
+						if strings.EqualFold(header.Key, "Cookie") {
+							lastCookieHeader = i
+							break
+						}
+					}
+				}
+				if lastCookieHeader == -1 {
+					httpx.MergeUnsafeCookieHeaders(req.Header)
+				}
+			}
 			before := req.Header.Clone()
-			for _, strategy := range strategies {
+			for i, strategy := range strategies {
 				strategy.ApplyOnRR(req)
+				if i == lastCookieHeader {
+					httpx.MergeUnsafeCookieHeaders(req.Header)
+				}
 				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
 					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
 				}
@@ -2273,24 +2556,33 @@ retry:
 	}
 	// fix the final output url
 	// query auth values are needed on the wire but stay out of the reported URL
-	fullURL := stripQueryAuth(req.String(), queryAuthParams)
+	var rawURL string
+	if r.options.Unsafe {
+		rawURL = req.String()
+	} else {
+		u := *req.Request.URL
+		rawFragment := u.Fragment
+		u.Fragment, u.RawFragment = "", ""
+		rawURL = u.String()
+		if rawFragment != "" {
+			rawURL += "#" + rawFragment
+		}
+	}
+	fullURL := stripQueryAuth(rawURL, queryAuthParams)
 	if parsedURL, errParse := r.parseURL(fullURL); errParse != nil {
 		return Result{URL: URL.String(), Input: origInput, Err: errParse}
-	} else {
-		// unsafe mode keeps the path as sent on the wire, otherwise if the full
-		// url doesn't end with the custom path we pick the original input value
-		if r.options.Unsafe {
-			if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
-				fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
-			} else {
-				fullURL = parsedURL.String()
-			}
+	} else if r.options.Unsafe {
+		// unsafe mode keeps the path as sent on the wire
+		if wireTarget := unsafeWireTarget(requestDump); wireTarget != "" && len(queryAuthParams) == 0 {
+			fullURL = parsedURL.Scheme + "://" + parsedURL.Host + wireTarget
 		} else {
-			if !stringsutil.HasSuffixAny(fullURL, scanopts.RequestURI) {
-				parsedURL.Path = scanopts.RequestURI
-			}
 			fullURL = parsedURL.String()
 		}
+	}
+
+	chainQueryAuth := r.chainQueryAuthParams(resp, queryAuthParams)
+	if len(queryAuthParams) > 0 {
+		requestDump = []byte(stripQueryAuthFromDump(string(requestDump), queryAuthParams))
 	}
 
 	if r.options.Debug || r.options.DebugRequests {
@@ -2299,7 +2591,7 @@ retry:
 	}
 	if (r.options.Debug || r.options.DebugResponse) && resp != nil {
 		gologger.Info().Msgf("Dumped HTTP response for %s\n\n", fullURL)
-		gologger.Print().Msgf("%s", string(resp.Raw))
+		gologger.Print().Msgf("%s", resp.Raw)
 	}
 
 	builder := &strings.Builder{}
@@ -2408,12 +2700,13 @@ retry:
 		builder.WriteRune(']')
 	}
 
+	location := stripQueryAuth(resp.GetHeader("Location"), chainQueryAuth)
 	if scanopts.OutputLocation {
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
-			builder.WriteString(aurora.Magenta(resp.GetHeader("Location")).String())
+			builder.WriteString(aurora.Magenta(location).String())
 		} else {
-			builder.WriteString(resp.GetHeader("Location"))
+			builder.WriteString(location)
 		}
 		builder.WriteRune(']')
 	}
@@ -2475,7 +2768,14 @@ retry:
 			bodyPreview = httputilz.NormalizeSpaces(bodyPreview)
 		}
 		if len(bodyPreview) > r.options.ResponseBodyPreviewSize {
-			bodyPreview = bodyPreview[:r.options.ResponseBodyPreviewSize]
+			runes := 0
+			for i := range bodyPreview {
+				if runes == r.options.ResponseBodyPreviewSize {
+					bodyPreview = bodyPreview[:i]
+					break
+				}
+				runes++
+			}
 		}
 		bodyPreview = strings.TrimSpace(bodyPreview)
 		builder.WriteString(" [")
@@ -2504,18 +2804,20 @@ retry:
 		responseHeaders = normalizeHeaders(resp.Headers)
 	}
 
-	respData := string(resp.Data)
-	if r.options.NoDecode {
-		respData = string(resp.RawData)
+	// The body is only copied into a string where one is read: the copy costs
+	// the whole body, and the common path never needs it.
+	var respData string
+	if r.ditClassifier != nil {
+		respData = responseBodyString(resp, r.options.NoDecode)
 	}
 
 	if scanopts.ResponseInStdout || r.options.OutputMatchCondition != "" || r.options.OutputFilterCondition != "" {
-		serverResponseRaw = string(respData)
+		serverResponseRaw = responseBodyString(resp, r.options.NoDecode)
 		request = string(requestDump)
 		responseHeaders = normalizeHeaders(resp.Headers)
 		rawResponseHeaders = resp.RawHeaders
 	} else if scanopts.Base64ResponseInStdout {
-		serverResponseRaw = stringz.Base64([]byte(respData))
+		serverResponseRaw = stringz.Base64([]byte(responseBodyString(resp, r.options.NoDecode)))
 		request = stringz.Base64(requestDump)
 		responseHeaders = normalizeHeaders(resp.Headers)
 		rawResponseHeaders = stringz.Base64([]byte(resp.RawHeaders))
@@ -2719,11 +3021,12 @@ retry:
 		}
 	}
 
-	var finalURL string
+	var rawFinalURL, finalURL string
 	if resp.HasChain() {
 		// Populate finalURL with the last URL in the chain, but just print it out in CLI mode if OutputLocation is set.
 		// This way, we can still use the finalURL in JSON output.
-		finalURL = resp.GetChainLastURL()
+		rawFinalURL = resp.GetChainLastURL()
+		finalURL = stripQueryAuth(rawFinalURL, chainQueryAuth)
 		if scanopts.OutputLocation {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -2739,8 +3042,8 @@ retry:
 	var faviconData []byte
 	if scanopts.Favicon {
 		var err error
-		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, finalURL, true)
-		faviconURL = stripQueryAuth(faviconURL, queryAuthParams)
+		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, rawFinalURL, true)
+		faviconURL = stripQueryAuth(faviconURL, chainQueryAuth)
 		if err == nil {
 			builder.WriteString(" [")
 			if !scanopts.OutputWithNoColor {
@@ -2753,6 +3056,8 @@ retry:
 			gologger.Warning().Msgf("could not calculate favicon hash for path %v : %s", faviconPath, err)
 		}
 	}
+
+	stripQueryAuthFromChain(resp.Chain, chainQueryAuth)
 
 	hashesMap := make(map[string]interface{})
 	if scanopts.Hashes != "" {
@@ -2854,7 +3159,6 @@ retry:
 			if r.options.OmitBody {
 				resp.Raw = resp.RawHeaders
 			}
-			responsePath = fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
 			// URL.EscapedString returns that can be used as filename
 			respRaw := resp.Raw
 			reqRaw := requestDump
@@ -2868,32 +3172,16 @@ retry:
 			data = append(data, respRaw...)
 			data = append(data, []byte("\n\n\n")...)
 			data = append(data, []byte(fullURL)...)
-			_ = fileutil.CreateFolder(responseBaseDir)
-
-			basePath := strings.TrimSuffix(responsePath, ".txt")
-			var idx int
-			for idx = 0; ; idx++ {
-				targetPath := responsePath
-				if idx > 0 {
-					targetPath = fmt.Sprintf("%s_%d.txt", basePath, idx)
-				}
-				f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-				if err == nil {
-					_, writeErr := f.Write(data)
-					_ = f.Close()
-					if writeErr != nil {
-						gologger.Error().Msgf("Could not write to '%s': %s", targetPath, writeErr)
-					}
-					break
-				}
-				if !os.IsExist(err) {
-					gologger.Error().Msgf("Failed to create file '%s': %s", targetPath, err)
-					break
-				}
-			}
-
-			if idx > 0 {
-				fileNameHash = fmt.Sprintf("%s_%d", hash, idx)
+			// responsePath stays empty unless the write succeeds: the output loop
+			// reads it to know the response is on disk, and a path for a file that
+			// was never written would hide the failure from it.
+			requestedPath := fileutilz.AbsPathOrDefault(filepath.Join(responseBaseDir, domainResponseFile))
+			storedPath, storeErr := writeUniqueResultFile(responseBaseDir, requestedPath, data, &r.storeNamer)
+			if storeErr != nil {
+				gologger.Error().Msgf("%s", storeErr)
+			} else {
+				fileNameHash = strings.TrimSuffix(filepath.Base(storedPath), ".txt")
+				responsePath = storedPath
 			}
 		}
 	}
@@ -3039,7 +3327,7 @@ retry:
 		ChainStatusCodes: chainStatusCodes,
 		Chain:            chainItems,
 		StatusCode:       resp.StatusCode,
-		Location:         resp.GetHeader("Location"),
+		Location:         location,
 		ContentType:      resp.GetHeaderPart("Content-Type", ";"),
 		Title:            title,
 		Generator:        generator,
@@ -3092,6 +3380,9 @@ retry:
 		result.Fqdns = resp.BodyDomains.Fqdns
 		result.Domains = resp.BodyDomains.Domains
 	}
+	// The analyze step stored the response itself when no matcher or filter was
+	// active; the output loop reads this to know it must not store it again.
+	result.StoredResponsePath = responsePath
 	if r.options.Trace {
 		result.Trace = req.TraceInfo
 	}
@@ -3323,6 +3614,54 @@ func extractPotentialFavIconsURLs(resp []byte) (candidates []string, baseHref st
 	return candidates, baseHref, nil
 }
 
+// rateLimitRedirectHeadroom is the queueing one request can see before its last
+// redirect is sent: every hop the client may follow waits for its own slot, so
+// the slack has to scale with the number of hops. It is zero when the limiter is
+// unlimited or redirects are not followed, so a plain probe keeps the timeout
+// the user asked for.
+func rateLimitRedirectHeadroom(options *Options) time.Duration {
+	if !options.FollowRedirects && !options.FollowHostRedirects {
+		return 0
+	}
+	interval := rateLimitInterval(options)
+	if interval == 0 {
+		return 0
+	}
+	// runner.New keeps the client default when this option is not positive.
+	hops := options.MaxRedirects
+	if hops <= 0 {
+		hops = httpx.DefaultOptions.MaxRedirects
+	}
+	return interval * time.Duration(hops)
+}
+
+// rateLimitInterval is the longest a single rate-limit take can wait, which is
+// what a followed redirect may have to wait for its slot. The limiter hands out
+// its whole burst at once and refills it once per period, so a take on an empty
+// bucket waits for the next tick, not for one slot's share of it. Other workers
+// may already be queued ahead, and every refill serves one burst across the
+// whole queue.
+func rateLimitInterval(options *Options) time.Duration {
+	var period time.Duration
+	var burst int
+	if options.RateLimitMinute > 0 {
+		period = time.Minute
+		burst = options.RateLimitMinute
+	} else if options.RateLimit > 0 {
+		period = time.Second
+		burst = options.RateLimit
+	}
+	if burst <= 0 {
+		return 0
+	}
+	waiters := options.Threads
+	if waiters < 1 {
+		waiters = 1
+	}
+	periods := (waiters + burst - 1) / burst
+	return period * time.Duration(periods)
+}
+
 // SaveResumeConfig to file
 func (r *Runner) SaveResumeConfig() error {
 	var resumeCfg ResumeCfg
@@ -3346,14 +3685,7 @@ func (r Result) JSON(scanopts *ScanOptions) string { //nolint
 
 // CSVHeader the CSV headers
 func (r Result) CSVHeader() string { //nolint
-	var header string
-
-	if h, err := gocsv.MarshalString([]Result{}); err == nil {
-		header = h
-	}
-	header = strings.TrimSpace(header)
-
-	return header
+	return csvHeader()
 }
 
 // csvPlainNumber matches a signed decimal number. It cannot run as a formula,
@@ -3362,39 +3694,11 @@ var csvPlainNumber = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?$`)
 
 // CSVRow the CSV Row
 func (r Result) CSVRow(scanopts *ScanOptions) string { //nolint
-	var res string
-
 	if scanopts != nil && len(r.ResponseBody) > scanopts.MaxResponseBodySizeToSave {
 		r.ResponseBody = r.ResponseBody[:scanopts.MaxResponseBodySizeToSave]
 	}
 
-	if row, err := gocsv.MarshalStringWithoutHeaders([]Result{r}); err == nil {
-		reader := csv.NewReader(strings.NewReader(row))
-		records, err := reader.ReadAll()
-		if err == nil && len(records) > 0 {
-			buf := &bytes.Buffer{}
-			writer := csv.NewWriter(buf)
-			for _, record := range records {
-				for i, field := range record {
-					if len(field) > 0 {
-						firstChar := field[0]
-						// NOTE(dwisiswant0): Sanitize (prevent CSV injection).
-						if (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@') && !csvPlainNumber.MatchString(field) {
-							record[i] = "'" + field
-						}
-					}
-				}
-				_ = writer.Write(record) //nolint
-			}
-			writer.Flush()
-			res = buf.String()
-		} else {
-			res = row
-		}
-		res = strings.TrimSpace(res)
-	}
-
-	return res
+	return r.csvRow()
 }
 
 // skipCDNPort reports whether a target is skipped as its ip is a CDN ip and
@@ -3515,13 +3819,26 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 	query, fragment, hasFragment := strings.Cut(query, "#")
 	pairs := strings.Split(query, "&")
 	for _, p := range params {
+		encodedKey := urlutil.ParamEncode(p.Key)
+		encodedValue := urlutil.ParamEncode(p.Value)
+		decodedKey, errDecodedKey := url.QueryUnescape(p.Key)
+		if errDecodedKey != nil {
+			decodedKey = p.Key
+		}
+		decodedValue, errDecodedValue := url.QueryUnescape(p.Value)
+		if errDecodedValue != nil {
+			decodedValue = p.Value
+		}
 		for i := len(pairs) - 1; i >= 0; i-- {
 			key, value, _ := strings.Cut(pairs[i], "=")
+			if (key == p.Key || key == encodedKey) && (value == p.Value || value == encodedValue) {
+				pairs = append(pairs[:i], pairs[i+1:]...)
+				continue
+			}
 			k, errKey := url.QueryUnescape(key)
 			v, errValue := url.QueryUnescape(value)
-			if errKey == nil && errValue == nil && k == p.Key && v == p.Value {
+			if errKey == nil && errValue == nil && (k == p.Key || k == decodedKey) && (v == p.Value || v == decodedValue) {
 				pairs = append(pairs[:i], pairs[i+1:]...)
-				break
 			}
 		}
 	}
@@ -3533,4 +3850,96 @@ func stripQueryAuth(rawURL string, params []authx.KV) string {
 		out += "#" + fragment
 	}
 	return out
+}
+
+// chainQueryAuthParams collects query auth parameters from the initial request
+// and any redirect hops so final_url and Location do not expose secrets applied
+// to the initial target or a redirect destination.
+func (r *Runner) chainQueryAuthParams(resp *httpx.Response, initial []authx.KV) []authx.KV {
+	if r.authProvider == nil || resp == nil {
+		return initial
+	}
+	urls := resp.GetRequestURLs()
+	if len(urls) <= 1 {
+		return initial
+	}
+	seen := make(map[authx.KV]struct{}, len(initial))
+	params := make([]authx.KV, 0, len(initial))
+	addParams := func(kvs []authx.KV) {
+		for _, kv := range kvs {
+			if _, ok := seen[kv]; ok {
+				continue
+			}
+			seen[kv] = struct{}{}
+			params = append(params, kv)
+		}
+	}
+	addParams(initial)
+	for _, requestURL := range urls {
+		if requestURL == "" {
+			continue
+		}
+		parsed, err := url.Parse(requestURL)
+		if err != nil {
+			continue
+		}
+		for _, strategy := range r.authProvider.LookupURL(parsed) {
+			if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
+				addParams(qs.Data.Params)
+			}
+		}
+	}
+	return params
+}
+
+// stripQueryAuthFromChain removes query auth secrets from the chain copies
+// kept for stored responses and JSON output while keeping the wire requests.
+func stripQueryAuthFromChain(chain []pdhttputil.ChainItem, params []authx.KV) {
+	if len(params) == 0 {
+		return
+	}
+	for i := range chain {
+		chain[i].RequestURL = stripQueryAuth(chain[i].RequestURL, params)
+		chain[i].Location = stripQueryAuth(chain[i].Location, params)
+		chain[i].Request = []byte(stripQueryAuthFromDump(string(chain[i].Request), params))
+		chain[i].Response = []byte(stripQueryAuthFromDump(string(chain[i].Response), params))
+	}
+}
+
+// stripQueryAuthFromDump removes query auth secrets from a raw HTTP request
+// or response dump's request target and URL-bearing headers.
+func stripQueryAuthFromDump(dump string, params []authx.KV) string {
+	if dump == "" || len(params) == 0 {
+		return dump
+	}
+	sep := "\r\n"
+	headerEnd := strings.Index(dump, sep+sep)
+	if headerEnd == -1 {
+		sep = "\n"
+		headerEnd = strings.Index(dump, sep+sep)
+	}
+	if headerEnd == -1 {
+		headerEnd = len(dump)
+	}
+	header, rest := dump[:headerEnd], dump[headerEnd:]
+	lines := strings.Split(header, sep)
+	for i, line := range lines {
+		if i == 0 {
+			parts := strings.SplitN(line, " ", 3)
+			if len(parts) == 3 && !strings.HasPrefix(parts[0], "HTTP/") {
+				parts[1] = stripQueryAuth(parts[1], params)
+				lines[i] = strings.Join(parts, " ")
+			}
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "referer", "location", "content-location":
+			lines[i] = name + ":" + stripQueryAuth(value, params)
+		}
+	}
+	return strings.Join(lines, sep) + rest
 }

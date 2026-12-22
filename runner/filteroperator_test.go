@@ -80,3 +80,33 @@ func TestFilterOperatorParse(t *testing.T) {
 		}
 	})
 }
+
+func TestMatchResponseTime(t *testing.T) {
+	target := time.Second
+	for _, tc := range []struct {
+		op     string
+		actual time.Duration
+		want   bool
+	}{
+		{op: ">", actual: target - time.Millisecond, want: false},
+		{op: ">", actual: target, want: false},
+		{op: ">", actual: target + time.Millisecond, want: true},
+		{op: ">=", actual: target - time.Millisecond, want: false},
+		{op: ">=", actual: target, want: true},
+		{op: ">=", actual: target + time.Millisecond, want: true},
+		{op: "<", actual: target - time.Millisecond, want: true},
+		{op: "<", actual: target, want: false},
+		{op: "<", actual: target + time.Millisecond, want: false},
+		{op: "<=", actual: target - time.Millisecond, want: true},
+		{op: "<=", actual: target, want: true},
+		{op: "<=", actual: target + time.Millisecond, want: false},
+		{op: "=", actual: target - time.Millisecond, want: false},
+		{op: "=", actual: target, want: true},
+		{op: "=", actual: target + time.Millisecond, want: false},
+		{op: "!=", actual: target - time.Millisecond, want: true},
+		{op: "!=", actual: target, want: false},
+		{op: "!=", actual: target + time.Millisecond, want: true},
+	} {
+		require.Equal(t, tc.want, matchResponseTime(tc.op, tc.actual, target), "%s with %s vs %s", tc.op, tc.actual, target)
+	}
+}

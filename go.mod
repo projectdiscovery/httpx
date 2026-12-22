@@ -21,28 +21,28 @@ require (
 	github.com/projectdiscovery/asnmap v1.2.0
 	github.com/projectdiscovery/awesome-search-queries v0.0.0-20260104120501-961ef30f7193
 	github.com/projectdiscovery/cdncheck v1.4.0
-	github.com/projectdiscovery/clistats v0.1.11
-	github.com/projectdiscovery/dsl v0.9.6
-	github.com/projectdiscovery/fastdialer v0.6.6
+	github.com/projectdiscovery/clistats v0.1.12
+	github.com/projectdiscovery/dsl v0.9.7
+	github.com/projectdiscovery/fastdialer v0.6.7
 	github.com/projectdiscovery/fdmax v0.0.8
 	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c
-	github.com/projectdiscovery/goconfig v0.0.3
-	github.com/projectdiscovery/goflags v0.2.4
+	github.com/projectdiscovery/goconfig v0.0.4
+	github.com/projectdiscovery/goflags v0.2.5
 	github.com/projectdiscovery/goja v0.0.0-20261209214201-1bd432ee394c
-	github.com/projectdiscovery/gologger v1.1.78
+	github.com/projectdiscovery/gologger v1.1.79
 	github.com/projectdiscovery/govaluate v0.0.0-20261208164851-3660bd5ec956
-	github.com/projectdiscovery/hmap v0.0.108
+	github.com/projectdiscovery/hmap v0.0.109
 	github.com/projectdiscovery/jarm-go v0.0.0-20261024230946-287503242a0b
 	github.com/projectdiscovery/mapcidr v1.1.97
-	github.com/projectdiscovery/networkpolicy v0.1.61
-	github.com/projectdiscovery/ratelimit v0.1.2
-	github.com/projectdiscovery/rawhttp v0.3.4
-	github.com/projectdiscovery/retryablehttp-go v1.3.38
+	github.com/projectdiscovery/networkpolicy v0.1.62
+	github.com/projectdiscovery/ratelimit v0.1.3
+	github.com/projectdiscovery/rawhttp v0.3.5
+	github.com/projectdiscovery/retryablehttp-go v1.3.39
 	github.com/projectdiscovery/rod v0.117.0
-	github.com/projectdiscovery/tlsx v1.5.2
+	github.com/projectdiscovery/tlsx v1.5.3
 	github.com/projectdiscovery/useragent v0.0.110
-	github.com/projectdiscovery/utils v0.12.0
-	github.com/projectdiscovery/wappalyzergo v0.3.13
+	github.com/projectdiscovery/utils v0.12.1
+	github.com/projectdiscovery/wappalyzergo v0.3.14
 	github.com/rs/xid v1.6.0
 	github.com/seh-msft/burpxml v1.0.1
 	github.com/spaolacci/murmur3 v1.1.0
@@ -52,8 +52,8 @@ require (
 	go.mongodb.org/mongo-driver v1.17.10
 	go.uber.org/multierr v1.11.0
 	golang.org/x/exp v0.0.0-20260112195511-716be5621a96
-	golang.org/x/net v0.64.0
-	golang.org/x/text v0.44.0
+	golang.org/x/net v0.65.0
+	golang.org/x/text v0.45.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -61,7 +61,6 @@ require (
 	aead.dev/minisign v0.2.0 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/Masterminds/semver/v3 v3.5.0 // indirect
-	github.com/Mzack9999/gcache v0.0.0-20230410081825-519e28eab057 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
 	github.com/akrylysov/pogreb v0.10.2 // indirect
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect
@@ -167,11 +166,11 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	go.yaml.in/yaml/v4 v4.0.0-rc.2 // indirect
-	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/term v0.48.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	gopkg.in/ini.v1 v1.68.0 // indirect
 )

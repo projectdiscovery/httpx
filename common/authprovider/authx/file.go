@@ -185,7 +185,11 @@ func (c *Cookie) Parse() error {
 	if c.Raw == "" {
 		return fmt.Errorf("raw cookie cannot be empty")
 	}
-	tmp := strings.TrimPrefix(c.Raw, "Set-Cookie: ")
+	const setCookiePrefix = "Set-Cookie:"
+	tmp := strings.TrimSpace(c.Raw)
+	if len(tmp) >= len(setCookiePrefix) && strings.EqualFold(tmp[:len(setCookiePrefix)], setCookiePrefix) {
+		tmp = strings.TrimSpace(tmp[len(setCookiePrefix):])
+	}
 	slice := strings.Split(tmp, ";")
 	if len(slice) == 0 {
 		return fmt.Errorf("invalid raw cookie no ; found")

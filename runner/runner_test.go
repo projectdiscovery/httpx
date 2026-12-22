@@ -1614,14 +1614,15 @@ func TestUnsafeRequestFollowsRedirectPath(t *testing.T) {
 	defer ts.Close()
 
 	options := &Options{
-		Threads:    1,
-		RateLimit:  10,
-		Retries:    0,
-		Timeout:    5,
-		Methods:    http.MethodGet,
-		Delay:      -1,
-		Unsafe:     true,
-		RequestURI: "/start",
+		Threads:         1,
+		RateLimit:       10,
+		Retries:         0,
+		Timeout:         5,
+		Methods:         http.MethodGet,
+		Delay:           -1,
+		Unsafe:          true,
+		FollowRedirects: true,
+		RequestURI:      "/start",
 		OnResult: func(res Result) {
 			mu.Lock()
 			results = append(results, res)
@@ -1867,6 +1868,12 @@ func TestRunner_pathDispatchAfterStop(t *testing.T) {
 			require.LessOrEqual(t, hits.Load(), tt.max)
 		})
 	}
+}
+
+func TestRunner_pathTrimsCommaSeparatedValues(t *testing.T) {
+	r := &Runner{options: &Options{RequestURIs: "/one, /two"}}
+	r.prepareInputPaths()
+	require.Equal(t, []string{"/one", "/two"}, r.options.requestURIs)
 }
 
 func TestRunner_outputFailureSkipsDelay(t *testing.T) {
