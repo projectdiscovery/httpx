@@ -48,9 +48,9 @@ import (
 	"github.com/projectdiscovery/networkpolicy"
 	osutil "github.com/projectdiscovery/utils/os"
 
-	"github.com/projectdiscovery/gcache"
 	"github.com/logrusorgru/aurora"
 	"github.com/pkg/errors"
+	"github.com/projectdiscovery/gcache"
 
 	"github.com/projectdiscovery/clistats"
 	"github.com/projectdiscovery/goconfig"
@@ -86,27 +86,27 @@ import (
 type Runner struct {
 	seenMux sync.Mutex
 	// hostErrorsMux guards the read-modify-write of the counts of HostErrorsCache
-	hostErrorsMux sync.Mutex
-	options            *Options
-	hp                 *httpx.HTTPX
-	wappalyzer         *wappalyzer.Wappalyze
-	cpeDetector        *CPEDetector
-	wpDetector         *WordPressDetector
-	scanopts           ScanOptions
-	hm                 *hybrid.HybridMap
-	excludeCdn         bool
-	stats              clistats.StatisticsClient
-	ratelimiter        *ratelimit.Limiter
-	HostErrorsCache    gcache.Cache[string, int]
-	browser            *Browser
-	ditClassifier *dit.Classifier
-	pHashClusters      []pHashCluster
-	simHashes          gcache.Cache[uint64, []string]
-	httpApiEndpoint    *Server
-	authProvider       authprovider.AuthProvider
+	hostErrorsMux   sync.Mutex
+	options         *Options
+	hp              *httpx.HTTPX
+	wappalyzer      *wappalyzer.Wappalyze
+	cpeDetector     *CPEDetector
+	wpDetector      *WordPressDetector
+	scanopts        ScanOptions
+	hm              *hybrid.HybridMap
+	excludeCdn      bool
+	stats           clistats.StatisticsClient
+	ratelimiter     *ratelimit.Limiter
+	HostErrorsCache gcache.Cache[string, int]
+	browser         *Browser
+	ditClassifier   *dit.Classifier
+	pHashClusters   []pHashCluster
+	simHashes       gcache.Cache[uint64, []string]
+	httpApiEndpoint *Server
+	authProvider    authprovider.AuthProvider
 	// storeNamer remembers the next free suffix per stored response path, so a
 	// repeated response for one URL does not reopen every name already taken.
-	storeNamer storedResponseNamer
+	storeNamer         storedResponseNamer
 	interruptCh        chan struct{}
 	interruptOnce      sync.Once
 	pinnedProxyWarning sync.Once
@@ -561,7 +561,7 @@ func New(options *Options) (*Runner, error) {
 		runner.ditClassifier = ditClassifier
 	}
 
-// authProvider already initialized above
+	// authProvider already initialized above
 
 	if options.HttpApiEndpoint != "" {
 		apiServer := NewServer(options.HttpApiEndpoint, options)
@@ -2361,6 +2361,480 @@ func pinnedKey(key, ip string) string {
 	return key + "\x00" + ip
 }
 
+// probeSend is one attempt's request and answer, built and sent in one place so
+// that two schemes can be in flight at once.
+type probeSend struct {
+	req       *retryablehttp.Request
+	resp      *httpx.Response
+	err       error
+	queryAuth []authx.KV
+	authHdrs  []string
+	// url and protocol are the ones this attempt used, so the attempt the rest of
+	// analyze works from is the one it sends.
+	url      *urlutil.URL
+	protocol string
+}
+
+// alternateAllowed reports whether the policy lets the alternate scheme be
+// sent. A portless input carries no port to compare, so the port the request
+// will actually use comes from the scheme: behind a proxy the request reaches
+// the target port the policy never saw, so the comparison has to be on the
+// effective port rather than on the two explicit ones.
+func (r *Runner) alternateAllowed(input, other *urlutil.URL) bool {
+	if input == nil || other == nil {
+		return false
+	}
+	// The scheme is checked before the same-port shortcut: a policy that denies
+	// the alternate's scheme must not let it through because the port matches.
+	if !r.policySchemeAllowed(other.Scheme) {
+		return false
+	}
+	otherPort := effectivePort(other.URL)
+	if otherPort == "" {
+		return false
+	}
+	if otherPort == effectivePort(input.URL) {
+		// The input check already covered this endpoint.
+		return true
+	}
+	return r.endpointAllowed(other)
+}
+
+// policySchemeAllowed reports whether the policy's scheme lists allow scheme.
+// Validate takes a host, so a policy that carries scheme lists never sees a
+// scheme through it: the scheme has to be asked about on its own, the same way
+// the port a portless input reaches is.
+func (r *Runner) policySchemeAllowed(scheme string) bool {
+	if r.hp == nil || r.hp.NetworkPolicy == nil || scheme == "" {
+		return true
+	}
+	scheme = strings.ToLower(scheme)
+	if _, denied := r.hp.NetworkPolicy.DenySchemeList[scheme]; denied {
+		return false
+	}
+	if len(r.hp.NetworkPolicy.AllowSchemeList) > 0 {
+		_, allowed := r.hp.NetworkPolicy.AllowSchemeList[scheme]
+		return allowed
+	}
+	return true
+}
+
+// endpointAllowed reports whether the policy allows the endpoint a request to u
+// will use. A portless url carries no port for the policy to check and the
+// policy only looks at the ports it is given, so the port the request will
+// actually use comes from the scheme and is checked on its own: the hostname
+// rules match the whole argument, so an anchored allow rule such as
+// ^example\.com$ only matches the bare host and has to keep matching it.
+func (r *Runner) endpointAllowed(u *urlutil.URL) bool {
+	if u == nil {
+		return true
+	}
+	if !r.policySchemeAllowed(u.Scheme) {
+		return false
+	}
+	if !r.hp.NetworkPolicy.Validate(u.Host) {
+		return false
+	}
+	if u.Port() != "" {
+		// The host argument already carried the port the request will use.
+		return true
+	}
+	port, err := strconv.Atoi(effectivePort(u.URL))
+	if err != nil {
+		return true
+	}
+	return r.hp.NetworkPolicy.ValidatePort(port)
+}
+
+// policyDecision is what the network policy leaves of one attempt.
+type policyDecision int
+
+const (
+	// policySend is an endpoint the policy allows.
+	policySend policyDecision = iota
+	// policySendOtherScheme is a denied endpoint whose other scheme is allowed:
+	// the attempt is made on that scheme instead.
+	policySendOtherScheme
+	// policySkipAttempt is a denied endpoint that another attempt covers, so it
+	// is dropped without an error rather than reported as a failed target.
+	policySkipAttempt
+	// policyBlockInput is a denied endpoint with nothing allowed to fall back on.
+	policyBlockInput
+)
+
+// schemeAllowed reports whether the policy allows the endpoint u reaches when
+// it is sent on scheme.
+func (r *Runner) schemeAllowed(u *urlutil.URL, scheme string) bool {
+	other := u.Clone()
+	other.Scheme = scheme
+	return r.endpointAllowed(other)
+}
+
+// fallbackAllowed reports whether the sequential scheme retry may send the other
+// scheme for u. The retry moves to the other scheme's default port, which the
+// policy may deny: it would then switch the attempt back to the scheme already
+// used and send the same request a second time, so a request that changes state
+// would act twice on the target.
+func (r *Runner) fallbackAllowed(u *urlutil.URL, protocol string) bool {
+	if u == nil {
+		return false
+	}
+	return r.endpointAllowed(otherSchemeURL(u, protocol))
+}
+
+// otherScheme is the scheme the race and the sequential fallback try after
+// protocol.
+func otherScheme(protocol string) string {
+	if protocol == httpx.HTTP {
+		return httpx.HTTPS
+	}
+	return httpx.HTTP
+}
+
+// otherSchemeURL is u on the other scheme, on that scheme's default port when u
+// named a default port. The alternate and the sequential fallback reach the
+// other scheme's service rather than the port this attempt used, and the policy
+// has to be asked about the port the request will actually use, so the url is
+// built in one place for both.
+func otherSchemeURL(u *urlutil.URL, protocol string) *urlutil.URL {
+	if u == nil {
+		return nil
+	}
+	other := otherScheme(protocol)
+	otherURL := u.Clone()
+	otherURL.Scheme = other
+	if other == httpx.HTTP && otherURL.Port() == "443" {
+		otherURL.UpdatePort("80")
+	} else if other == httpx.HTTPS && otherURL.Port() == "80" {
+		otherURL.UpdatePort("443")
+	}
+	return otherURL
+}
+
+// decidePolicy reports what may be sent for an attempt on protocol. A portless
+// input carries no port for the policy to check, so the endpoint is resolved
+// from the scheme. A guessed scheme that is denied falls back to the other one
+// rather than dropping the input, an attempt another one covers is skipped
+// quietly, and an input that named the denied scheme is blocked.
+func (r *Runner) decidePolicy(protocol, inputScheme string, guessed bool, u *urlutil.URL) (string, policyDecision) {
+	if r.endpointAllowed(u) {
+		return protocol, policySend
+	}
+	other := otherScheme(protocol)
+	// The other scheme is reached on its own default port, so that is the
+	// endpoint the policy is asked about.
+	if !r.endpointAllowed(otherSchemeURL(u, protocol)) {
+		return protocol, policyBlockInput
+	}
+	switch {
+	case guessed:
+		// The host's scheme is unknown: the allowed scheme is the one tried.
+		return other, policySendOtherScheme
+	case inputScheme == protocol:
+		// The input named the scheme the policy denies.
+		return protocol, policyBlockInput
+	default:
+		// This attempt's scheme is not the input's: -probe, an upgrade, or the
+		// scheme retry. The input's own attempt is the one that reports.
+		return protocol, policySkipAttempt
+	}
+}
+
+// probeTargetHost names the host:port a retry has to re-parse once a scheme race
+// is over. The other scheme is tried on the other default port, so when that
+// attempt is the one kept, a retry has to reach the port that was actually
+// tried: the sequential scheme retry rewrote target.Host the same way.
+func probeTargetHost(host string, tried *urlutil.URL) string {
+	if tried == nil || tried.Port() == "" {
+		return host
+	}
+	// The retry re-parses this, so the path and query the input carried have to
+	// survive the port rewrite: a TLS upgrade of a plaintext 400 would otherwise
+	// ask for "/" instead of the path that was asked.
+	suffix := host
+	// A scheme marker only counts before the path: an input that named its
+	// scheme starts with it, while a "://" inside the path, the query or the
+	// fragment is data, and a query may even begin with one.
+	if i := strings.Index(suffix, "://"); i >= 0 && !strings.ContainsAny(suffix[:i], "/?#") {
+		suffix = suffix[i+3:]
+	} else {
+		// a protocol-relative input names its host after the "//"
+		suffix = strings.TrimPrefix(suffix, "//")
+	}
+	// A fragment is not a path, so its contents do not start one either.
+	if i := strings.IndexAny(suffix, "/?#"); i >= 0 {
+		suffix = suffix[i:]
+	} else {
+		suffix = ""
+	}
+	hostPort := net.JoinHostPort(tried.Hostname(), tried.Port())
+	if tried.User != nil {
+		// The request a retry builds takes its credentials from the url, so a
+		// rewrite that dropped the userinfo would send the upgrade without them.
+		hostPort = tried.User.String() + "@" + hostPort
+	}
+	return hostPort + suffix
+}
+
+// probeSchemes tries the guessed scheme and, when it has not answered by half the
+// timeout, the other one as well, without cancelling the first. The guessed
+// scheme's answer is the one kept when it comes: on a real host the other scheme
+// is usually a redirect to it, so an answer that arrives first would report that
+// redirect instead of the page. A host that answers nothing still costs one and a
+// half timeouts rather than two.
+func (r *Runner) probeSchemes(target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, guessed, other string, timeout time.Duration) probeSend {
+	// The guessed attempt takes its token before it starts and before the timer
+	// runs: the wait for a token is not time the probe had, so it must not bring
+	// the other scheme forward. With the wait counted, a scan whose threads queue
+	// for tokens sends the other scheme for a host that is about to answer.
+	if r.ratelimiter != nil {
+		r.ratelimiter.Take()
+	}
+	guessedCh := make(chan probeSend, 1)
+	go func() {
+		guessedCh <- r.buildAndSend(context.Background(), target, scanopts, hp, method, url, guessed)
+	}()
+
+	otherURL := otherSchemeURL(url, guessed)
+	// The other attempt's request and token wait share a context that ends when
+	// the race discards it: a request still in flight when the guessed answer is
+	// kept is cancelled instead of running on to its timeout and reading a body.
+	otherCtx, stopOther := context.WithCancel(context.Background())
+	otherKept := false
+	defer func() {
+		if !otherKept {
+			stopOther()
+		}
+	}()
+	// The alternate endpoint is gated the way the sequential retry in the merge
+	// base was: -maxhr has to skip a host:port already known to be unresponsive,
+	// and a failed alternate has to count against its own endpoint rather than
+	// against the one the input named.
+	otherHostPort := ""
+	if otherURL.Host != "" {
+		otherHostPort = pinnedKey(net.JoinHostPort(otherURL.Host, otherURL.Port()), target.CustomIP)
+	}
+	inputHostPort := pinnedKey(net.JoinHostPort(url.Host, url.Port()), target.CustomIP)
+	otherGated := func() bool {
+		if otherHostPort == "" || r.options.HostMaxErrors < 0 || !r.HostErrorsCache.Has(otherHostPort) {
+			return false
+		}
+		numberOfErrors, err := r.HostErrorsCache.GetIFPresent(otherHostPort)
+		return err == nil && numberOfErrors >= r.options.HostMaxErrors
+	}
+	otherCh := make(chan probeSend, 1)
+	startOther := func() {
+		if otherGated() {
+			otherCh <- probeSend{err: errOtherGated}
+			return
+		}
+		// The other scheme is tried on the other default port, which the policy
+		// check on the input never saw: a policy that allows 443 and not 80 has
+		// to stop the alternate rather than have the race reach around it.
+		if !r.alternateAllowed(url, otherURL) {
+			otherCh <- probeSend{err: errOtherNotAllowed}
+			return
+		}
+		go func() {
+			if r.ratelimiter != nil && r.ratelimiter.TakeContext(otherCtx) != nil {
+				otherCh <- probeSend{err: errNoSchemeToken}
+				return
+			}
+			otherCh <- r.buildAndSend(otherCtx, target, scanopts, hp, method, otherURL, other)
+		}()
+	}
+	// A request that changes state must not be sent on both schemes: the
+	// alternate is started at the half timeout only for methods a second send
+	// cannot act twice for. For the others it waits for the guessed attempt to
+	// fail, which is the order the merge base sent them in.
+	raceOther := raceableMethod(method)
+
+	timer := time.NewTimer(timeout / 2)
+	defer timer.Stop()
+	var guessedSend probeSend
+	select {
+	case guessedSend = <-guessedCh:
+		// A failed attempt is not an answer: a guessed scheme that refuses
+		// instantly says nothing about the other one, so the other one starts at
+		// once instead of waiting out the half timeout.
+		if guessedSend.err == nil {
+			return guessedSend
+		}
+		startOther()
+	case <-timer.C:
+		if !raceOther {
+			// The method is not safe to send twice: let the guessed attempt
+			// finish, and only a failure starts the other one.
+			guessedSend = <-guessedCh
+			if guessedSend.err == nil {
+				return guessedSend
+			}
+			startOther()
+			break
+		}
+		startOther()
+		// The guessed attempt keeps running with its own timeout, and its answer
+		// is the one kept when it comes: a handshake that is only slower than the
+		// half is still an answer, and it is the answer the target is reported on.
+		guessedSend = <-guessedCh
+		if guessedSend.err == nil {
+			// The other attempt is the one discarded: stop it and wait for it to
+			// return so it cannot outlive the scan and its client. A TLS grab it
+			// started (-ztls -tls-grab) runs after its own request is done, with a
+			// context of its own that stopping the request cannot end, so the
+			// answer that is already decided is not held for it.
+			stopOther()
+			select {
+			case <-otherCh:
+			case <-time.After(discardedGrabGrace):
+			}
+			return guessedSend
+		}
+	}
+	// The guessed scheme did not answer, so the other one's answer is the one to
+	// report, whatever it is.
+	otherSend := <-otherCh
+	if errors.Is(otherSend.err, errNoSchemeToken) || errors.Is(otherSend.err, errOtherGated) || errors.Is(otherSend.err, errOtherNotAllowed) {
+		// the other attempt was never sent: the race was over before it had a
+		// token, or -maxhr already knows its endpoint is unresponsive. The guessed
+		// attempt's failure is what the target reports.
+		return guessedSend
+	}
+	// The caller records a failure of the endpoint the input named, so counting
+	// the alternate here as well would count one failed race twice when both
+	// schemes were tried on the same port.
+	if otherSend.err != nil && otherHostPort != "" && otherHostPort != inputHostPort && r.options.HostMaxErrors >= 0 {
+		r.recordHostError(otherHostPort)
+	}
+	otherKept = true
+	return otherSend
+}
+
+// raceableMethod reports whether a request with method can be sent on both
+// schemes without the server acting on it twice.
+func raceableMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+// discardedGrabGrace is how long a discarded attempt is waited for once it has
+// been stopped. Its request ends at once, but a TLS grab it started runs with a
+// context of its own and cannot be stopped with it, so the answer the race has
+// already decided is not held for the whole grab timeout.
+const discardedGrabGrace = 250 * time.Millisecond
+
+// errNoSchemeToken reports an attempt that was never sent because the race it
+// belonged to ended while it was still queued for a rate-limit token.
+var errNoSchemeToken = errors.New("no rate-limit token for the other scheme")
+
+// errOtherGated reports an attempt that was never sent because -maxhr already
+// counts its endpoint as unresponsive.
+var errOtherGated = errors.New("other scheme skipped as previously unresponsive")
+
+// errOtherNotAllowed reports an attempt that was never sent because the network
+// policy does not allow the port the other scheme is tried on.
+var errOtherNotAllowed = errors.New("other scheme skipped by the network policy")
+
+// buildAndSend builds the request for protocol on url and sends it. The attempt
+// is bounded by the client timeout alone, as it is for a host whose scheme is
+// already known, so a response the client timeout cut is still the answer.
+func (r *Runner) buildAndSend(ctx context.Context, target httpx.Target, scanopts *ScanOptions, hp *httpx.HTTPX, method string, url *urlutil.URL, protocol string) probeSend {
+	out := probeSend{url: url, protocol: protocol}
+	ctx = httpx.WithHost(httpx.WithDialCancel(ctx), url.Hostname(), target.CustomIP)
+	out.req, out.err = hp.NewRequestWithContext(ctx, method, url.String())
+	if out.err != nil {
+		return out
+	}
+
+	if target.CustomHost != "" {
+		out.req.Host = target.CustomHost
+	}
+
+	if !scanopts.LeaveDefaultPorts {
+		switch {
+		case protocol == httpx.HTTP && strings.HasSuffix(out.req.Host, ":80"):
+			out.req.Host = strings.TrimSuffix(out.req.Host, ":80")
+		case protocol == httpx.HTTPS && strings.HasSuffix(out.req.Host, ":443"):
+			out.req.Host = strings.TrimSuffix(out.req.Host, ":443")
+		}
+	}
+
+	hp.SetCustomHeaders(out.req, hp.CustomHeaders)
+
+	// Apply auth strategies if auth provider is configured
+	if r.authProvider != nil {
+		if strategies := r.authProvider.LookupURLX(url); len(strategies) > 0 {
+			lastCookieHeader := -1
+			if scanopts.Unsafe {
+				// A -H Cookie line is a raw header key in unsafe mode. Merge it
+				// before the auth strategies so a cookie strategy adds to that
+				// one line, unless a header strategy sets Cookie itself, since
+				// that would replace the merged header. In that case merge after
+				// the last Cookie header strategy applies so its value and the
+				// -H cookie stay on one line.
+				for i, strategy := range strategies {
+					hs, ok := strategy.(*authx.HeadersAuthStrategy)
+					if !ok {
+						continue
+					}
+					for _, header := range hs.Data.Headers {
+						if strings.EqualFold(header.Key, "Cookie") {
+							lastCookieHeader = i
+							break
+						}
+					}
+				}
+				if lastCookieHeader == -1 {
+					httpx.MergeUnsafeCookieHeaders(out.req.Header)
+				}
+			}
+			before := out.req.Header.Clone()
+			for i, strategy := range strategies {
+				strategy.ApplyOnRR(out.req)
+				if i == lastCookieHeader {
+					httpx.MergeUnsafeCookieHeaders(out.req.Header)
+				}
+				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
+					out.queryAuth = append(out.queryAuth, qs.Data.Params...)
+				}
+			}
+			for name, values := range out.req.Header {
+				if slices.Equal(before[name], values) {
+					continue
+				}
+				separator := ", "
+				if strings.EqualFold(name, "Cookie") {
+					separator = "; "
+				}
+				out.authHdrs = append(out.authHdrs, name+": "+strings.Join(values, separator))
+			}
+		}
+	}
+
+	// We set content-length even if zero to allow net/http to follow 307/308 redirects (it fails on unknown size)
+	if scanopts.RequestBody != "" {
+		out.req.ContentLength = int64(len(scanopts.RequestBody))
+		out.req.Body = httpx.StringBody(scanopts.RequestBody)
+	} else {
+		out.req.ContentLength = 0
+		out.req.Body = nil
+	}
+
+	// with rawhttp we should say to the server to close the connection, otherwise it will remain open
+	if scanopts.Unsafe {
+		out.req.Header.Add("Connection", "close")
+	}
+	out.resp, out.err = hp.Do(out.req, httpx.UnsafeOptions{})
+	if r.options.ShowStatistics {
+		r.stats.IncrementCounter("requests", 1)
+	}
+	return out
+}
+
 func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, method string, input targetLine, scanopts *ScanOptions) Result {
 	origInput := input.key()
 	origProtocol := protocol
@@ -2368,6 +2842,13 @@ func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, 
 		protocol = determineMostLikelySchemeOrder(target.Host)
 	}
 	retried := false
+	// A host whose scheme is unknown is tried with the scheme that is most likely
+	// for it, and the other one starts when that one has not answered by half the
+	// -timeout: a connection that accepts and then never answers would hold the
+	// whole -timeout before the fallback even started. Both attempts are in
+	// flight from then on, and the guessed scheme's answer is the one kept when
+	// it comes, so a host that answers late is reported on its own scheme.
+	schemeRaced := false
 	tlsUpgraded := false
 	// The plaintext attempt is kept until an HTTPS one has actually succeeded.
 	// URL is cloned because the retry rewrites its scheme in place, while the
@@ -2386,6 +2867,9 @@ retry:
 	if err != nil {
 		return Result{URL: target.Host, Input: origInput, Err: err}
 	}
+	// The scheme the input itself named, empty for a bare host, before the
+	// attempt's own scheme replaces it.
+	inputScheme := URL.Scheme
 
 	// check if we have to skip the host:port as a result of a previous failure
 	hostPort := pinnedKey(net.JoinHostPort(URL.Host, URL.Port()), target.CustomIP)
@@ -2404,6 +2888,45 @@ retry:
 
 	URL.Scheme = protocol
 
+	// The scheme is known now, so a portless input has a port the policy can be
+	// asked about: without this the policy sees a bare host and a denied default
+	// port is reached, through a proxy as well as directly.
+	guessedScheme := origProtocol == httpx.HTTPorHTTPS || origProtocol == httpx.HTTPandHTTPS
+	if chosen, decision := r.decidePolicy(protocol, inputScheme, guessedScheme, URL); decision != policySend {
+		switch decision {
+		case policySendOtherScheme:
+			gologger.Debug().Msgf("Network policy denies %s for %s, trying %s\n", protocol, URL.Hostname(), chosen)
+			// The other scheme is reached on its own default port, as the race and
+			// the sequential fallback reach it: an explicit :80 or :443 moves with it.
+			switchedPort := otherSchemeURL(URL, protocol).Port()
+			protocol, URL.Scheme = chosen, chosen
+			if switchedPort != URL.Port() {
+				URL.UpdatePort(switchedPort)
+				// The endpoint moved with the scheme, so the budget that counts is
+				// the switched port's. Counting under the port the input named
+				// gives a host listed on both :80 and :443 a second budget for the
+				// one endpoint it is probed on, and skips the attempt on a budget
+				// that was never spent.
+				hostPort = pinnedKey(net.JoinHostPort(URL.Host, URL.Port()), target.CustomIP)
+				if r.options.HostMaxErrors >= 0 && r.HostErrorsCache.Has(hostPort) {
+					if numberOfErrors, err := r.HostErrorsCache.GetIFPresent(hostPort); err == nil && numberOfErrors >= r.options.HostMaxErrors {
+						return Result{URL: target.Host, Err: errors.New("skipping as previously unresponsive")}
+					}
+				}
+			}
+			// The other scheme is the one the policy denies, so the sequential
+			// fallback must not send it: it would replay a request that changes
+			// state, on a scheme that is not allowed anyway.
+			retried = true
+		case policySkipAttempt:
+			gologger.Debug().Msgf("Network policy denies %s for %s, this attempt is skipped\n", protocol, URL.Hostname())
+			return Result{Input: origInput}
+		default:
+			gologger.Debug().Msgf("Skipping target due to network policy: %s:%s\n", URL.Hostname(), effectivePort(URL.URL))
+			return Result{URL: target.Host, Input: origInput, Err: errors.New("target host is not allowed by network policy")}
+		}
+	}
+
 	if !strings.Contains(target.Host, URL.Port()) {
 		URL.TrimPort()
 	}
@@ -2412,100 +2935,39 @@ retry:
 	if err := URL.MergePath(scanopts.RequestURI, scanopts.Unsafe); err != nil {
 		gologger.Debug().Msgf("failed to merge paths of url %v and %v", URL.String(), scanopts.RequestURI)
 	}
-	var req *retryablehttp.Request
-	ctx := httpx.WithHost(context.Background(), URL.Hostname(), target.CustomIP)
-	req, err = hp.NewRequestWithContext(ctx, method, URL.String())
-	if err != nil {
-		return Result{URL: URL.String(), Input: origInput, Err: err}
-	}
-
-	if target.CustomHost != "" {
-		req.Host = target.CustomHost
-	}
-
-	if !scanopts.LeaveDefaultPorts {
-		switch {
-		case protocol == httpx.HTTP && strings.HasSuffix(req.Host, ":80"):
-			req.Host = strings.TrimSuffix(req.Host, ":80")
-		case protocol == httpx.HTTPS && strings.HasSuffix(req.Host, ":443"):
-			req.Host = strings.TrimSuffix(req.Host, ":443")
+	// Both schemes are tried at once for a host whose scheme is unknown, the
+	// second one starting at the half timeout without cancelling the first, so the
+	// race replaces the sequential scheme retry. Unsafe mode is left out, as its
+	// requests go through rawhttp with no context of their own.
+	var send probeSend
+	if !schemeRaced && origProtocol == httpx.HTTPorHTTPS && r.options.Timeout > 0 && !scanopts.Unsafe {
+		schemeRaced = true
+		other := otherScheme(protocol)
+		send = r.probeSchemes(target, scanopts, hp, method, URL, protocol, other, time.Duration(r.options.Timeout)*time.Second)
+		// The other scheme is tried on the other default port. When it is the
+		// attempt that answered, target.Host has to name the port that was tried,
+		// because a retry below re-parses it: the 400 upgrade of a plaintext answer
+		// goes back through the retry, and it has to reach the TLS service on the
+		// port that answered rather than the one the input named. Only a port that
+		// actually changed needs that: rewriting it otherwise drops the input's
+		// path and query, which the upgrade then asks without.
+		if send.protocol != protocol && send.url != nil && send.url.Port() != URL.Port() {
+			target.Host = probeTargetHost(target.Host, send.url)
 		}
-	}
-
-	hp.SetCustomHeaders(req, hp.CustomHeaders)
-
-	// Apply auth strategies if auth provider is configured
-	var queryAuthParams []authx.KV
-	var authHeaders []string
-	if r.authProvider != nil {
-		if strategies := r.authProvider.LookupURLX(URL); len(strategies) > 0 {
-			lastCookieHeader := -1
-			if scanopts.Unsafe {
-				// A -H Cookie line is a raw header key in unsafe mode. Merge it
-				// before the auth strategies so a cookie strategy adds to that
-				// one line, unless a header strategy sets Cookie itself, since
-				// that would replace the merged header. In that case merge after
-				// the last Cookie header strategy applies so its value and the
-				// -H cookie stay on one line.
-				for i, strategy := range strategies {
-					s, ok := strategy.(*authx.HeadersAuthStrategy)
-					if !ok {
-						continue
-					}
-					for _, header := range s.Data.Headers {
-						if strings.EqualFold(header.Key, "Cookie") {
-							lastCookieHeader = i
-							break
-						}
-					}
-				}
-				if lastCookieHeader == -1 {
-					httpx.MergeUnsafeCookieHeaders(req.Header)
-				}
-			}
-			before := req.Header.Clone()
-			for i, strategy := range strategies {
-				strategy.ApplyOnRR(req)
-				if i == lastCookieHeader {
-					httpx.MergeUnsafeCookieHeaders(req.Header)
-				}
-				if qs, ok := strategy.(*authx.QueryAuthStrategy); ok {
-					queryAuthParams = append(queryAuthParams, qs.Data.Params...)
-				}
-			}
-			for name, values := range req.Header {
-				if slices.Equal(before[name], values) {
-					continue
-				}
-				separator := ", "
-				if strings.EqualFold(name, "Cookie") {
-					separator = "; "
-				}
-				authHeaders = append(authHeaders, name+": "+strings.Join(values, separator))
-			}
-		}
-	}
-
-	// We set content-length even if zero to allow net/http to follow 307/308 redirects (it fails on unknown size)
-	if scanopts.RequestBody != "" {
-		req.ContentLength = int64(len(scanopts.RequestBody))
-		req.Body = httpx.StringBody(scanopts.RequestBody)
+		// Both schemes have had their own timeout by the time the race returns,
+		// answered or not, so the sequential scheme retry has nothing left to do.
+		retried = true
 	} else {
-		req.ContentLength = 0
-		req.Body = nil
+		if r.ratelimiter != nil {
+			r.ratelimiter.Take()
+		}
+		send = r.buildAndSend(context.Background(), target, scanopts, hp, method, URL, protocol)
 	}
-
-	if r.ratelimiter != nil {
-		r.ratelimiter.Take()
-	}
-
-	// with rawhttp we should say to the server to close the connection, otherwise it will remain open
-	if scanopts.Unsafe {
-		req.Header.Add("Connection", "close")
-	}
-	resp, err := hp.Do(req, httpx.UnsafeOptions{})
-	if r.options.ShowStatistics {
-		r.stats.IncrementCounter("requests", 1)
+	URL, protocol = send.url, send.protocol
+	req, resp, err := send.req, send.resp, send.err
+	queryAuthParams, authHeaders := send.queryAuth, send.authHdrs
+	if err != nil && req == nil {
+		return Result{URL: URL.String(), Input: origInput, Err: err}
 	}
 	// Fall back to the response already in hand rather than asking again: a
 	// transient or one-shot service may not answer a second time.
@@ -2519,7 +2981,8 @@ retry:
 	// handshake: a port that does not speak TLS fails there and the response
 	// kept above is restored. Unsafe mode bypasses the scheme retry entirely.
 	if err == nil && !tlsUpgraded && !scanopts.Unsafe && origProtocol == httpx.HTTPorHTTPS &&
-		protocol == httpx.HTTP && resp != nil && resp.StatusCode == http.StatusBadRequest {
+		protocol == httpx.HTTP && resp != nil && resp.StatusCode == http.StatusBadRequest &&
+		r.schemeAllowed(URL, httpx.HTTPS) {
 		keptResp, keptReq, keptURL, keptProtocol = resp, req, URL.Clone(), protocol
 		protocol = httpx.HTTPS
 		tlsUpgraded = true
@@ -2642,23 +3105,19 @@ retry:
 		splitErr := strings.Split(errString, ":")
 		errString = strings.TrimSpace(splitErr[len(splitErr)-1])
 
-		if !retried && origProtocol == httpx.HTTPorHTTPS {
-			// switch protocol and adjust port accordingly
-			if protocol == httpx.HTTPS {
-				protocol = httpx.HTTP
-				// if port is 443 (default HTTPS), switch to 80 (default HTTP)
-				if URL.Port() == "443" {
-					URL.UpdatePort("80")
-					target.Host = net.JoinHostPort(URL.Hostname(), "80")
-				}
-			} else {
-				protocol = httpx.HTTPS
-				// if port is 80 (default HTTP), switch to 443 (default HTTPS)
-				if URL.Port() == "80" {
-					URL.UpdatePort("443")
-					target.Host = net.JoinHostPort(URL.Hostname(), "443")
-				}
+		// The fallback endpoint may be one the policy denies. The retry would
+		// then be switched back to the scheme this attempt already used, and the
+		// same request would go out twice: only a scheme the policy allows is
+		// retried.
+		if !retried && origProtocol == httpx.HTTPorHTTPS && r.fallbackAllowed(URL, protocol) {
+			// switch protocol and adjust the port accordingly: the fallback
+			// reaches the other scheme's default port, and a retry re-parses
+			// target.Host, so it has to name the port that is tried.
+			fallback := otherSchemeURL(URL, protocol)
+			if fallback.Port() != URL.Port() {
+				target.Host = probeTargetHost(target.Host, fallback)
 			}
+			URL, protocol = fallback, fallback.Scheme
 			retried = true
 			goto retry
 		}
@@ -3324,61 +3783,61 @@ retry:
 	}
 
 	result := Result{
-		Timestamp:        time.Now(),
-		Request:          request,
-		LinkRequest:      linkRequest,
-		ResponseHeaders:  responseHeaders,
-		RawHeaders:       rawResponseHeaders,
-		Scheme:           parsed.Scheme,
-		Port:             finalPort,
-		Path:             finalPath,
-		Raw:              resp.Raw,
-		URL:              fullURL,
-		Input:            origInput,
-		ContentLength:    resp.ContentLength,
-		ChainStatusCodes: chainStatusCodes,
-		Chain:            chainItems,
-		StatusCode:       resp.StatusCode,
-		Location:         location,
-		ContentType:      resp.GetHeaderPart("Content-Type", ";"),
-		Title:            title,
-		Generator:        generator,
-		str:              builder.String(),
-		VHost:            isvhost,
-		WebServer:        serverHeader,
-		ResponseBody:     serverResponseRaw,
-		BodyPreview:      bodyPreview,
-		WebSocket:        isWebSocket,
-		TLSData:          resp.TLSData,
-		CSPData:          resp.CSPData,
-		Pipeline:         pipeline,
-		HTTP2:            http2,
-		Method:           method,
-		Host:             parsed.Hostname(),
-		HostIP:           ip,
-		A:                ips4,
-		AAAA:             ips6,
-		CNAMEs:           cnames,
-		CDN:              isCDN,
-		CDNName:          cdnName,
-		CDNType:          cdnType,
-		ResponseTime:     resp.Duration.String(),
-		Technologies:     technologies,
-		FinalURL:         finalURL,
-		FavIconMMH3:      faviconMMH3,
-		FavIconMD5:       faviconMD5,
-		FaviconPath:      faviconPath,
-		FaviconURL:       faviconURL,
-		Hashes:           hashesMap,
-		Extracts:         extractResult,
-		JarmHash:         jarmhash,
-		Lines:            resp.Lines,
-		Words:            resp.Words,
-		ASN:              asnResponse,
-		ExtractRegex:     extractRegex,
-		ScreenshotBytes:  screenshotBytes,
-		HeadlessBody:     headlessBody,
-		KnowledgeBase: r.classifyPage(headlessBody, respData, pHash),
+		Timestamp:         time.Now(),
+		Request:           request,
+		LinkRequest:       linkRequest,
+		ResponseHeaders:   responseHeaders,
+		RawHeaders:        rawResponseHeaders,
+		Scheme:            parsed.Scheme,
+		Port:              finalPort,
+		Path:              finalPath,
+		Raw:               resp.Raw,
+		URL:               fullURL,
+		Input:             origInput,
+		ContentLength:     resp.ContentLength,
+		ChainStatusCodes:  chainStatusCodes,
+		Chain:             chainItems,
+		StatusCode:        resp.StatusCode,
+		Location:          location,
+		ContentType:       resp.GetHeaderPart("Content-Type", ";"),
+		Title:             title,
+		Generator:         generator,
+		str:               builder.String(),
+		VHost:             isvhost,
+		WebServer:         serverHeader,
+		ResponseBody:      serverResponseRaw,
+		BodyPreview:       bodyPreview,
+		WebSocket:         isWebSocket,
+		TLSData:           resp.TLSData,
+		CSPData:           resp.CSPData,
+		Pipeline:          pipeline,
+		HTTP2:             http2,
+		Method:            method,
+		Host:              parsed.Hostname(),
+		HostIP:            ip,
+		A:                 ips4,
+		AAAA:              ips6,
+		CNAMEs:            cnames,
+		CDN:               isCDN,
+		CDNName:           cdnName,
+		CDNType:           cdnType,
+		ResponseTime:      resp.Duration.String(),
+		Technologies:      technologies,
+		FinalURL:          finalURL,
+		FavIconMMH3:       faviconMMH3,
+		FavIconMD5:        faviconMD5,
+		FaviconPath:       faviconPath,
+		FaviconURL:        faviconURL,
+		Hashes:            hashesMap,
+		Extracts:          extractResult,
+		JarmHash:          jarmhash,
+		Lines:             resp.Lines,
+		Words:             resp.Words,
+		ASN:               asnResponse,
+		ExtractRegex:      extractRegex,
+		ScreenshotBytes:   screenshotBytes,
+		HeadlessBody:      headlessBody,
+		KnowledgeBase:     r.classifyPage(headlessBody, respData, pHash),
 		TechnologyDetails: technologyDetails,
 		Resolvers:         resolvers,
 		RequestRaw:        requestDump,
