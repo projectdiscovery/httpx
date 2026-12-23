@@ -1,7 +1,11 @@
 package httpx
 
 import (
+	"bytes"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -188,4 +192,36 @@ func TestDecodeDataCaseInsensitiveHeaderAndExactCharsets(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, bodyBig5, got)
 	})
+}
+
+// The content length of a response without a Content-Length header is the size
+// of the body as it was sent, not of its UTF-8 conversion.
+func TestDoContentLengthOfNonUTF8Body(t *testing.T) {
+	// U+4E2D U+6587 takes 4 bytes in GBK and 6 in UTF-8
+	body := bytes.Repeat([]byte{0xD6, 0xD0, 0xCE, 0xC4}, 40)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=gbk")
+		if r.URL.Path == "/fixed" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		} else {
+			// flushing before the body makes the response chunked
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+		}
+		_, _ = w.Write(body)
+	}))
+	defer ts.Close()
+
+	ht, err := New(&DefaultOptions)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	for _, path := range []string{"/fixed", "/chunked"} {
+		req, err := ht.NewRequest(http.MethodGet, ts.URL+path)
+		require.NoError(t, err)
+		resp, err := ht.Do(req, UnsafeOptions{})
+		require.NoError(t, err)
+		require.Equal(t, strings.Repeat("中文", 40), string(resp.Data), path)
+		require.Equal(t, len(body), resp.ContentLength, path)
+	}
 }
