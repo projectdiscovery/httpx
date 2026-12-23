@@ -5,6 +5,8 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,17 +59,98 @@ func TestNonStandardPortWithCredentialsProbesHTTPSFirst(t *testing.T) {
 }
 
 func TestShouldPreferHTTPSForCredentials(t *testing.T) {
-	opts := &Options{
-		CustomHeaders: []string{"Authorization: Bearer tok"},
-		Threads:       1,
-		Timeout:       5,
-		Silent:        true,
-	}
-	r, err := New(opts)
+	authFile := filepath.Join(t.TempDir(), "secrets.yaml")
+	err := os.WriteFile(authFile, []byte(`id: test-auth
+info:
+  name: test
+static:
+  - type: Header
+    domains:
+      - secret.example.com:8443
+      - secret.example.com
+    headers:
+      - key: X-Custom-Secret
+        value: top-secret
+`), 0o600)
 	require.NoError(t, err)
-	defer r.Close()
 
-	require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "127.0.0.1:8443"))
-	require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "example.com:8080"))
-	require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "example.com:80"))
+	t.Run("custom credential headers and port 80", func(t *testing.T) {
+		for _, hdr := range []string{
+			"Authorization: Bearer tok",
+			"Proxy-Authorization: Basic dXNlcjpwYXNz",
+			"Cookie: session=abc",
+			"X-Api-Key: k123",
+			"Api-Key: k456",
+		} {
+			r, err := New(&Options{
+				CustomHeaders: []string{hdr},
+				Threads:       1,
+				Timeout:       5,
+				Silent:        true,
+			})
+			require.NoError(t, err)
+			require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "127.0.0.1:8443"), "header %q", hdr)
+			require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "example.com:8080"), "header %q", hdr)
+			require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "example.com:80"), "header %q on :80", hdr)
+			r.Close()
+		}
+	})
+
+	t.Run("unsafe mode raw header key", func(t *testing.T) {
+		r, err := New(&Options{
+			CustomHeaders: []string{"Authorization: Bearer raw-tok"},
+			Unsafe:        true,
+			Threads:       1,
+			Timeout:       5,
+			Silent:        true,
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "127.0.0.1:8443"))
+		require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "127.0.0.1:80"))
+	})
+
+	t.Run("URL userinfo", func(t *testing.T) {
+		r, err := New(&Options{
+			Threads: 1,
+			Timeout: 5,
+			Silent:  true,
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "user@127.0.0.1:8443"))
+		require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "user:pass@127.0.0.1:8443"))
+		require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "127.0.0.1:8443"))
+	})
+
+	t.Run("auth provider secret file matching and non-matching hosts", func(t *testing.T) {
+		r, err := New(&Options{
+			SecretFile: authFile,
+			Threads:    1,
+			Timeout:    5,
+			Silent:     true,
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		require.True(t, r.shouldPreferHTTPSForCredentials(r.hp, "secret.example.com:8443"))
+		require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "other.example.com:8443"))
+		require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "secret.example.com:80"))
+	})
+
+	t.Run("non-credential custom header stays HTTP first", func(t *testing.T) {
+		r, err := New(&Options{
+			CustomHeaders: []string{"User-Agent: x"},
+			Threads:       1,
+			Timeout:       5,
+			Silent:        true,
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "127.0.0.1:8443"))
+		require.False(t, r.shouldPreferHTTPSForCredentials(r.hp, "example.com:8080"))
+	})
 }

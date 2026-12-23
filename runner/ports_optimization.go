@@ -59,14 +59,8 @@ func hasRequestCredentials(hp *httpx.HTTPX, authProvider authprovider.AuthProvid
 			}
 		}
 	}
-	if authProvider != nil && rawURL != nil {
-		probeURL := rawURL.Clone()
-		if probeURL.Scheme == "" {
-			probeURL.Scheme = httpx.HTTPS
-		}
-		if len(authProvider.LookupURLX(probeURL)) > 0 {
-			return true
-		}
+	if authProvider != nil && rawURL != nil && len(authProvider.LookupURLX(rawURL)) > 0 {
+		return true
 	}
 	return false
 }
