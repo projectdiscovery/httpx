@@ -1615,10 +1615,11 @@ func (r *Runner) RunEnumeration() {
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
 					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
 						r.setOutputError(err)
+					} else {
+						resp.ScreenshotPath = screenshotPath
+						resp.ScreenshotPathRel = screenshotPathRel
 					}
 
-					resp.ScreenshotPath = screenshotPath
-					resp.ScreenshotPathRel = screenshotPathRel
 					if r.scanopts.NoScreenshotBytes {
 						resp.ScreenshotBytes = []byte{}
 					}
