@@ -2230,6 +2230,9 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 						if scanopts.TLSProbe && result.TLSData != nil {
 							r.probeTLSNames(result, hp, wantedProtocol, scanopts, output)
 						}
+						if scanopts.CSPProbe && result.CSPData != nil {
+							r.probeCSPDomains(result, hp, wantedProtocol, scanopts, output)
+						}
 					})
 				}
 			}
