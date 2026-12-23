@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +25,7 @@ import (
 	unitutils "github.com/projectdiscovery/utils/unit"
 	updateutils "github.com/projectdiscovery/utils/update"
 	urlutil "github.com/projectdiscovery/utils/url"
+	"golang.org/x/net/idna"
 )
 
 const (
@@ -77,11 +81,7 @@ func NewUploadWriterCallback(ctx context.Context, creds *pdcpauth.PDCPCredential
 	tmp.Update()
 	u.uploadURL = tmp.URL
 
-	// create http client
-	opts := retryablehttp.DefaultOptionsSingle
-	opts.NoAdjustTimeout = true
-	opts.Timeout = time.Duration(3) * time.Minute
-	u.client = retryablehttp.NewClient(opts)
+	u.client = newUploadClient()
 	// start auto commit
 	// upload every 1 minute or when buffer is full
 	go u.autoCommit(ctx)
@@ -256,6 +256,75 @@ func (u *UploadWriter) getRequest(bin []byte) (*retryablehttp.Request, error) {
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "application/json")
 	return req, nil
+}
+
+// newUploadClient returns the client that uploads results to the cloud.
+func newUploadClient() *retryablehttp.Client {
+	opts := retryablehttp.DefaultOptionsSingle
+	opts.NoAdjustTimeout = true
+	opts.Timeout = time.Duration(3) * time.Minute
+	client := retryablehttp.NewClient(opts)
+	for _, c := range []*http.Client{client.HTTPClient, client.HTTPClient2} {
+		if c != nil {
+			c.CheckRedirect = checkUploadRedirect
+		}
+	}
+	return client
+}
+
+// checkUploadRedirect keeps the API key and team id off a redirect to
+// another host, or from https to plain http. net/http copies custom
+// headers to every redirect target and only drops its own sensitive ones,
+// so without this the key would follow a redirect anywhere.
+func checkUploadRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 || req.URL == nil || via[0].URL == nil {
+		return nil
+	}
+	// net/http copies the first request's headers to every hop, so check
+	// the whole chain: once a hop has left the upload host, a later hop back
+	// to it still goes where the other host chose, and must not get the key.
+	for _, hop := range append(via[1:len(via):len(via)], req) {
+		if hop.URL == nil || !staysOnUploadHost(via[0].URL, hop.URL) {
+			req.Header.Del(pdcpauth.ApiKeyHeaderName)
+			req.Header.Del(teamIDHeader)
+			break
+		}
+	}
+	return nil
+}
+
+// staysOnUploadHost reports whether a redirect hop to next keeps to the
+// upload host or a subdomain of it, without going from https to plain http.
+func staysOnUploadHost(origin, next *url.URL) bool {
+	if origin.Scheme == "https" && next.Scheme != "https" {
+		return false
+	}
+	return isDomainOrSubdomain(next.Hostname(), origin.Hostname())
+}
+
+// isDomainOrSubdomain reports whether sub is parent or a subdomain of it,
+// the rule net/http applies to its own sensitive headers on redirect.
+func isDomainOrSubdomain(sub, parent string) bool {
+	sub, parent = normalizeHost(sub), normalizeHost(parent)
+	if sub == parent {
+		return true
+	}
+	// an IP address, or a zoned IPv6 address, is never a subdomain
+	if strings.ContainsAny(sub, ":%") || net.ParseIP(sub) != nil || net.ParseIP(parent) != nil {
+		return false
+	}
+	return strings.HasSuffix(sub, "."+parent)
+}
+
+func normalizeHost(host string) string {
+	// convert before lowercasing, as net/http does before it dials
+	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+		host = ascii
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".")
 }
 
 // appendResultLine writes line and its trailing newline to buff, flushing
