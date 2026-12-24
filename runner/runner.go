@@ -1607,16 +1607,19 @@ func (r *Runner) RunEnumeration() {
 					}
 				}
 
-				if r.scanopts.Screenshot {
+				// A failed screenshot has no image: writing it would leave an empty
+				// file that the index and the HTML summary point at.
+				if r.scanopts.Screenshot && len(resp.ScreenshotBytes) > 0 {
 					screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 					screenshotPath = fileutilz.AbsPathOrDefault(filepath.Join(screenshotBaseDir, screenshotResponseFile))
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
 					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
 						r.setOutputError(err)
+					} else {
+						resp.ScreenshotPath = screenshotPath
+						resp.ScreenshotPathRel = screenshotPathRel
 					}
 
-					resp.ScreenshotPath = screenshotPath
-					resp.ScreenshotPathRel = screenshotPathRel
 					if r.scanopts.NoScreenshotBytes {
 						resp.ScreenshotBytes = []byte{}
 					}
@@ -1633,7 +1636,8 @@ func (r *Runner) RunEnumeration() {
 					r.writeOutput(&indexScreenshotFile, indexData)
 				}
 
-				if r.scanopts.StoreVisionReconClusters {
+				// Without an image there is no perception hash to compare.
+				if r.scanopts.StoreVisionReconClusters && resp.ScreenshotPath != "" {
 					foundCluster := false
 					pHash, _ := resp.KnowledgeBase["pHash"].(uint64)
 					for i, cluster := range r.pHashClusters {
