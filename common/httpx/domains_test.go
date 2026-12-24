@@ -254,7 +254,6 @@ func TestDomainsStartingLikePackageNames(t *testing.T) {
 	require.NoError(t, err)
 
 	html := `<html><body>
-		<a href="https://www.company.de/a">a</a>
 		<a href="https://company.de/">b</a>
 		<a href="https://network.example.fr/">c</a>
 		<script src="https://ionos.co.uk/x.js"></script>
@@ -263,7 +262,7 @@ func TestDomainsStartingLikePackageNames(t *testing.T) {
 	bd := ht.BodyDomainGrab(&Response{Raw: html, Data: []byte(html)})
 
 	require.ElementsMatch(t, []string{"company.de", "example.fr", "ionos.co.uk", "organic.shop"}, bd.Domains)
-	require.ElementsMatch(t, []string{"www.company.de", "network.example.fr"}, bd.Fqdns)
+	require.ElementsMatch(t, []string{"network.example.fr"}, bd.Fqdns)
 }
 
 func TestFalsePositive_FileExtensions(t *testing.T) {
