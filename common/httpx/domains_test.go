@@ -247,6 +247,24 @@ func TestFalsePositive_PackageNames(t *testing.T) {
 	}
 }
 
+// Only a leading com, net, io or org label marks a package name, not a domain
+// that starts with the same letters.
+func TestDomainsStartingLikePackageNames(t *testing.T) {
+	ht, err := New(&DefaultOptions)
+	require.NoError(t, err)
+
+	html := `<html><body>
+		<a href="https://company.de/">b</a>
+		<a href="https://network.example.fr/">c</a>
+		<script src="https://ionos.co.uk/x.js"></script>
+		<script>var u = "organic.shop";</script>
+	</body></html>`
+	bd := ht.BodyDomainGrab(&Response{Raw: html, Data: []byte(html)})
+
+	require.ElementsMatch(t, []string{"company.de", "example.fr", "ionos.co.uk", "organic.shop"}, bd.Domains)
+	require.ElementsMatch(t, []string{"network.example.fr"}, bd.Fqdns)
+}
+
 func TestFalsePositive_FileExtensions(t *testing.T) {
 	ht, err := New(&DefaultOptions)
 	require.Nil(t, err)
