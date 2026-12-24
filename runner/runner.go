@@ -2367,6 +2367,7 @@ func (r *Runner) analyze(hp *httpx.HTTPX, protocol string, target httpx.Target, 
 	if protocol == httpx.HTTPorHTTPS || protocol == httpx.HTTPandHTTPS {
 		protocol = determineMostLikelySchemeOrder(target.Host)
 	}
+	guessedProtocol := protocol
 	retried := false
 	tlsUpgraded := false
 	// The plaintext attempt is kept until an HTTPS one has actually succeeded.
@@ -2518,7 +2519,9 @@ retry:
 	// Attempt HTTPS through the normal client path, which starts with the same
 	// handshake: a port that does not speak TLS fails there and the response
 	// kept above is restored. Unsafe mode bypasses the scheme retry entirely.
-	if err == nil && !tlsUpgraded && !scanopts.Unsafe && origProtocol == httpx.HTTPorHTTPS &&
+	// Only a target first tried as plaintext is upgraded: a plaintext answer to
+	// one first tried as HTTPS means HTTPS has already failed there.
+	if err == nil && !tlsUpgraded && guessedProtocol == httpx.HTTP && !scanopts.Unsafe && origProtocol == httpx.HTTPorHTTPS &&
 		protocol == httpx.HTTP && resp != nil && resp.StatusCode == http.StatusBadRequest {
 		keptResp, keptReq, keptURL, keptProtocol = resp, req, URL.Clone(), protocol
 		protocol = httpx.HTTPS
