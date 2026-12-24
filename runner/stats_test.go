@@ -4,6 +4,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
 	"testing"
 	"time"
 
@@ -54,4 +56,28 @@ func TestStatsSummaryWithoutTotal(t *testing.T) {
 	summary := makePrintCallback()(stats).(string)
 	require.Contains(t, summary, "Hosts: 3\n")
 	require.NotContains(t, summary, "%")
+}
+
+func TestMakePrintCallbackRPSUsesInterval(t *testing.T) {
+	stats, err := clistats.New()
+	require.NoError(t, err)
+	// Scan started 100s ago; previously dividing the interval increment by total
+	// elapsed time (~100s) yielded RPS: 0 even at ~100 req/s.
+	stats.AddStatic("startedAt", time.Now().Add(-100*time.Second))
+	stats.AddStatic("totalHosts", 100)
+	stats.AddCounter("hosts", 10)
+	stats.AddCounter("requests", 500)
+
+	cb := makePrintCallback()
+	_ = cb(stats)
+
+	time.Sleep(250 * time.Millisecond)
+	stats.IncrementCounter("requests", 25)
+	summary := cb(stats).(string)
+
+	m := regexp.MustCompile(`RPS: (\d+)`).FindStringSubmatch(summary)
+	require.Len(t, m, 2, "expected RPS in summary %q", summary)
+	rps, err := strconv.Atoi(m[1])
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, rps, 40, "expected interval RPS near 100, got %d in %q", rps, summary)
 }
