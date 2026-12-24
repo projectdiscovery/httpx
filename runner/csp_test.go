@@ -3,9 +3,13 @@ package runner
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
+	customport "github.com/projectdiscovery/httpx/common/customports"
+	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,6 +51,39 @@ func TestCSPProbeProbesCSPDomainsOfEveryTarget(t *testing.T) {
 	r.RunEnumeration()
 
 	for _, domain := range []string{"csp-one.invalid", "cdn.csp-one.invalid", "csp-two.invalid", "cdn.csp-two.invalid"} {
+		require.True(t, r.seen(domain), "CSP domain %s was not probed", domain)
+	}
+}
+
+// -csp-probe probes the CSP domains with -ports too, as -tls-probe does.
+func TestCSPProbeProbesCSPDomainsWithCustomPorts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self' https://cdn.csp-ports.invalid")
+	}))
+	defer srv.Close()
+	srvURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	port, err := strconv.Atoi(srvURL.Port())
+	require.NoError(t, err)
+
+	oldPorts := customport.Ports
+	customport.Ports = map[int]string{port: httpx.HTTP}
+	defer func() { customport.Ports = oldPorts }()
+
+	r, err := New(&Options{
+		Threads:         5,
+		RateLimit:       100,
+		Timeout:         2,
+		Methods:         http.MethodGet,
+		Delay:           -1,
+		CSPProbe:        true,
+		InputTargetHost: []string{srvURL.Hostname()},
+	})
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	for _, domain := range []string{"csp-ports.invalid", "cdn.csp-ports.invalid"} {
 		require.True(t, r.seen(domain), "CSP domain %s was not probed", domain)
 	}
 }
