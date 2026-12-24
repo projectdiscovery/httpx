@@ -3,6 +3,7 @@ package httpx
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -84,7 +85,13 @@ func parsePotentialDomains(fqdns, domains map[string]struct{}, data string) {
 	// we extracts only potential domains
 	for _, t := range tokens {
 		if isPotentialDomain(t) {
-			if dn, err := publicsuffix.Parse(extractDomain(t)); err == nil {
+			host := extractDomain(t)
+			// an ip has no registrable domain, its last two octets are not one
+			if net.ParseIP(host) != nil {
+				fqdns[host] = struct{}{}
+				continue
+			}
+			if dn, err := publicsuffix.Parse(host); err == nil {
 				domains[dn.SLD+"."+dn.TLD] = struct{}{}
 				if dn.TRD != "" {
 					fqdns[dn.String()] = struct{}{}
