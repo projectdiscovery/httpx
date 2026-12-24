@@ -696,9 +696,10 @@ get_response:
 			}
 		}
 
-		// if we have a body, then use the number of bytes in the body if the length is still zero
-		if resp.ContentLength <= 0 && len(respbody) > 0 {
-			resp.ContentLength = len(respbody)
+		// if we have a body, then use the number of bytes in the body if the length is still zero;
+		// the undecoded one, as converting the charset to UTF-8 changes the size
+		if resp.ContentLength <= 0 && len(rawbody) > 0 {
+			resp.ContentLength = len(rawbody)
 		}
 	}
 
