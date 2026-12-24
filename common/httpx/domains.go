@@ -629,7 +629,7 @@ func isValidDomain(d string) bool {
 	}
 
 	// simple hack for android/ios package name
-	if stringsutil.HasPrefixAny(d, "com", "net", "io", "org") && !stringsutil.HasSuffixAny(d, "com", "net", "io", "org") {
+	if stringsutil.HasPrefixAny(d, "com.", "net.", "io.", "org.") && !stringsutil.HasSuffixAny(d, "com", "net", "io", "org") {
 		return false
 	}
 	return true
