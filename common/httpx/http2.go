@@ -39,11 +39,9 @@ func (h *HTTPX) SupportHTTP2(protocol, method, targetURL string) bool {
 			return false
 		}
 
-		err = freeHTTPResources(httpresp)
-		if err != nil {
-			gologger.Error().Msgf("%s", err)
-			return false
-		}
+		// After a 101 the body is the connection itself: no timeout covers reading
+		// it, and the server may never close it, so close it without draining.
+		_ = httpresp.Body.Close()
 
 		return httpresp.StatusCode == http.StatusSwitchingProtocols
 	}
