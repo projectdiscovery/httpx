@@ -80,3 +80,46 @@ func TestURLDefaultPortPreservesEncoding(t *testing.T) {
 	require.Equal(t, "example.com",
 		RemoveURLDefaultPort("example.com"))
 }
+
+func TestIsBase64Icon(t *testing.T) {
+	valid := []string{
+		"data:image/png;base64,iVBORw0KGgo=",
+		"DATA:image/x-icon;BASE64,AAAB",
+		"data:image/svg+xml;charset=utf-8;base64,PHN2Zz4=",
+	}
+	for _, tc := range valid {
+		require.True(t, IsBase64Icon(tc), "expected valid base64 icon: %q", tc)
+	}
+
+	invalid := []string{
+		"",
+		"image/png,v2.ico",
+		"image/png;base64,iVBORw0KGgo=",
+		"data:image/svg+xml,<svg/>",
+		"data:text/html;base64,PGh0bWw+",
+		"data:image/png;base64,",
+		"data:image/png;base64,   ",
+		"https://example.com/favicon.ico",
+	}
+	for _, tc := range invalid {
+		require.False(t, IsBase64Icon(tc), "expected invalid base64 icon: %q", tc)
+	}
+}
+
+func TestDecodeBase64Icon(t *testing.T) {
+	got, err := DecodeBase64Icon("data:image/png;base64,aGVsbG8=")
+	require.NoError(t, err)
+	require.Equal(t, []byte("hello"), got)
+
+	invalid := []string{
+		"",
+		"no-comma",
+		"data:image/png;base64,",
+		"data:image/png;base64,   ",
+		"data:image/png;base64,!!!invalid!!!",
+	}
+	for _, tc := range invalid {
+		_, err := DecodeBase64Icon(tc)
+		require.Error(t, err, "expected decode error for: %q", tc)
+	}
+}
