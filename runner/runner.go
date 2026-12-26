@@ -3515,6 +3515,10 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 			}
 			return mmh3, md5h, "data:", data, "", nil
 		}
+		// Any other data: URL cannot be fetched and must not use up a try.
+		if len(raw) >= len("data:") && strings.EqualFold(raw[:len("data:")], "data:") {
+			continue
+		}
 
 		// Resolve relative/absolute href
 		parsedHref, err := url.Parse(raw)

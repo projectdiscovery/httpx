@@ -96,6 +96,7 @@ func TestIsBase64Icon(t *testing.T) {
 		"image/png,v2.ico",
 		"image/png;base64,iVBORw0KGgo=",
 		"data:image/svg+xml,<svg/>",
+		"data:image/svg+xml;charset=utf-8,%3Csvg%3E",
 		"data:text/html;base64,PGh0bWw+",
 		"data:image/png;base64,",
 		"data:image/png;base64,   ",

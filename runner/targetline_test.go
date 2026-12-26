@@ -541,6 +541,30 @@ func TestRunner_HandleFaviconHash_keepsTheTraceOfTheProbe(t *testing.T) {
 	require.Equal(t, page.Listener.Addr().String(), fmt.Sprint(result.Trace.GetConn.Info))
 }
 
+// A data: icon that is not base64, such as an inline svg, cannot be fetched
+// and does not use up the network attempts of the icons after it.
+func TestRunner_HandleFaviconHash_skipsDataIconsThatAreNotBase64(t *testing.T) {
+	page := serve(t, listen(t, "127.0.0.1:0"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/static/icon.png" {
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\n"))
+			return
+		}
+		_, _ = fmt.Fprint(w, `<html><head>`+
+			`<link rel="icon" href="data:image/svg+xml,<svg/>">`+
+			`<link rel="icon" href="data:image/svg+xml;charset=utf-8,%3Csvg%3E">`+
+			`<link rel="icon" href="static/icon.png">`+
+			`</head></html>`)
+	}), nil)
+	r, err := New(&Options{Timeout: 5, Methods: http.MethodGet, Favicon: true, MaxResponseBodySizeToRead: int(httpx.DefaultMaxResponseBodySize)})
+	require.NoError(t, err)
+	defer r.Close()
+
+	result := analyzeHTTP(r, httpx.Target{Host: page.URL})
+	require.NoError(t, result.Err)
+	require.NotEmpty(t, result.FavIconMMH3)
+	require.Equal(t, "static/icon.png", result.FaviconPath)
+}
+
 // errorRecorder is a gologger writer that keeps the errors, which are shown
 // by default.
 type errorRecorder struct {
