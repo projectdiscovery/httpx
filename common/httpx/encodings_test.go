@@ -225,3 +225,12 @@ func TestDoContentLengthOfNonUTF8Body(t *testing.T) {
 		require.Equal(t, len(body), resp.ContentLength, path)
 	}
 }
+
+func TestDecodeDataIgnoresTagsWithMetaPrefix(t *testing.T) {
+	gbk, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("<meta-data charset=\"gbk\"><title>中文标题</title>"))
+	require.NoError(t, err)
+
+	got, err := DecodeData(gbk, http.Header{})
+	require.NoError(t, err)
+	require.Equal(t, gbk, got, "custom tags beginning with meta must not declare a page charset")
+}
