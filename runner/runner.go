@@ -2510,13 +2510,10 @@ retry:
 		}
 	}
 
-	// We set content-length even if zero to allow net/http to follow 307/308 redirects (it fails on unknown size)
-	if scanopts.RequestBody != "" {
-		req.ContentLength = int64(len(scanopts.RequestBody))
-		req.Body = httpx.StringBody(scanopts.RequestBody)
-	} else {
-		req.ContentLength = 0
-		req.Body = nil
+	// The body is set through the retryable form so that a retry and a 307/308
+	// redirect send it again instead of announcing a length they no longer fill.
+	if err := httpx.SetRequestBody(req, scanopts.RequestBody); err != nil {
+		return Result{URL: URL.String(), Input: origInput, Err: err}
 	}
 
 	if r.ratelimiter != nil {
@@ -2552,9 +2549,8 @@ retry:
 	var requestDump []byte
 	if scanopts.Unsafe {
 		// hp.Do consumed req.Body, so restore it before dumping
-		if scanopts.RequestBody != "" {
-			req.ContentLength = int64(len(scanopts.RequestBody))
-			req.Body = httpx.StringBody(scanopts.RequestBody)
+		if errRestore := httpx.SetRequestBody(req, scanopts.RequestBody); errRestore != nil {
+			return Result{URL: URL.String(), Input: origInput, Err: errRestore}
 		}
 		dumpHeaders, dumpBody, errDump := httpx.FrameUnsafeBody(req.Header, req.Body)
 		if errDump != nil {
@@ -2574,9 +2570,8 @@ retry:
 		}
 	} else {
 		// Create a copy on the fly of the request body
-		if scanopts.RequestBody != "" {
-			req.ContentLength = int64(len(scanopts.RequestBody))
-			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
+		if errRestore := httpx.SetRequestBody(req, scanopts.RequestBody); errRestore != nil {
+			return Result{URL: URL.String(), Input: origInput, Err: errRestore}
 		}
 		var errDump error
 		requestDump, errDump = httputil.DumpRequestOut(req.Request, true)

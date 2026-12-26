@@ -1744,6 +1744,23 @@ type stringBody struct {
 
 func (stringBody) Close() error { return nil }
 
+// SetRequestBody sets s as the request body in the form a retry and a 307/308
+// redirect can send again. A body set without GetBody is read once: a retry
+// sends no body against the same Content-Length and the request fails with
+// "ContentLength=n with Body length 0", and net/http refuses to follow a
+// 307/308 whose body it cannot rewind, so the redirect is never made. An empty
+// body clears the length and both readers, so a request that has no body never
+// announces one.
+func SetRequestBody(req *retryablehttp.Request, s string) error {
+	if s == "" {
+		req.ContentLength = 0
+		req.Body = nil
+		req.GetBody = nil
+		return nil
+	}
+	return req.SetBodyString(s)
+}
+
 // StringBody returns s as a request body that FrameUnsafeBody sizes and replays
 // without copying it.
 func StringBody(s string) io.ReadCloser {
