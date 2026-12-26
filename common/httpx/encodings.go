@@ -161,7 +161,7 @@ func metaCharset(data []byte) string {
 			return ""
 		}
 		rest = rest[start:]
-		if !isMetaTagStart(rest) {
+		if !startsWithMeta(rest) {
 			rest = rest[1:]
 			continue
 		}
@@ -173,31 +173,36 @@ func metaCharset(data []byte) string {
 		if end := bytes.IndexByte(rest, '>'); end >= 0 {
 			tag = rest[:end+1]
 		}
-		if m := reContentType.FindSubmatch(tag); m != nil {
-			return strings.TrimRight(strings.ToLower(string(m[1])), ",.")
+		// a longer name such as <meta-data> is not read, but is passed as a
+		// whole too, so "<meta" in its attributes is not taken for a tag
+		if isMetaTagStart(rest) {
+			if m := reContentType.FindSubmatch(tag); m != nil {
+				return strings.TrimRight(strings.ToLower(string(m[1])), ",.")
+			}
 		}
 		rest = rest[len(tag):]
 	}
 	return ""
 }
 
+// startsWithMeta reports whether tag begins with "<meta" in any case, which may
+// be a meta tag or a longer name.
+func startsWithMeta(tag []byte) bool {
+	const prefix = "<meta"
+	return len(tag) >= len(prefix) && bytes.EqualFold(tag[:len(prefix)], []byte(prefix))
+}
+
 // isMetaTagStart reports whether tag begins a meta tag: "<meta" in any case,
 // followed by what ends a tag name in HTML.
 func isMetaTagStart(tag []byte) bool {
-	const name = "meta"
-	if len(tag) < 1+len(name) {
+	const length = len("<meta")
+	if !startsWithMeta(tag) {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
-		c := tag[1+i] | 0x20
-		if c != name[i] {
-			return false
-		}
-	}
-	if len(tag) > 1+len(name) {
+	if len(tag) > length {
 		// anything but white space, "/" or ">" is part of a longer name, such
 		// as <metadata> or <meta-data>
-		switch tag[1+len(name)] {
+		switch tag[length] {
 		case ' ', '\t', '\n', '\f', '\r', '/', '>':
 		default:
 			return false
