@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -187,24 +188,16 @@ func metaCharset(data []byte) string {
 	return ""
 }
 
-// tagLength returns the length of the tag at the start of data, up to and
-// including its ">". A ">" inside a quoted attribute value does not end the
-// tag. It returns len(data) when the tag is not closed.
+// tagLength returns the length of the tag at the start of data, as the HTML
+// tokenizer reads it, so a ">" inside a quoted attribute value does not end the
+// tag. A tag left open by an unclosed quote ends at its first ">".
 func tagLength(data []byte) int {
-	for i := 0; i < len(data); i++ {
-		switch data[i] {
-		case '>':
-			return i + 1
-		case '=':
-			// a quote opens a value only right after "=" and white space
-			value := bytes.TrimLeft(data[i+1:], " \t\n\f\r")
-			if len(value) == 0 || (value[0] != '"' && value[0] != '\'') {
-				continue
-			}
-			if end := bytes.IndexByte(value[1:], value[0]); end >= 0 {
-				i = len(data) - len(value) + 1 + end
-			}
-		}
+	z := html.NewTokenizer(bytes.NewReader(data))
+	if z.Next() != html.ErrorToken {
+		return len(z.Raw())
+	}
+	if end := bytes.IndexByte(data, '>'); end >= 0 {
+		return end + 1
 	}
 	return len(data)
 }

@@ -72,11 +72,17 @@ func TestMetaCharsetTagNameBoundary(t *testing.T) {
 		`<meta-data charset="utf-8" data="> <meta charset=gbk>">`,
 		`<meta-data data = '> <meta charset=gbk>'>`,
 		`<meta-data data=it's>`,
+		`<meta-data data=x='>`,
+		`<meta-data ='>`,
 	} {
 		require.Empty(t, metaCharset([]byte(quoted)), "%s declares no charset", quoted)
-		require.Equal(t, "iso-8859-1", metaCharset([]byte(quoted+`<meta charset="iso-8859-1">`)),
+		require.Equal(t, "iso-8859-1", metaCharset([]byte(quoted+`<meta charset="iso-8859-1"><p title='x'>`)),
 			"the meta tag after %s declares the charset", quoted)
 	}
+	// a quote inside an unquoted value opens nothing
+	require.Equal(t, "gbk", metaCharset([]byte(`<meta-data data=x='><meta charset=gbk><p title='x'>`)))
+	// nor does a quote that is never closed hide the rest of the page
+	require.Equal(t, "gbk", metaCharset([]byte(`<meta-data data="><meta charset=gbk>`)))
 	for _, separator := range []string{" ", "\t", "\n", "\f", "\r", "/"} {
 		body := []byte("<meta" + separator + `charset="gbk">`)
 		require.Equal(t, "gbk", metaCharset(body), "%q ends the tag name", separator)
