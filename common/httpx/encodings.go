@@ -175,14 +175,38 @@ func metaCharset(data []byte) string {
 		}
 		// a longer name such as <meta-data> is not read, but is passed as a
 		// whole too, so "<meta" in its attributes is not taken for a tag
-		if isMetaTagStart(rest) {
-			if m := reContentType.FindSubmatch(tag); m != nil {
-				return strings.TrimRight(strings.ToLower(string(m[1])), ",.")
-			}
+		if !isMetaTagStart(rest) {
+			rest = rest[tagLength(rest):]
+			continue
+		}
+		if m := reContentType.FindSubmatch(tag); m != nil {
+			return strings.TrimRight(strings.ToLower(string(m[1])), ",.")
 		}
 		rest = rest[len(tag):]
 	}
 	return ""
+}
+
+// tagLength returns the length of the tag at the start of data, up to and
+// including its ">". A ">" inside a quoted attribute value does not end the
+// tag. It returns len(data) when the tag is not closed.
+func tagLength(data []byte) int {
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '>':
+			return i + 1
+		case '=':
+			// a quote opens a value only right after "=" and white space
+			value := bytes.TrimLeft(data[i+1:], " \t\n\f\r")
+			if len(value) == 0 || (value[0] != '"' && value[0] != '\'') {
+				continue
+			}
+			if end := bytes.IndexByte(value[1:], value[0]); end >= 0 {
+				i = len(data) - len(value) + 1 + end
+			}
+		}
+	}
+	return len(data)
 }
 
 // startsWithMeta reports whether tag begins with "<meta" in any case, which may
