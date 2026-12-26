@@ -70,7 +70,9 @@ func TestCSPGrabHeaderCaseInsensitive(t *testing.T) {
 		"content-security-policy",
 		"CONTENT-SECURITY-POLICY",
 		"content-security-policy-report-only",
+		"X-Content-Security-Policy",
 		"x-content-security-policy-report-only",
+		"X-WebKit-CSP",
 		"X-WebKit-CSP-Report-Only",
 	} {
 		t.Run(header, func(t *testing.T) {
