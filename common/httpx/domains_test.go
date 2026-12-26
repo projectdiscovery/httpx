@@ -1176,8 +1176,11 @@ func TestBodyDomainGrabModuleScripts(t *testing.T) {
 		{"export statement", `export const u = "https://api.example.org/v1";`, []string{"api.example.org"}},
 		{"dynamic import", `const u = "https://api.example.org/v1"; import("./a.js").then(x => x)`, []string{"api.example.org"}},
 		{"top-level await", `const u = "https://api.example.org/v1"; const r = await fetch(u);`, []string{"api.example.org"}},
+		{"for await", `const u = "https://api.example.org/v1"; for await (const x of y) {}`, []string{"api.example.org"}},
 		{"inline module", `<html><script type="module">import "./a.js"; const u = "https://api.example.org/v1";</script></html>`, []string{"api.example.org"}},
 		{"broken script", `<html><script>var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
+		{"broken script with keyword in comment", `<html><script>/* await */ var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
+		{"broken script with keyword in string", `<html><script>var s = "import x"; var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
