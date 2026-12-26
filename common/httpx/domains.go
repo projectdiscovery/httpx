@@ -22,6 +22,7 @@ const (
 
 var (
 	potentialDomainsCompiled = regexp.MustCompile(potentialDomainRegex)
+	reModuleSyntax           = regexp.MustCompile(`\b(?:import|export|await)\b`) // module syntax goja rejects
 	defaultDenylist          = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
 	suffixBlacklist          = map[string]struct{}{}
 
@@ -192,9 +193,14 @@ func extractDomainsFromHTML(data []byte, domains, fqdns map[string]struct{}, inp
 
 // extractDomainsFromJS parses JavaScript using goja's AST parser and extracts
 // domain candidates from string literals and template literal elements.
+// ES modules, dynamic import() and top-level await are valid scripts that goja
+// cannot parse, so those go through the regex instead. Broken scripts are skipped.
 func extractDomainsFromJS(script string, domains, fqdns map[string]struct{}, input string) {
 	program, err := parser.ParseFile(nil, "", script, 0)
 	if err != nil {
+		if reModuleSyntax.MatchString(script) {
+			extractDomainsFromRegex(script, domains, fqdns, input)
+		}
 		return
 	}
 	defer func() {

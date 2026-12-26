@@ -1162,3 +1162,31 @@ func BenchmarkBodyDomainGrab_PlainText(b *testing.B) {
 		ht.BodyDomainGrab(response)
 	}
 }
+
+func TestBodyDomainGrabModuleScripts(t *testing.T) {
+	ht, err := New(&DefaultOptions)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"import statement", `import x from "https://cdn.example.com/x.js"; const u = "https://api.example.org/v1";`, []string{"cdn.example.com", "api.example.org"}},
+		{"export statement", `export const u = "https://api.example.org/v1";`, []string{"api.example.org"}},
+		{"dynamic import", `const u = "https://api.example.org/v1"; import("./a.js").then(x => x)`, []string{"api.example.org"}},
+		{"top-level await", `const u = "https://api.example.org/v1"; const r = await fetch(u);`, []string{"api.example.org"}},
+		{"inline module", `<html><script type="module">import "./a.js"; const u = "https://api.example.org/v1";</script></html>`, []string{"api.example.org"}},
+		{"broken script", `<html><script>var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bd := ht.BodyDomainGrab(&Response{
+				Headers: map[string][]string{"Content-Type": {"text/javascript"}},
+				Raw:     tt.body,
+				Data:    []byte(tt.body),
+			})
+			require.ElementsMatch(t, tt.want, bd.Fqdns)
+		})
+	}
+}
