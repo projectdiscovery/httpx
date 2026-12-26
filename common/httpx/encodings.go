@@ -182,7 +182,7 @@ func metaCharset(data []byte) string {
 }
 
 // isMetaTagStart reports whether tag begins a meta tag: "<meta" in any case,
-// followed by what the pattern's word boundary needs.
+// followed by what ends a tag name in HTML.
 func isMetaTagStart(tag []byte) bool {
 	const name = "meta"
 	if len(tag) < 1+len(name) {
@@ -195,9 +195,11 @@ func isMetaTagStart(tag []byte) bool {
 		}
 	}
 	if len(tag) > 1+len(name) {
-		c := tag[1+len(name)]
-		// a word character after the name makes it a longer word
-		if c == '_' || ('0' <= c && c <= '9') || ('a' <= c|0x20 && c|0x20 <= 'z') {
+		// anything but white space, "/" or ">" is part of a longer name, such
+		// as <metadata> or <meta-data>
+		switch tag[1+len(name)] {
+		case ' ', '\t', '\n', '\f', '\r', '/', '>':
+		default:
 			return false
 		}
 	}

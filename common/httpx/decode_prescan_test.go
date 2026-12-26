@@ -57,6 +57,22 @@ func TestMetaCharsetIgnoresALongerWord(t *testing.T) {
 	require.Equal(t, body, decoded, "a charset attribute of <metadata> is not the page's charset")
 }
 
+// TestMetaCharsetTagNameBoundary covers the characters that can follow "<meta":
+// white space, "/" and ">" end the tag name, anything else makes it the name of
+// another element.
+func TestMetaCharsetTagNameBoundary(t *testing.T) {
+	for _, name := range []string{"meta-data", "meta:data", "meta.data", "meta_data", "meta2"} {
+		body := []byte(`<` + name + ` charset="gbk">`)
+		require.Empty(t, metaCharset(body), "<%s> is not a meta tag", name)
+		require.Equal(t, "iso-8859-1", metaCharset(append(body, `<meta charset="iso-8859-1">`...)),
+			"the meta tag after <%s> declares the charset", name)
+	}
+	for _, separator := range []string{" ", "\t", "\n", "\f", "\r", "/"} {
+		body := []byte("<meta" + separator + `charset="gbk">`)
+		require.Equal(t, "gbk", metaCharset(body), "%q ends the tag name", separator)
+	}
+}
+
 // TestMetaCharsetIsReadInAnyCase covers the tag name and attribute case: the
 // pattern matches them either way, so the walk in front of it has to as well.
 func TestMetaCharsetIsReadInAnyCase(t *testing.T) {
