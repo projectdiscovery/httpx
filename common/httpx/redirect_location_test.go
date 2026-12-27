@@ -149,3 +149,109 @@ func TestDo_MalformedLocationSavedBodyIsBounded(t *testing.T) {
 	require.Equal(t, http.StatusFound, resp.StatusCode)
 	require.Len(t, resp.Data, maxSavedRedirectBody)
 }
+
+// A malformed redirect whose body ends early is still reported with the bytes
+// read, instead of being cleared and dropped.
+func TestDo_MalformedLocationWithTruncatedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/sale/50%off")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte("moved"))
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "/sale/50%off", http.Header(resp.Headers).Get("Location"))
+	require.Equal(t, "moved", string(resp.Data))
+}
+
+// A malformed redirect with a truncated body after a valid redirect keeps the
+// chain and reports the malformed response.
+func TestDo_MalformedLocationAfterValidRedirectWithTruncatedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			w.Header().Set("Location", "/middle")
+			w.WriteHeader(http.StatusMovedPermanently)
+			_, _ = w.Write([]byte("start"))
+		case "/middle":
+			w.Header().Set("Location", "/sale/50%off")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write([]byte("moved"))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.MaxRedirects = 10
+	options.FollowRedirects = true
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "/sale/50%off", http.Header(resp.Headers).Get("Location"))
+	require.Equal(t, "moved", string(resp.Data))
+	require.Len(t, resp.Chain, 2)
+	require.Equal(t, http.StatusMovedPermanently, resp.Chain[0].StatusCode)
+	require.Equal(t, srv.URL+"/middle", resp.Chain[0].Location)
+	require.Equal(t, http.StatusFound, resp.Chain[1].StatusCode)
+}
+
+// Normalizing the saved fallback body length must not change the
+// Content-Length of the response kept in the chain.
+func TestDo_HeadRedirectKeepsChainContentLength(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			w.Header().Set("Location", "/next")
+			w.Header().Set("Content-Length", "1234")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.FollowRedirects = true
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodHead, srv.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Len(t, resp.Chain, 2)
+	require.Contains(t, string(resp.Chain[0].Response), "Content-Length: 1234")
+}

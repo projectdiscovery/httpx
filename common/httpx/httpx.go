@@ -1160,19 +1160,18 @@ func (h *HTTPX) saveRedirectResponse(last *lastRedirect, resp *http.Response) {
 	if h.Options.MaxResponseBodySizeToRead > 0 && h.Options.MaxResponseBodySizeToRead < keepLimit {
 		keepLimit = h.Options.MaxResponseBodySizeToRead
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, keepLimit))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, keepLimit))
 	_ = resp.Body.Close()
 	resp.Body = http.NoBody
-	if err != nil {
-		last.resp, last.body = nil, nil
-		return
+	// The body may be shorter than the advertised length after a read error or
+	// the cap: match it on a copy so the reported response is not rejected as
+	// incomplete, while the response kept in the redirect chain keeps its
+	// original length.
+	saved := *resp
+	if saved.ContentLength > int64(len(body)) {
+		saved.ContentLength = int64(len(body))
 	}
-	// The body may be shorter than the advertised length after the cap: match
-	// it so the reported response is not rejected as an incomplete body.
-	if resp.ContentLength > int64(len(body)) {
-		resp.ContentLength = int64(len(body))
-	}
-	last.resp, last.body = resp, body
+	last.resp, last.body = &saved, body
 }
 
 // redirectResponseTransport wraps the transport to keep redirecting responses
