@@ -2510,13 +2510,22 @@ retry:
 		}
 	}
 
-	// We set content-length even if zero to allow net/http to follow 307/308 redirects (it fails on unknown size)
-	if scanopts.RequestBody != "" {
-		req.ContentLength = int64(len(scanopts.RequestBody))
-		req.Body = httpx.StringBody(scanopts.RequestBody)
-	} else {
-		req.ContentLength = 0
-		req.Body = nil
+	if scanopts.Unsafe {
+		// rawhttp frames and replays the body itself, and FrameUnsafeBody sizes
+		// it without copying when the reader is seekable, so the body stays the
+		// plain string reader here.
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = httpx.StringBody(scanopts.RequestBody)
+		} else {
+			req.ContentLength = 0
+			req.Body = nil
+		}
+	} else if err := httpx.SetRequestBody(req, scanopts.RequestBody); err != nil {
+		// The retryable form keeps a reader and a GetBody, so a retry and a
+		// 307/308 redirect send the body again instead of announcing a length
+		// they no longer fill.
+		return Result{URL: URL.String(), Input: origInput, Err: err}
 	}
 
 	if r.ratelimiter != nil {
