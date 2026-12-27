@@ -36,6 +36,7 @@ func TestTechDetectRequired(t *testing.T) {
 		{"tech-detect flag", &Options{TechDetect: true}, true},
 		{"json output", &Options{JSONOutput: true}, true},
 		{"csv output", &Options{CSVOutput: true}, true},
+		{"markdown output", &Options{MarkDownOutput: true}, true},
 		{"asset upload", &Options{AssetUpload: true}, true},
 		// issue #2476: -cpe alone must turn tech-detect on, because CPE
 		// enrichment reuses the versions wappalyzer extracts.
