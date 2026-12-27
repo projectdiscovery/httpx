@@ -2,11 +2,8 @@ package httpx
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"net/http"
 
-	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/retryablehttp-go"
 )
 
@@ -21,7 +18,10 @@ const (
 	HTTPandHTTPS = "http&https"
 )
 
-// SupportHTTP2 checks if the target host supports HTTP2
+// SupportHTTP2 checks if the target host supports HTTP2. Only the response head
+// matters, so bodies are closed without draining: after a 101 the body is the
+// connection itself, no timeout covers reading it, and the server may never
+// close it.
 func (h *HTTPX) SupportHTTP2(protocol, method, targetURL string) bool {
 	// http => supports HTTP1.1 => HTTP/2 (H2C)
 	if protocol == HTTP {
@@ -39,11 +39,7 @@ func (h *HTTPX) SupportHTTP2(protocol, method, targetURL string) bool {
 			return false
 		}
 
-		err = freeHTTPResources(httpresp)
-		if err != nil {
-			gologger.Error().Msgf("%s", err)
-			return false
-		}
+		_ = httpresp.Body.Close()
 
 		return httpresp.StatusCode == http.StatusSwitchingProtocols
 	}
@@ -61,25 +57,7 @@ func (h *HTTPX) SupportHTTP2(protocol, method, targetURL string) bool {
 		return false
 	}
 
-	err = freeHTTPResources(httpresp)
-	if err != nil {
-		gologger.Error().Msgf("%s", err)
-		return false
-	}
+	_ = httpresp.Body.Close()
 
 	return httpresp.Proto == "HTTP/2.0"
-}
-
-func freeHTTPResources(response *http.Response) error {
-	_, err := io.Copy(io.Discard, response.Body)
-	if err != nil {
-		return fmt.Errorf("could not discard response body: %s", err)
-	}
-
-	err = response.Body.Close()
-	if err != nil {
-		return fmt.Errorf("could not close response body: %s", err)
-	}
-
-	return nil
 }
