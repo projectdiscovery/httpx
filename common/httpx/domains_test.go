@@ -1180,3 +1180,53 @@ func BenchmarkBodyDomainGrab_PlainText(b *testing.B) {
 		ht.BodyDomainGrab(response)
 	}
 }
+
+func TestBodyDomainGrabModuleScripts(t *testing.T) {
+	ht, err := New(&DefaultOptions)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"import statement", `import x from "https://cdn.example.com/x.js"; const u = "https://api.example.org/v1";`, []string{"cdn.example.com", "api.example.org"}},
+		{"export statement", `export const u = "https://api.example.org/v1";`, []string{"api.example.org"}},
+		{"dynamic import", `const u = "https://api.example.org/v1"; import("./a.js").then(x => x)`, []string{"api.example.org"}},
+		{"top-level await", `const u = "https://api.example.org/v1"; const r = await fetch(u);`, []string{"api.example.org"}},
+		{"await and block comment", `const r = await/* a * b **/fetch("https://api.example.org/v1");`, []string{"api.example.org"}},
+		{"await and line comment", "const r = await // load it\n fetch(\"https://api.example.org/v1\");", []string{"api.example.org"}},
+		{"await and other whitespace", "const r = await\v\u00a0\ufefffetch(\"https://api.example.org/v1\");", []string{"api.example.org"}},
+		{"await and no separator", `const r = await!fetch("https://api.example.org/v1");`, []string{"api.example.org"}},
+		{"await and string operand", `const r = await"https://api.example.org/v1";`, []string{"api.example.org"}},
+		{"module url with port", `import x from "https://api.example.org:8443/v1";`, []string{"api.example.org"}},
+		{"module url with query", `export const u = "https://api.example.org?key=1";`, []string{"api.example.org"}},
+		{"module url with fragment", `export const u = "https://api.example.org#frag";`, []string{"api.example.org"}},
+		{"broken script after identifier ending in await", `<html><script>var myawait = 1; myawait!x "https://api.example.org/v1"</script></html>`, nil},
+		{"await and line comment ended by a carriage return", "const r = (await // load it\r fetch(\"https://api.example.org/v1\"));", []string{"api.example.org"}},
+		{"await and line comment ended by a line separator", "const r = (await // load it\u2028 fetch(\"https://api.example.org/v1\"));", []string{"api.example.org"}},
+		{"await and regexp literal", `const r = await /a/.test("https://api.example.org/v1");`, []string{"api.example.org"}},
+		{"await and regexp literal with a space", `const r = await/a b/.test("https://api.example.org/v1");`, []string{"api.example.org"}},
+		{"await after a spread", `const r = [...await fetch("https://api.example.org/v1")];`, []string{"api.example.org"}},
+		{"two awaits", `const a = await f(); const b = await fetch("https://api.example.org/v1");`, []string{"api.example.org"}},
+		{"for await", `const u = "https://api.example.org/v1"; for await (const x of y) {}`, []string{"api.example.org"}},
+		{"inline module", `<html><script type="module">import "./a.js"; const u = "https://api.example.org/v1";</script></html>`, []string{"api.example.org"}},
+		{"broken script", `<html><script>var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
+		{"broken script with keyword in comment", `<html><script>/* await */ var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
+		{"broken script with a property named await", `<html><script>const r = obj.await fetch("https://api.example.org/v1");</script></html>`, nil},
+		{"broken script with a comment before a property named await", `<html><script>const r = obj./* c */await fetch("https://api.example.org/v1");</script></html>`, nil},
+		{"broken script with await in a line comment", "<html><script>var x = // await\n; \"https://api.example.org/v1\";</script></html>", nil},
+		{"broken script with await in a block comment", "<html><script>var x = /* await */ ; \"https://api.example.org/v1\";</script></html>", nil},
+		{"broken script with keyword in string", `<html><script>var s = "import x"; var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bd := ht.BodyDomainGrab(&Response{
+				Headers: map[string][]string{"Content-Type": {"text/javascript"}},
+				Raw:     tt.body,
+				Data:    []byte(tt.body),
+			})
+			require.ElementsMatch(t, tt.want, bd.Fqdns)
+		})
+	}
+}
