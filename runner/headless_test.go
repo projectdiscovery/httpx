@@ -164,11 +164,11 @@ func TestScreenshotNetworkPolicyAndHeaders(t *testing.T) {
 
 	headers := []string{"Authorization: Bearer SECRET-H-TOKEN", "X-Api-Key: SECRET-H-KEY"}
 
-	_, body, _, err := browser.ScreenshotWithBody(target.URL+"/", 10*time.Second, time.Second, headers, false, nil)
+	_, body, _, _, err := browser.ScreenshotWithBody(target.URL+"/", 10*time.Second, time.Second, headers, false, nil, 0)
 	require.NoError(t, err)
 	require.Contains(t, body, "page")
 
-	_, body, _, _ = browser.ScreenshotWithBody(target.URL+"/redir", 10*time.Second, time.Second, headers, false, nil)
+	_, body, _, _, _ = browser.ScreenshotWithBody(target.URL+"/redir", 10*time.Second, time.Second, headers, false, nil, 0)
 	require.NotContains(t, body, "INTERNAL-ADMIN-PANEL")
 
 	require.Empty(t, denied.all(), "the browser reached a host the network policy denies")
@@ -227,7 +227,7 @@ func TestScreenshotNetworkPolicySubframesAndWorkers(t *testing.T) {
 	defer browser.Close()
 	browser.SetNetworkPolicy(np, dialer)
 
-	_, _, _, err = browser.ScreenshotWithBody(target.URL+"/", 10*time.Second, 2*time.Second, nil, false, nil)
+	_, _, _, _, err = browser.ScreenshotWithBody(target.URL+"/", 10*time.Second, 2*time.Second, nil, false, nil, 0)
 	require.NoError(t, err)
 
 	require.NotEmpty(t, framed.all(), "the allowed iframe was not loaded")
@@ -263,7 +263,7 @@ func TestScreenshotWorkerPageIsNotDelayed(t *testing.T) {
 
 	timeout := 10 * time.Second
 	start := time.Now()
-	_, body, _, err := browser.ScreenshotWithBody(target.URL+"/", timeout, 200*time.Millisecond, nil, false, nil)
+	_, body, _, _, err := browser.ScreenshotWithBody(target.URL+"/", timeout, 200*time.Millisecond, nil, false, nil, 0)
 	elapsed := time.Since(start)
 	require.NoError(t, err)
 	require.Contains(t, body, "worker-page")
@@ -297,7 +297,7 @@ func TestScreenshotHangingRequestStillCaptures(t *testing.T) {
 	require.NoError(t, err)
 	defer browser.Close()
 
-	screenshot, body, _, err := browser.ScreenshotWithBody(target.URL+"/", 4*time.Second, 200*time.Millisecond, nil, false, nil)
+	screenshot, body, _, _, err := browser.ScreenshotWithBody(target.URL+"/", 4*time.Second, 200*time.Millisecond, nil, false, nil, 0)
 	require.NoError(t, err)
 	require.NotEmpty(t, screenshot)
 	require.Contains(t, body, "hanging-page")
@@ -444,7 +444,7 @@ func TestScreenshotUsesProxy(t *testing.T) {
 	defer r.Close()
 
 	// .invalid never resolves, so only the proxy can answer it
-	_, body, _, err := r.browser.ScreenshotWithBody("http://httpx-proxy.invalid/", 10*time.Second, time.Second, nil, false, nil)
+	_, body, _, _, err := r.browser.ScreenshotWithBody("http://httpx-proxy.invalid/", 10*time.Second, time.Second, nil, false, nil, 0)
 	require.NoError(t, err)
 	require.Contains(t, body, "VIA-PROXY")
 }

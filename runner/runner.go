@@ -3261,19 +3261,21 @@ retry:
 
 	// screenshot
 	var (
-		screenshotBytes []byte
-		headlessBody    string
+		screenshotBytes  []byte
+		headlessBody     string
+		linkRequestTotal int
 	)
 	var pHash uint64
 	if scanopts.Screenshot {
 		var err error
-		screenshotBytes, headlessBody, linkRequest, err = r.browser.ScreenshotWithBody(
+		screenshotBytes, headlessBody, linkRequest, linkRequestTotal, err = r.browser.ScreenshotWithBody(
 			fullURL,
 			scanopts.ScreenshotTimeout,
 			scanopts.ScreenshotIdle,
 			r.options.CustomHeaders,
 			scanopts.IsScreenshotFullPage(),
 			r.options.JavascriptCodes,
+			scanopts.MaxResponseBodySizeToRead,
 		)
 		if err != nil {
 			gologger.Warning().Msgf("Could not take screenshot '%s': %s", fullURL, err)
@@ -3362,6 +3364,8 @@ retry:
 		Timestamp:        time.Now(),
 		Request:          request,
 		LinkRequest:      linkRequest,
+
+		LinkRequestCount: linkRequestTotal,
 		ResponseHeaders:  responseHeaders,
 		RawHeaders:       rawResponseHeaders,
 		Scheme:           parsed.Scheme,
