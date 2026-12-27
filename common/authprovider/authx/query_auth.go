@@ -28,10 +28,7 @@ func (s *QueryAuthStrategy) Apply(req *http.Request) {
 	q.Decode(req.URL.RawQuery)
 	existing := make(map[string]struct{})
 	q.Iterate(func(key string, _ []string) bool {
-		if decoded, err := url.QueryUnescape(key); err == nil {
-			key = decoded
-		}
-		existing[key] = struct{}{}
+		existing[decodeKey(key)] = struct{}{}
 		return true
 	})
 	for _, p := range s.Data.Params {
@@ -47,17 +44,43 @@ func (s *QueryAuthStrategy) Apply(req *http.Request) {
 func (s *QueryAuthStrategy) ApplyOnRR(req *retryablehttp.Request) {
 	q := urlutil.NewOrderedParams()
 	q.Decode(req.Request.URL.RawQuery)
-	for _, p := range s.Data.Params {
-		q.Add(p.Key, p.Value)
-	}
+	replaceParams(q, s.Data.Params)
 	req.Request.URL.RawQuery = q.Encode()
 	// req.String(), which the raw client sends in unsafe mode, is built from
 	// the urlutil URL, so the params have to land there too
 	if req.URL != nil && req.Params != nil {
-		for _, p := range s.Data.Params {
-			req.Params.Add(p.Key, p.Value)
-		}
+		replaceParams(req.Params, s.Data.Params)
 	}
+}
+
+// replaceParams adds params to q after removing the values q already has for
+// their keys, so that a server reading the first value gets the secret. Keys
+// are compared in decoded form.
+func replaceParams(q *urlutil.OrderedParams, params []KV) {
+	secretKeys := make(map[string]struct{}, len(params))
+	for _, p := range params {
+		secretKeys[decodeKey(p.Key)] = struct{}{}
+	}
+	var stale []string
+	q.Iterate(func(key string, _ []string) bool {
+		if _, ok := secretKeys[decodeKey(key)]; ok {
+			stale = append(stale, key)
+		}
+		return true
+	})
+	for _, key := range stale {
+		q.Del(key)
+	}
+	for _, p := range params {
+		q.Add(p.Key, p.Value)
+	}
+}
+
+func decodeKey(key string) string {
+	if decoded, err := url.QueryUnescape(key); err == nil {
+		return decoded
+	}
+	return key
 }
 
 // Remove is a no-op for query auth on redirect requests to preserve
