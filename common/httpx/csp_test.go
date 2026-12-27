@@ -70,7 +70,9 @@ func TestCSPGrabHeaderCaseInsensitive(t *testing.T) {
 		"content-security-policy",
 		"CONTENT-SECURITY-POLICY",
 		"content-security-policy-report-only",
+		"X-Content-Security-Policy",
 		"x-content-security-policy-report-only",
+		"X-WebKit-CSP",
 		"X-WebKit-CSP-Report-Only",
 	} {
 		t.Run(header, func(t *testing.T) {
@@ -127,6 +129,17 @@ func TestCSPGrabWildcardPortAndPath(t *testing.T) {
 			policy:  "connect-src https://sub.example.net?q=*",
 			domains: []string{"example.net"},
 			fqdns:   []string{"sub.example.net"},
+		},
+		{
+			name:   "ip",
+			policy: "connect-src 192.0.2.10",
+			fqdns:  []string{"192.0.2.10"},
+		},
+		{
+			name:    "ip_url_with_port_and_domain",
+			policy:  "connect-src http://192.0.2.10:8080/api https://api.example.com",
+			domains: []string{"example.com"},
+			fqdns:   []string{"192.0.2.10", "api.example.com"},
 		},
 	}
 

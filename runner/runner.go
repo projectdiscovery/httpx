@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -194,12 +195,22 @@ func New(options *Options) (*Runner, error) {
 		interruptCh: make(chan struct{}),
 	}
 	var err error
-	// Load an explicit model before creating resources or clearing output indexes.
+	// Load explicit files before creating resources or clearing output indexes.
 	if options.classificationEnabled() && options.PageTypeModel != "" {
 		runner.ditClassifier, err = loadPageTypeModel(options.PageTypeModel)
 		if err != nil {
 			return nil, errors.Wrap(err, "could not initialize page classifier")
 		}
+	}
+	var clientCertificates []tls.Certificate
+	// Either path set means mTLS was asked for; library callers skip
+	// ValidateOptions, so a lone path must fail here rather than be dropped.
+	if options.ClientCertFile != "" || options.ClientKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(options.ClientCertFile, options.ClientKeyFile)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not load client certificate")
+		}
+		clientCertificates = []tls.Certificate{cert}
 	}
 	if options.Wappalyzer != nil {
 		runner.wappalyzer = options.Wappalyzer
@@ -335,6 +346,7 @@ func New(options *Options) (*Runner, error) {
 		httpxOptions.CustomHeaders[key] = append(httpxOptions.CustomHeaders[key], value)
 	}
 	httpxOptions.SniName = options.SniName
+	httpxOptions.ClientCertificates = clientCertificates
 
 	var scanopts ScanOptions
 
@@ -1150,12 +1162,16 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 	var (
 		mu                sync.Mutex
 		lastRequestsCount float64
+		lastUpdatedAt     time.Time
 	)
 	return func(stats clistats.StatisticsClient) interface{} {
-		startedAt, _ := stats.GetStatic("startedAt")
-		duration := time.Since(startedAt.(time.Time))
-
 		mu.Lock()
+		// take the sample time under mu so concurrent callers (the ticker and
+		// /metrics) never move lastUpdatedAt backward
+		now := time.Now()
+		startedAt, _ := stats.GetStatic("startedAt")
+		duration := now.Sub(startedAt.(time.Time))
+
 		var currentRequests float64
 		if reqs, _ := stats.GetCounter("requests"); reqs > 0 {
 			currentRequests = float64(reqs)
@@ -1165,7 +1181,20 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 			incrementRequests = 0
 		}
 		lastRequestsCount = currentRequests
+
+		var interval time.Duration
+		if lastUpdatedAt.IsZero() {
+			interval = duration
+		} else {
+			interval = now.Sub(lastUpdatedAt)
+		}
+		lastUpdatedAt = now
 		mu.Unlock()
+
+		var rps uint64
+		if secs := interval.Seconds(); secs > 0 {
+			rps = uint64(incrementRequests / secs)
+		}
 
 		var builder strings.Builder
 		builder.WriteRune('[')
@@ -1173,7 +1202,7 @@ func makePrintCallback() func(stats clistats.StatisticsClient) interface{} {
 		builder.WriteRune(']')
 
 		builder.WriteString(" | RPS: ")
-		builder.WriteString(clistats.String(uint64(incrementRequests / duration.Seconds())))
+		builder.WriteString(clistats.String(rps))
 
 		builder.WriteString(" | Requests: ")
 		_, _ = fmt.Fprintf(&builder, "%.0f", currentRequests)
@@ -1521,28 +1550,10 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				switch operator {
-				// take negation of >= and >
-				case greaterThanEq, greaterThan:
-					if respTimeTaken < value {
-						continue
-					}
-				// take negation of <= and <
-				case lessThanEq, lessThan:
-					if respTimeTaken > value {
-						continue
-					}
-				// take negation of =
-				case equal:
-					if respTimeTaken != value {
-						continue
-					}
-				// take negation of !=
-				case notEq:
-					if respTimeTaken == value {
-						continue
-					}
+				// a failed probe has no response time and matches nothing
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err != nil || !matchResponseTime(operator, respTimeTaken, value) {
+					continue
 				}
 			}
 
@@ -1552,32 +1563,9 @@ func (r *Runner) RunEnumeration() {
 				if err != nil {
 					gologger.Fatal().Msg(err.Error())
 				}
-				respTimeTaken, _ := time.ParseDuration(resp.ResponseTime)
-				switch operator {
-				case greaterThanEq:
-					if respTimeTaken >= value {
-						continue
-					}
-				case lessThanEq:
-					if respTimeTaken <= value {
-						continue
-					}
-				case equal:
-					if respTimeTaken == value {
-						continue
-					}
-				case lessThan:
-					if respTimeTaken < value {
-						continue
-					}
-				case greaterThan:
-					if respTimeTaken > value {
-						continue
-					}
-				case notEq:
-					if respTimeTaken != value {
-						continue
-					}
+				respTimeTaken, err := time.ParseDuration(resp.ResponseTime)
+				if err == nil && matchResponseTime(operator, respTimeTaken, value) {
+					continue
 				}
 			}
 
@@ -1636,16 +1624,19 @@ func (r *Runner) RunEnumeration() {
 					}
 				}
 
-				if r.scanopts.Screenshot {
+				// A failed screenshot has no image: writing it would leave an empty
+				// file that the index and the HTML summary point at.
+				if r.scanopts.Screenshot && len(resp.ScreenshotBytes) > 0 {
 					screenshotResponseFile := fmt.Sprintf("%s.png", resp.FileNameHash)
 					screenshotPath = fileutilz.AbsPathOrDefault(filepath.Join(screenshotBaseDir, screenshotResponseFile))
 					screenshotPathRel = filepath.Join(hostFilename, screenshotResponseFile)
 					if err := writeResultFile(screenshotBaseDir, screenshotPath, resp.ScreenshotBytes); err != nil {
 						r.setOutputError(err)
+					} else {
+						resp.ScreenshotPath = screenshotPath
+						resp.ScreenshotPathRel = screenshotPathRel
 					}
 
-					resp.ScreenshotPath = screenshotPath
-					resp.ScreenshotPathRel = screenshotPathRel
 					if r.scanopts.NoScreenshotBytes {
 						resp.ScreenshotBytes = []byte{}
 					}
@@ -1662,7 +1653,8 @@ func (r *Runner) RunEnumeration() {
 					r.writeOutput(&indexScreenshotFile, indexData)
 				}
 
-				if r.scanopts.StoreVisionReconClusters {
+				// Without an image there is no perception hash to compare.
+				if r.scanopts.StoreVisionReconClusters && resp.ScreenshotPath != "" {
 					foundCluster := false
 					pHash, _ := resp.KnowledgeBase["pHash"].(uint64)
 					for i, cluster := range r.pHashClusters {
@@ -2205,7 +2197,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 			})
 		}
 		// if no custom ports specified then test the default ones
-		if len(customport.Ports) == 0 {
+		if customport.Empty() {
 			for _, method := range scanopts.Methods {
 				for _, prot := range protocols {
 					if r.Err() != nil {
@@ -2227,7 +2219,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 			}
 		}
 
-		for port, wantedProtocolForPort := range customport.Ports {
+		for port, wantedProtocolForPort := range customport.Snapshot() {
 			// NoFallbackScheme overrides custom ports scheme
 			// Example: httpx -u https://www.example.com -ports http:8080,https:443 --no-fallback-scheme
 			// In this case, the requests will be created with the target scheme (ignoring the custom ports scheme)
@@ -2258,6 +2250,9 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 						output <- result
 						if scanopts.TLSProbe && result.TLSData != nil {
 							r.probeTLSNames(result, hp, wantedProtocol, scanopts, output)
+						}
+						if scanopts.CSPProbe && result.CSPData != nil {
+							r.probeCSPDomains(result, hp, wantedProtocol, scanopts, output)
 						}
 					})
 				}
@@ -2844,13 +2839,23 @@ func (r *Runner) buildAndSend(ctx context.Context, target httpx.Target, scanopts
 		}
 	}
 
-	// We set content-length even if zero to allow net/http to follow 307/308 redirects (it fails on unknown size)
-	if scanopts.RequestBody != "" {
-		out.req.ContentLength = int64(len(scanopts.RequestBody))
-		out.req.Body = httpx.StringBody(scanopts.RequestBody)
-	} else {
-		out.req.ContentLength = 0
-		out.req.Body = nil
+	if scanopts.Unsafe {
+		// rawhttp frames and replays the body itself, and FrameUnsafeBody sizes
+		// it without copying when the reader is seekable, so the body stays the
+		// plain string reader here.
+		if scanopts.RequestBody != "" {
+			out.req.ContentLength = int64(len(scanopts.RequestBody))
+			out.req.Body = httpx.StringBody(scanopts.RequestBody)
+		} else {
+			out.req.ContentLength = 0
+			out.req.Body = nil
+		}
+	} else if err := httpx.SetRequestBody(out.req, scanopts.RequestBody); err != nil {
+		// The retryable form keeps a reader and a GetBody, so a retry and a
+		// 307/308 redirect send the body again instead of announcing a length
+		// they no longer fill.
+		out.err = err
+		return out
 	}
 
 	// with rawhttp we should say to the server to close the connection, otherwise it will remain open
@@ -3267,6 +3272,8 @@ retry:
 			bodyPreview = strings.ReplaceAll(bodyPreview, "\n", "\\n")
 			bodyPreview = httputilz.NormalizeSpaces(bodyPreview)
 		}
+		// trim before truncating, so leading space does not use up the limit
+		bodyPreview = strings.TrimSpace(bodyPreview)
 		if len(bodyPreview) > r.options.ResponseBodyPreviewSize {
 			runes := 0
 			for i := range bodyPreview {
@@ -3993,6 +4000,10 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 				continue
 			}
 			return mmh3, md5h, "data:", data, "", nil
+		}
+		// Any other data: URL cannot be fetched and must not use up a try.
+		if len(raw) >= len("data:") && strings.EqualFold(raw[:len("data:")], "data:") {
+			continue
 		}
 
 		// Resolve relative/absolute href

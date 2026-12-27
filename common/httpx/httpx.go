@@ -34,6 +34,7 @@ import (
 	pdhttputil "github.com/projectdiscovery/utils/http"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 	urlutil "github.com/projectdiscovery/utils/url"
+	ztls "github.com/zmap/zcrypto/tls"
 )
 
 // maxSavedRedirectBody bounds the body retained from a followed redirect
@@ -54,6 +55,10 @@ type HTTPX struct {
 	NetworkPolicy    *networkpolicy.NetworkPolicy
 	unsafeDialerOnce sync.Once
 	unsafeDialer     *fastdialer.Dialer
+	// unsafeRetryDialer drops ALPN to retry a client-certificate handshake
+	// that the server rejected with no_application_protocol.
+	unsafeRetryDialerOnce sync.Once
+	unsafeRetryDialer     *fastdialer.Dialer
 
 	// ztlsProxyDialers caches dialers that reach targets through a proxy,
 	// used by ZTLSGrab and unsafe requests so they follow the request's proxy.
@@ -97,6 +102,15 @@ func New(options *Options) (*HTTPX, error) {
 	retryablehttpOptions.Timeout = clientTimeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
 	retryablehttpOptions.Trace = options.Trace
+	// net/http parses a redirect Location header before calling CheckRedirect
+	// and returns nil on a parse error, dropping the redirecting response.
+	// Observe responses so that one can be reported instead of lost.
+	retryablehttpOptions.WrapTransport = func(transport http.RoundTripper) http.RoundTripper {
+		return &redirectResponseTransport{
+			transport:   transport,
+			onMalformed: httpx.keepUnparseableRedirectResponse,
+		}
+	}
 	handleHSTS := func(req *http.Request) {
 		if req.Response.Header.Get("Strict-Transport-Security") == "" {
 			return
@@ -261,6 +275,7 @@ func New(options *Options) (*HTTPX, error) {
 		},
 		DisableKeepAlives: true,
 	}
+	transport.TLSClientConfig.Certificates = options.ClientCertificates
 	// Clone before protocol-specific ALPN is applied. Impersonation keeps the
 	// previous base config; utls does not take NextProtos from it.
 	impersonateTLS := transport.TLSClientConfig.Clone()
@@ -327,6 +342,8 @@ func New(options *Options) (*HTTPX, error) {
 			last.err = nil
 			last.resp = nil
 			last.body = nil
+			last.bodyErr = nil
+			last.declaredContentLength = 0
 		}
 	}
 
@@ -346,6 +363,7 @@ func New(options *Options) (*HTTPX, error) {
 		},
 		Protocols: &protocols,
 	}
+	transport2.TLSClientConfig.Certificates = options.ClientCertificates
 	transport2.Proxy = transport.Proxy
 	transport2.DialTLSContext = withDialCancel(httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone()))
 	transport2.TLSClientConfig.NextProtos = []string{"h2"}
@@ -433,18 +451,23 @@ func (h *HTTPX) buildTLSDialer(options *Options, impersonateTLS *tls.Config) fun
 
 	nextProtos := explicitALPN(options.Protocol)
 	if nextProtos == nil {
+		if len(options.ClientCertificates) == 0 || options.ZTLS {
+			return func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return h.Dialer.DialTLS(ctx, network, addr)
+			}
+		}
 		return func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return h.Dialer.DialTLS(ctx, network, addr)
+			return h.dialClientCertTLS(ctx, network, addr, options.ClientCertificates)
 		}
 	}
 
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if options.ZTLS {
-			ztlsCfg := fastdialer.DefaultZTLSConfig.Clone()
+			ztlsCfg := clientCertZTLSConfig(options.ClientCertificates)
 			ztlsCfg.NextProtos = nextProtos
 			return h.Dialer.DialZTLSWithConfig(ctx, network, addr, ztlsCfg)
 		}
-		tlsCfg := fastdialer.DefaultTLSConfig.Clone()
+		tlsCfg := clientCertTLSConfig(options.ClientCertificates)
 		tlsCfg.NextProtos = nextProtos
 		return h.Dialer.DialTLSWithConfig(ctx, network, addr, tlsCfg)
 	}
@@ -468,9 +491,49 @@ func resolveImpersonateStrategy(value string) (impersonate.Strategy, *impersonat
 	}
 }
 
+// dialClientCertTLS dials with a client certificate and keeps fastdialer's
+// retry without ALPN when the server rejects the default http/1.1 protocol.
+// fastdialer only retries while the config is its DefaultTLSConfig pointer,
+// which a client certificate clone no longer is.
+func (h *HTTPX) dialClientCertTLS(ctx context.Context, network, addr string, certs []tls.Certificate) (net.Conn, error) {
+	cfg := clientCertTLSConfig(certs)
+	conn, err := h.Dialer.DialTLSWithConfig(ctx, network, addr, cfg)
+	if err == nil || !rejectedALPN(err) {
+		return conn, err
+	}
+	cfg.NextProtos = nil
+	return h.Dialer.DialTLSWithConfig(ctx, network, addr, cfg)
+}
+
+func rejectedALPN(err error) bool {
+	// fastdialer wraps handshake errors, so the alert is matched by its text.
+	return strings.Contains(err.Error(), "tls: no application protocol")
+}
+
+// clientCertTLSConfig returns a copy of fastdialer's default TLS config that
+// presents certs.
+func clientCertTLSConfig(certs []tls.Certificate) *tls.Config {
+	cfg := fastdialer.DefaultTLSConfig.Clone()
+	cfg.Certificates = certs
+	return cfg
+}
+
+// clientCertZTLSConfig is clientCertTLSConfig for -ztls.
+func clientCertZTLSConfig(certs []tls.Certificate) *ztls.Config {
+	cfg := fastdialer.DefaultZTLSConfig.Clone()
+	if converted, err := fastdialer.AsZTLSConfig(&tls.Config{Certificates: certs}); err == nil {
+		cfg.Certificates = converted.Certificates
+	}
+	return cfg
+}
+
 // newFastdialerOptions returns the fastdialer options for the given httpx options
 func newFastdialerOptions(options *Options) fastdialer.Options {
 	fastdialerOpts := fastdialer.DefaultOptions
+	if len(options.ClientCertificates) > 0 {
+		fastdialerOpts.TLSConfig = clientCertTLSConfig(options.ClientCertificates)
+		fastdialerOpts.ZTLSConfig = clientCertZTLSConfig(options.ClientCertificates)
+	}
 	// fall back to the system resolver when the built-in ones fail (e.g. a VPN only allowing DNS to its own nameserver)
 	fastdialerOpts.EnableFallback = true
 
@@ -557,7 +620,16 @@ get_response:
 	// dump produced anyway, as it wrote the headers and then the body. Reading
 	// the body once instead of once per dump keeps a response to a single copy
 	// of it, where the full dump made two more.
-	headers, err := dumpResponseHeaders(httpresp)
+	// A saved redirect response used as fallback has its ContentLength capped
+	// to the saved body for the length check below, while the dumped headers
+	// and the chain keep what the server declared.
+	declaredContentLength := httpresp.ContentLength
+	if httpresp.Request != nil {
+		if last, ok := httpresp.Request.Context().Value(lastRedirectKey{}).(*lastRedirect); ok && last.resp == httpresp {
+			declaredContentLength = last.declaredContentLength
+		}
+	}
+	headers, err := dumpResponseHeadersWithContentLength(httpresp, declaredContentLength)
 	if err != nil {
 		if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
 			shouldIgnoreErrors = true
@@ -617,6 +689,7 @@ get_response:
 			return nil, fmt.Errorf("ContentLength=%d with Body length %d", httpresp.ContentLength, len(respbody))
 		}
 	}
+	httpresp.ContentLength = declaredContentLength
 	resp.RawHeaders = string(headers)
 	// a response that carries no body section, a HEAD one above all, is its
 	// headers alone: the dump wrote no framing for it, and chunk framing added
@@ -659,9 +732,10 @@ get_response:
 			}
 		}
 
-		// if we have a body, then use the number of bytes in the body if the length is still zero
-		if resp.ContentLength <= 0 && len(respbody) > 0 {
-			resp.ContentLength = len(respbody)
+		// if we have a body, then use the number of bytes in the body if the length is still zero;
+		// the undecoded one, as converting the charset to UTF-8 changes the size
+		if resp.ContentLength <= 0 && len(rawbody) > 0 {
+			resp.ContentLength = len(rawbody)
 		}
 	}
 
@@ -711,7 +785,7 @@ get_response:
 
 	// build the redirect flow by reverse cycling the response<-request chain
 	if !h.Options.Unsafe {
-		chain, err := pdhttputil.GetChain(httpresp)
+		chain, err := getChain(httpresp)
 		if err != nil {
 			return nil, err
 		}
@@ -725,11 +799,63 @@ get_response:
 	return &resp, nil
 }
 
+// getChain builds the redirect chain from r without mutating any *http.Request
+// that net/http's transport write loop may still be reading. httputil.DumpRequest
+// temporarily clears and restores req.Body in place even when body is false, so
+// we dump a shallow copy with Body cleared instead.
+func getChain(r *http.Response) ([]pdhttputil.ChainItem, error) {
+	var chain []pdhttputil.ChainItem
+	for lastresp := r; lastresp != nil; {
+		lastreq := lastresp.Request
+		clone := *lastreq
+		clone.Body = nil
+		if clone.ProtoMajor == 0 && clone.ProtoMinor == 0 && lastresp.ProtoMajor != 0 {
+			clone.Proto, clone.ProtoMajor, clone.ProtoMinor = lastresp.Proto, lastresp.ProtoMajor, lastresp.ProtoMinor
+		}
+		lastreqDump, err := httputil.DumpRequest(&clone, false)
+		if err != nil {
+			return nil, err
+		}
+		lastrespDump, err := httputil.DumpResponse(lastresp, false)
+		if err != nil {
+			return nil, err
+		}
+		var location string
+		if l, err := lastresp.Location(); err == nil {
+			location = l.String()
+		}
+		chain = append(chain, pdhttputil.ChainItem{
+			Request:    lastreqDump,
+			Response:   lastrespDump,
+			StatusCode: lastresp.StatusCode,
+			Location:   location,
+			RequestURL: lastreq.URL.String(),
+		})
+		lastresp = lastreq.Response
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain, nil
+}
+
 // maxPreallocSize bounds the buffer a response body reserves up front from the
 // length the server advertised: a server that advertises a huge body can still
 // make the client reserve this much before it sends a byte, so it is kept to a
 // size that covers typical pages. A larger body grows the buffer as it arrives.
 const maxPreallocSize = 1 << 20
+
+// dumpResponseHeadersWithContentLength dumps resp headers with contentLength
+// as the Content-Length line, which differs from resp.ContentLength on the
+// capped body-length check of a saved redirect.
+func dumpResponseHeadersWithContentLength(resp *http.Response, contentLength int64) ([]byte, error) {
+	if resp.ContentLength == contentLength {
+		return dumpResponseHeaders(resp)
+	}
+	clone := *resp
+	clone.ContentLength = contentLength
+	return dumpResponseHeaders(&clone)
+}
 
 // dumpResponseHeaders returns the status line and headers of resp, in the form
 // a raw response dump starts with.
@@ -928,7 +1054,11 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 	// a timeout to fall back from, a cancelled caller is not.
 	if err != nil && last.resp != nil && caller.Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
-		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
+		body := io.Reader(bytes.NewReader(last.body))
+		if last.bodyErr != nil && strings.Contains(last.bodyErr.Error(), "gzip: invalid header") {
+			body = io.MultiReader(body, redirectBodyError{err: last.bodyErr})
+		}
+		last.resp.Body = io.NopCloser(body)
 		release()
 		return last.resp, nil
 	}
@@ -967,7 +1097,18 @@ type lastRedirect struct {
 	resp *http.Response
 	body []byte
 	err  error
+	// bodyErr is the error that ended the read of the saved body, so a gzip
+	// header error can replay through Do's identity-encoding retry.
+	bodyErr error
+	// declaredContentLength is the ContentLength resp advertised before it
+	// was capped to the saved body for the body-length check.
+	declaredContentLength int64
 }
+
+// redirectBodyError reports a saved body's read error after the bytes read.
+type redirectBodyError struct{ err error }
+
+func (e redirectBodyError) Read([]byte) (int, error) { return 0, e.err }
 
 func (h *HTTPX) hasRedirectDeadline() bool {
 	return h.Options != nil && h.Options.Timeout > 0 && h.Options.ClientTimeout > h.Options.Timeout
@@ -1050,18 +1191,113 @@ func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 	if !ok || req.Response == nil {
 		return
 	}
+	h.saveRedirectResponse(last, req.Response)
+}
+
+// keepUnparseableRedirectResponse keeps a redirecting response whose Location
+// header net/http cannot parse. The client parses that header before calling
+// CheckRedirect and returns nil with the parse error, so keepRedirectResponse
+// never sees the response.
+func (h *HTTPX) keepUnparseableRedirectResponse(req *http.Request, resp *http.Response) {
+	last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect)
+	if !ok {
+		return
+	}
+	h.saveRedirectResponse(last, resp)
+}
+
+// saveRedirectResponse stores resp and its body in last. The body is read up
+// to the saved limit and closed, because the client closes it on its own
+// before following the redirect or returns the parse error without it.
+func (h *HTTPX) saveRedirectResponse(last *lastRedirect, resp *http.Response) {
 	keepLimit := int64(maxSavedRedirectBody)
 	if h.Options.MaxResponseBodySizeToRead > 0 && h.Options.MaxResponseBodySizeToRead < keepLimit {
 		keepLimit = h.Options.MaxResponseBodySizeToRead
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Response.Body, keepLimit))
-	_ = req.Response.Body.Close()
-	req.Response.Body = http.NoBody
-	if err != nil {
-		last.resp, last.body = nil, nil
-		return
+	declaredContentLength := resp.ContentLength
+	body, bodyErr := io.ReadAll(io.LimitReader(resp.Body, keepLimit))
+	_ = resp.Body.Close()
+	resp.Body = http.NoBody
+	// The body may be shorter than the advertised length after a read error or
+	// the cap: match it on the copy used for the body-length check, while the
+	// response kept in the redirect chain keeps its original length.
+	saved := *resp
+	if saved.ContentLength > int64(len(body)) {
+		saved.ContentLength = int64(len(body))
 	}
-	last.resp, last.body = req.Response, body
+	last.resp, last.body = &saved, body
+	last.bodyErr = bodyErr
+	last.declaredContentLength = declaredContentLength
+}
+
+// redirectResponseTransport wraps the transport to keep redirecting responses
+// whose Location header net/http fails to parse.
+type redirectResponseTransport struct {
+	transport   http.RoundTripper
+	onMalformed func(req *http.Request, resp *http.Response)
+}
+
+func (t *redirectResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.transport.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if t.onMalformed != nil && hasMalformedRedirectLocation(req, resp) {
+		t.onMalformed(req, resp)
+	}
+	return resp, nil
+}
+
+func (t *redirectResponseTransport) CloseIdleConnections() {
+	if closer, ok := t.transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// hasMalformedRedirectLocation reports whether net/http will drop resp
+// because it cannot parse the Location header of a redirect it would follow.
+// It mirrors redirect handling in net/http's Client.
+func hasMalformedRedirectLocation(req *http.Request, resp *http.Response) bool {
+	if !followsRedirectResponse(req, resp) {
+		return false
+	}
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return false
+	}
+	_, err := req.URL.Parse(loc)
+	return err != nil
+}
+
+func followsRedirectResponse(req *http.Request, resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther:
+		return true
+	case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		// A 307 or 308 is only followed when the initial request body can be
+		// replayed, or there is none.
+		initial := req
+		for initial.Response != nil && initial.Response.Request != nil {
+			initial = initial.Response.Request
+		}
+		return initial.GetBody != nil || initial.Body == nil || initial.Body == http.NoBody
+	default:
+		return false
+	}
+}
+
+// underlyingTransport returns the *http.Transport behind redirectResponseTransport.
+func underlyingTransport(rt http.RoundTripper) (*http.Transport, bool) {
+	for {
+		switch t := rt.(type) {
+		case *http.Transport:
+			return t, true
+		case *redirectResponseTransport:
+			rt = t.transport
+		default:
+			return nil, false
+		}
+	}
 }
 
 // doUnsafe does an unsafe http request
@@ -1158,7 +1394,13 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 				return nil, requestURLs, dialErr
 			}
 			opts.FastDialer = proxyDialer
-			resp, err = h.unsafeClientForProxy(proxyURL, proxyDialer).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+			resp, err = h.unsafeClientForProxy(proxyURL, proxyDialer, false).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+			if err != nil && h.Options != nil && len(h.Options.ClientCertificates) > 0 && rejectedALPN(err) {
+				if retryDialer, retryErr := h.proxyDialerForURLWithoutALPN(proxyURL); retryErr == nil {
+					opts.FastDialer = retryDialer
+					resp, err = h.unsafeClientForProxy(proxyURL, retryDialer, true).DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+				}
+			}
 		} else {
 			// The unsafe dialer carries the network policy, so a hop to a denied
 			// address fails instead of reaching it. Plain HTTP otherwise dials
@@ -1166,12 +1408,17 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 			// dialer whenever the policy restricts anything. A caller that sets
 			// rawhttp.DefaultOptions.FastDialer brings its own dialer, and the
 			// host, address and port rules are then up to that dialer.
-			if callerFastDialer == nil && (isHTTPSURL(currentURL) || NetworkPolicyHasFilters(h.NetworkPolicy)) {
+			usedInternalDialer := callerFastDialer == nil && (isHTTPSURL(currentURL) || NetworkPolicyHasFilters(h.NetworkPolicy))
+			if usedInternalDialer {
 				opts.FastDialer = h.getUnsafeDialer()
 			} else {
 				opts.FastDialer = callerFastDialer
 			}
 			resp, err = rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+			if err != nil && usedInternalDialer && h.Options != nil && len(h.Options.ClientCertificates) > 0 && rejectedALPN(err) {
+				opts.FastDialer = h.getUnsafeRetryDialer()
+				resp, err = rawhttp.DoRawWithOptions(method, currentURL, unsafeOptions.URIPath, hopHeaders, body, &opts)
+			}
 		}
 		if err != nil {
 			if lastResp != nil && req.Context().Err() == nil {
@@ -1353,37 +1600,57 @@ func dropRawHeaderDuplicates(headers http.Header, name string) {
 
 func (h *HTTPX) getUnsafeDialer() *fastdialer.Dialer {
 	h.unsafeDialerOnce.Do(func() {
-		fdOpts := fastdialer.DefaultOptions
-		if h.Options != nil && h.Options.Timeout > 0 {
-			fdOpts.DialerTimeout = h.Options.Timeout
-		}
-		// Without policy rules, plain HTTP dials with net.DialTimeout, which
-		// resolves through the system resolver, so keep that resolver as the
-		// fallback when the built-in ones cannot answer.
-		fdOpts.EnableFallback = true
-		// Custom resolvers replace the built-in ones and turn off the system
-		// fallback, the same rule newFastdialerOptions applies.
-		if h.Options != nil && len(h.Options.Resolvers) > 0 {
-			fdOpts.ResolversFile = false
-			fdOpts.EnableFallback = false
-			fdOpts.BaseResolvers = h.Options.Resolvers
-		}
-		// Without the policy, -unsafe requests and their redirects reach
-		// addresses that -exclude, -allow and -deny rule out.
-		if h.NetworkPolicy != nil {
-			fdOpts.NetworkPolicy = h.NetworkPolicy
-		}
-		if h.Options != nil {
-			// rawhttp hands HTTPS dials to this dialer, so the custom SNI
-			// has to be set here, as the regular client's dialer does.
-			fdOpts.SNIName = h.Options.SniName
-		}
-		dialer, err := fastdialer.NewDialer(fdOpts)
-		if err == nil {
-			h.unsafeDialer = dialer
-		}
+		h.unsafeDialer = h.newUnsafeDialer(false)
 	})
 	return h.unsafeDialer
+}
+
+func (h *HTTPX) getUnsafeRetryDialer() *fastdialer.Dialer {
+	h.unsafeRetryDialerOnce.Do(func() {
+		h.unsafeRetryDialer = h.newUnsafeDialer(true)
+	})
+	return h.unsafeRetryDialer
+}
+
+func (h *HTTPX) newUnsafeDialer(withoutALPN bool) *fastdialer.Dialer {
+	fdOpts := fastdialer.DefaultOptions
+	if h.Options != nil && h.Options.Timeout > 0 {
+		fdOpts.DialerTimeout = h.Options.Timeout
+	}
+	// Without policy rules, plain HTTP dials with net.DialTimeout, which
+	// resolves through the system resolver, so keep that resolver as the
+	// fallback when the built-in ones cannot answer.
+	fdOpts.EnableFallback = true
+	// Custom resolvers replace the built-in ones and turn off the system
+	// fallback, the same rule newFastdialerOptions applies.
+	if h.Options != nil && len(h.Options.Resolvers) > 0 {
+		fdOpts.ResolversFile = false
+		fdOpts.EnableFallback = false
+		fdOpts.BaseResolvers = h.Options.Resolvers
+	}
+	// Without the policy, -unsafe requests and their redirects reach
+	// addresses that -exclude, -allow and -deny rule out.
+	if h.NetworkPolicy != nil {
+		fdOpts.NetworkPolicy = h.NetworkPolicy
+	}
+	if h.Options != nil {
+		// rawhttp hands HTTPS dials to this dialer, so the custom SNI
+		// has to be set here, as the regular client's dialer does.
+		fdOpts.SNIName = h.Options.SniName
+		if len(h.Options.ClientCertificates) > 0 {
+			tlsCfg := clientCertTLSConfig(h.Options.ClientCertificates)
+			if withoutALPN {
+				tlsCfg.NextProtos = nil
+			}
+			fdOpts.TLSConfig = tlsCfg
+			fdOpts.ZTLSConfig = clientCertZTLSConfig(h.Options.ClientCertificates)
+		}
+	}
+	dialer, err := fastdialer.NewDialer(fdOpts)
+	if err != nil {
+		return nil
+	}
+	return dialer
 }
 
 // NetworkPolicyHasFilters reports whether np restricts any host, address,
@@ -1635,6 +1902,23 @@ type stringBody struct {
 
 func (stringBody) Close() error { return nil }
 
+// SetRequestBody sets s as the request body in the form a retry and a 307/308
+// redirect can send again. A body set without GetBody is read once: a retry
+// sends no body against the same Content-Length and the request fails with
+// "ContentLength=n with Body length 0", and net/http refuses to follow a
+// 307/308 whose body it cannot rewind, so the redirect is never made. An empty
+// body clears the length and both readers, so a request that has no body never
+// announces one.
+func SetRequestBody(req *retryablehttp.Request, s string) error {
+	if s == "" {
+		req.ContentLength = 0
+		req.Body = nil
+		req.GetBody = nil
+		return nil
+	}
+	return req.SetBodyString(s)
+}
+
 // StringBody returns s as a request body that FrameUnsafeBody sizes and replays
 // without copying it.
 func StringBody(s string) io.ReadCloser {
@@ -1772,7 +2056,7 @@ func isSameHostOrSubdomain(child, parent string) bool {
 func (httpx *HTTPX) Sanitize(respStr string, trimLine, normalizeSpaces bool) string {
 	respStr = httpx.htmlPolicy.Sanitize(respStr)
 	if trimLine {
-		respStr = strings.ReplaceAll(respStr, "\n", "")
+		respStr = strings.ReplaceAll(respStr, "\n", " ")
 	}
 	if normalizeSpaces {
 		respStr = httputilz.NormalizeSpaces(respStr)

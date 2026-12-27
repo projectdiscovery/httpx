@@ -318,7 +318,7 @@ func TestProtocolALPNConfiguration(t *testing.T) {
 		ht, err := New(&opts)
 		require.NoError(t, err)
 		require.NotNil(t, ht)
-		tr, ok := ht.client.HTTPClient.Transport.(*http.Transport)
+		tr, ok := underlyingTransport(ht.client.HTTPClient.Transport)
 		require.True(t, ok)
 		require.NotNil(t, tr.TLSClientConfig)
 		require.Equal(t, tc.expectedProtos, tr.TLSClientConfig.NextProtos)
@@ -351,7 +351,7 @@ func TestHTTP11DoesNotClobberGODEBUG(t *testing.T) {
 	options2.Protocol = HTTP2
 	ht2, err := New(&options2)
 	require.NoError(t, err)
-	tr, ok := ht2.client.HTTPClient.Transport.(*http.Transport)
+	tr, ok := underlyingTransport(ht2.client.HTTPClient.Transport)
 	require.True(t, ok)
 	require.NotNil(t, tr.Protocols)
 	require.True(t, tr.Protocols.HTTP2())
@@ -391,7 +391,7 @@ func TestDialerALPNReachesClientHello(t *testing.T) {
 			ht, err := New(&opts)
 			require.NoError(t, err)
 
-			tr, ok := ht.client.HTTPClient.Transport.(*http.Transport)
+			tr, ok := underlyingTransport(ht.client.HTTPClient.Transport)
 			require.True(t, ok)
 			conn, err := tr.DialTLSContext(context.Background(), "tcp", addr)
 			require.NoError(t, err)

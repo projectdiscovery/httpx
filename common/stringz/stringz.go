@@ -211,14 +211,22 @@ func Base64(bin []byte) string {
 }
 
 func IsBase64Icon(iconBase64 string) bool {
-	if iconBase64 == "" {
+	if len(iconBase64) < len("data:") || !strings.EqualFold(iconBase64[:len("data:")], "data:") {
 		return false
 	}
-	parts := strings.Split(strings.TrimPrefix(iconBase64, "data:"), ",")
-	if len(parts) != 2 {
+	meta, payload, ok := strings.Cut(iconBase64[len("data:"):], ",")
+	if !ok || strings.TrimSpace(payload) == "" {
 		return false
 	}
-	mediaType, _, _ := mime.ParseMediaType(parts[0])
+	// RFC 2397 places an optional ";base64" token immediately before the comma.
+	sepIdx := strings.LastIndexByte(meta, ';')
+	if sepIdx < 0 || !strings.EqualFold(strings.TrimSpace(meta[sepIdx+1:]), "base64") {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(meta[:sepIdx])
+	if err != nil {
+		return false
+	}
 	return strings.HasPrefix(mediaType, "image/")
 }
 
@@ -226,9 +234,13 @@ func DecodeBase64Icon(iconBase64 string) ([]byte, error) {
 	if iconBase64 == "" {
 		return nil, errors.New("empty base64 icon")
 	}
-	parts := strings.Split(iconBase64, ",")
-	if len(parts) != 2 {
+	_, payload, ok := strings.Cut(iconBase64, ",")
+	if !ok {
 		return nil, errors.New("invalid base64 icon")
 	}
-	return base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return nil, errors.New("empty base64 icon")
+	}
+	return base64.StdEncoding.DecodeString(payload)
 }

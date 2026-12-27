@@ -196,8 +196,10 @@ func isMetaTagStart(tag []byte) bool {
 	}
 	if len(tag) > 1+len(name) {
 		c := tag[1+len(name)]
-		// a word character after the name makes it a longer word
-		if c == '_' || ('0' <= c && c <= '9') || ('a' <= c|0x20 && c|0x20 <= 'z') {
+		// Only whitespace, a slash, or the closing bracket can end a meta tag
+		// name. Treating every non-word character as a boundary would also
+		// classify custom elements such as <meta-data> as <meta>.
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '/' && c != '>' {
 			return false
 		}
 	}

@@ -378,6 +378,8 @@ type Options struct {
 	Screenshot           bool
 	UseInstalledChrome   bool
 	TlsImpersonate       string
+	ClientCertFile       string
+	ClientKeyFile        string
 	DisableStdin         bool
 	HttpApiEndpoint      string
 	NoScreenshotBytes    bool
@@ -597,6 +599,8 @@ func ParseOptions() *Options {
 		flagSet.BoolVar(&options.ZTLS, "ztls", false, "use ztls library with autofallback to standard one for tls13"),
 		flagSet.BoolVar(&options.NoDecode, "no-decode", false, "avoid decoding body"),
 		flagSet.StringVarP(&options.TlsImpersonate, "tls-impersonate", "tlsi", "", "enable experimental client hello (ja3) tls impersonation (chrome, or ja3 full string)"),
+		flagSet.StringVarP(&options.ClientCertFile, "client-cert", "cc", "", "client certificate file (PEM-encoded) used for authenticating against scanned hosts"),
+		flagSet.StringVarP(&options.ClientKeyFile, "client-key", "ck", "", "client key file (PEM-encoded) used for authenticating against scanned hosts"),
 		flagSet.BoolVar(&options.DisableStdin, "no-stdin", false, "Disable Stdin processing"),
 		flagSet.StringVarP(&options.HttpApiEndpoint, "http-api-endpoint", "hae", "", "experimental http api endpoint"),
 		flagSet.StringVarP(&options.SecretFile, "secret-file", "sf", "", "path to the secret file for authentication"),
@@ -798,6 +802,9 @@ func (options *Options) ValidateOptions() error {
 
 	if options.SecretFile != "" && !fileutil.FileExists(options.SecretFile) {
 		return fmt.Errorf("secret file '%s' does not exist", options.SecretFile)
+	}
+	if (options.ClientCertFile == "") != (options.ClientKeyFile == "") {
+		return errors.New("-cc/-client-cert and -ck/-client-key must be used together")
 	}
 	if options.InputMode != "" && inputformats.GetFormat(options.InputMode) == nil {
 		return fmt.Errorf("invalid input mode '%s', supported formats: %s", options.InputMode, inputformats.SupportedFormats())

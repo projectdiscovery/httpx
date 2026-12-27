@@ -45,7 +45,7 @@ static:
 			var results []Result
 			options := &Options{
 				Methods:         "GET",
-				InputTargetHost: goflags.StringSlice{srv.URL + "/path?keep=1"},
+				InputTargetHost: goflags.StringSlice{srv.URL + "/path?api_key=old&keep=1"},
 				SecretFile:      secrets,
 				Unsafe:          unsafe,
 				Threads:         1,
@@ -62,8 +62,7 @@ static:
 			require.NoError(t, results[0].Err)
 			mu.Lock()
 			defer mu.Unlock()
-			require.Contains(t, seen, "api_key=SECRET-QUERY-KEY", "query auth missing on the wire")
-			require.Contains(t, seen, "keep=1")
+			require.Equal(t, "keep=1&api_key=SECRET-QUERY-KEY", seen, "target api_key not replaced on the wire")
 			require.NotContains(t, results[0].URL, "SECRET-QUERY-KEY", "query auth leaked into the reported URL")
 		})
 	}

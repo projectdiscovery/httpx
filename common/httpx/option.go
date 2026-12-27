@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"strings"
 	"time"
@@ -91,6 +92,8 @@ type Options struct {
 	// gets the redirect request's context, and returning an error stops the
 	// redirect.
 	OnRedirect func(ctx context.Context) error
+	// ClientCertificates are presented to hosts that ask for a client certificate (mTLS).
+	ClientCertificates []tls.Certificate
 }
 
 // DefaultOptions contains the default options

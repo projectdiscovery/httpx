@@ -3,6 +3,7 @@ package httpx
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -17,7 +18,9 @@ import (
 var CSPHeaders = []string{
 	"Content-Security-Policy",               // standard
 	"Content-Security-Policy-Report-Only",   // standard
+	"X-Content-Security-Policy",             // non - standard
 	"X-Content-Security-Policy-Report-Only", // non - standard
+	"X-Webkit-Csp",                          // non - standard
 	"X-Webkit-Csp-Report-Only",              // non - standard
 }
 
@@ -84,7 +87,13 @@ func parsePotentialDomains(fqdns, domains map[string]struct{}, data string) {
 	// we extracts only potential domains
 	for _, t := range tokens {
 		if isPotentialDomain(t) {
-			if dn, err := publicsuffix.Parse(extractDomain(t)); err == nil {
+			host := extractDomain(t)
+			// an ip has no registrable domain, its last two octets are not one
+			if net.ParseIP(host) != nil {
+				fqdns[host] = struct{}{}
+				continue
+			}
+			if dn, err := publicsuffix.Parse(host); err == nil {
 				domains[dn.SLD+"."+dn.TLD] = struct{}{}
 				if dn.TRD != "" {
 					fqdns[dn.String()] = struct{}{}

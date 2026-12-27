@@ -3,6 +3,7 @@ package httpx
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -510,9 +511,19 @@ func TestUnsafe_CloseClosesUnsafeDialer(t *testing.T) {
 	_, err = client.unsafeDialer.GetDNSDataFromCache("pinned.test")
 	require.NoError(t, err, "the unsafe dialer did not resolve the name")
 
+	retryDialer := client.getUnsafeRetryDialer()
+	require.NotNil(t, retryDialer)
+	conn, err := retryDialer.Dial(context.Background(), "tcp", "pinned.test:"+strconv.Itoa(serverPort(t, server)))
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	_, err = retryDialer.GetDNSDataFromCache("pinned.test")
+	require.NoError(t, err, "the unsafe retry dialer did not resolve the name")
+
 	client.Close()
 	_, err = client.unsafeDialer.GetDNSDataFromCache("pinned.test")
 	require.Error(t, err, "HTTPX.Close did not close the unsafe dialer")
+	_, err = retryDialer.GetDNSDataFromCache("pinned.test")
+	require.Error(t, err, "HTTPX.Close did not close the unsafe retry dialer")
 }
 
 // TestNetworkPolicyHasFilters covers nil, empty and restrictive policies.
