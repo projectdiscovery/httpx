@@ -2197,7 +2197,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 			})
 		}
 		// if no custom ports specified then test the default ones
-		if len(customport.Ports) == 0 {
+		if customport.Empty() {
 			for _, method := range scanopts.Methods {
 				for _, prot := range protocols {
 					if r.Err() != nil {
@@ -2219,7 +2219,7 @@ func (r *Runner) processWith(line targetLine, run func(work func()), hp *httpx.H
 			}
 		}
 
-		for port, wantedProtocolForPort := range customport.Ports {
+		for port, wantedProtocolForPort := range customport.Snapshot() {
 			// NoFallbackScheme overrides custom ports scheme
 			// Example: httpx -u https://www.example.com -ports http:8080,https:443 --no-fallback-scheme
 			// In this case, the requests will be created with the target scheme (ignoring the custom ports scheme)
