@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/projectdiscovery/httpx/common/stringz"
 	fileutil "github.com/projectdiscovery/utils/file"
@@ -74,6 +75,9 @@ func LoadCidrsFromSliceOrFileWithMaxRecursion(option string, splitchar string, m
 	for _, item := range items {
 		switch {
 		case item == "":
+			continue
+		case splitchar == "\n" && strings.HasPrefix(item, "#"):
+			// a comment line in a list file
 			continue
 		case net.ParseIP(item) != nil:
 			networkList = append(networkList, item)
