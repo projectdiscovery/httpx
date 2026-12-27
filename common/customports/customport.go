@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/pkg/errors"
 	sliceutil "github.com/projectdiscovery/utils/slice"
@@ -18,8 +19,51 @@ func init() {
 
 const portRangeParts = 2
 
-// Ports to scan
-var Ports map[int]string
+// Ports to scan. It is written by Set and read by a scan that walks it per
+// target, so every access goes through portsMu: a read of the map while
+// another goroutine parses more ports is a data race, and Go answers one with
+// a fatal error that no recover can catch.
+var (
+	portsMu sync.RWMutex
+	Ports   map[int]string
+)
+
+// Snapshot returns a copy of the parsed ports. A scan walks this copy, so the
+// ports it visits do not change under it when another CustomPorts is parsed
+// at the same time.
+func Snapshot() map[int]string {
+	portsMu.RLock()
+	defer portsMu.RUnlock()
+
+	ports := make(map[int]string, len(Ports))
+	for port, protocol := range Ports {
+		ports[port] = protocol
+	}
+	return ports
+}
+
+// Empty reports whether no port has been parsed yet.
+func Empty() bool {
+	portsMu.RLock()
+	defer portsMu.RUnlock()
+
+	return len(Ports) == 0
+}
+
+// commit merges the ports of one accepted value into Ports. It runs under the
+// write lock, and only after the whole value parsed, so a rejected value
+// changes nothing.
+func commit(parsed map[int]string) {
+	portsMu.Lock()
+	defer portsMu.Unlock()
+
+	if Ports == nil {
+		Ports = make(map[int]string, len(parsed))
+	}
+	for port, protocol := range parsed {
+		Ports[port] = mergeProtocols(Ports[port], protocol)
+	}
+}
 
 // CustomPorts definition
 type CustomPorts []string
@@ -34,6 +78,10 @@ func (c *CustomPorts) Set(value string) error {
 	// ports can be like nmap -p [https|http:]start-end,[https|http:]port1,[https|http:]port2,[https|http:]port3
 	// splits on comma
 	potentialPorts := sliceutil.Dedupe(strings.Split(value, ","))
+
+	// The value is parsed in full before any of it is kept: a value whose last
+	// entry is invalid must not leave the entries before it behind.
+	parsed := make(map[int]string, len(potentialPorts))
 
 	// check if port is a single integer value or needs to be expanded further
 	for _, potentialPort := range potentialPorts {
@@ -63,7 +111,7 @@ func (c *CustomPorts) Set(value string) error {
 			if err := checkPortValue(p); err != nil {
 				return err
 			}
-			Ports[p] = mergeProtocols(Ports[p], protocol)
+			parsed[p] = mergeProtocols(parsed[p], protocol)
 		} else {
 			// expand range
 			lowP, err := strconv.Atoi(potentialRange[0])
@@ -86,11 +134,12 @@ func (c *CustomPorts) Set(value string) error {
 			}
 
 			for i := lowP; i <= highP; i++ {
-				Ports[i] = mergeProtocols(Ports[i], protocol)
+				parsed[i] = mergeProtocols(parsed[i], protocol)
 			}
 		}
 	}
 
+	commit(parsed)
 	*c = append(*c, value)
 	return nil
 }
