@@ -643,10 +643,10 @@ func expandASNInputValue(value string) []string {
 }
 
 func (r *Runner) prepareInputPaths() {
-	// most likely, the user would provide the most simplified path to an existing file
-	isAbsoluteOrRelativePath := filepath.Clean(r.options.RequestURIs) == r.options.RequestURIs
-	// Check if the user requested multiple paths
-	if isAbsoluteOrRelativePath && fileutil.FileExists(r.options.RequestURIs) {
+	// A file that exists holds the paths, one per line. The value is checked as
+	// it is written, so ./paths.txt, dir/./paths.txt and a doubled separator all
+	// read the file instead of being probed as a path themselves.
+	if fileutil.FileExists(r.options.RequestURIs) {
 		r.options.requestURIs = fileutilz.LoadFile(r.options.RequestURIs)
 	} else if r.options.RequestURIs != "" {
 		r.options.requestURIs = stringz.SplitByCharAndTrimSpace(r.options.RequestURIs, ",")
