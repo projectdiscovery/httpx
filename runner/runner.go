@@ -226,7 +226,7 @@ func New(options *Options) (*Runner, error) {
 		return nil, errors.Wrap(err, "could not create wappalyzer client")
 	}
 
-	if options.CPEDetect || options.JSONOutput || options.CSVOutput {
+	if options.CPEDetect || options.JSONOutput || options.CSVOutput || options.MarkDownOutput {
 		runner.cpeDetector, err = NewCPEDetector()
 		if err != nil {
 			gologger.Warning().Msgf("Could not create CPE detector: %s", err)
@@ -455,8 +455,8 @@ func New(options *Options) (*Runner, error) {
 	scanopts.NoFallback = options.NoFallback
 	scanopts.NoFallbackScheme = options.NoFallbackScheme
 	scanopts.TechDetect = techDetectRequired(options)
-	scanopts.CPEDetect = options.CPEDetect || options.JSONOutput || options.CSVOutput
-	scanopts.WordPress = options.WordPress || options.JSONOutput || options.CSVOutput
+	scanopts.CPEDetect = options.CPEDetect || options.JSONOutput || options.CSVOutput || options.MarkDownOutput
+	scanopts.WordPress = options.WordPress || options.JSONOutput || options.CSVOutput || options.MarkDownOutput
 	scanopts.StoreChain = options.StoreChain
 	scanopts.StoreVisionReconClusters = options.StoreVisionReconClusters
 	scanopts.MaxResponseBodySizeToSave = options.MaxResponseBodySizeToSave
