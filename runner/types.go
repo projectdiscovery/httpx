@@ -33,12 +33,8 @@ func (o AsnResponse) String() string {
 
 // Result of a scan
 type Result struct {
-	Timestamp   time.Time        `json:"timestamp,omitempty" csv:"timestamp" md:"timestamp" mapstructure:"timestamp"`
-	LinkRequest []NetworkRequest `json:"link_request,omitempty" csv:"link_request" md:"link_request" mapstructure:"link_request"`
-	// LinkRequestCount is how many requests the page made when that is more than
-	// LinkRequest keeps: the list is capped so a page cannot grow it without
-	// bound, and the count says what the cap left out.
-	LinkRequestCount   int                           `json:"link_request_count,omitempty" csv:"link_request_count" md:"link_request_count" mapstructure:"link_request_count"`
+	Timestamp          time.Time                     `json:"timestamp,omitempty" csv:"timestamp" md:"timestamp" mapstructure:"timestamp"`
+	LinkRequest        []NetworkRequest              `json:"link_request,omitempty" csv:"link_request" md:"link_request" mapstructure:"link_request"`
 	ASN                *AsnResponse                  `json:"asn,omitempty" csv:"-" md:"-" mapstructure:"asn"`
 	Err                error                         `json:"-" csv:"-" md:"-" mapstructure:"-"`
 	CSPData            *httpx.CSPData                `json:"csp,omitempty" csv:"-" md:"-" mapstructure:"csp"`

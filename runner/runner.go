@@ -3280,6 +3280,9 @@ retry:
 		if err != nil {
 			gologger.Warning().Msgf("Could not take screenshot '%s': %s", fullURL, err)
 		} else {
+			if linkRequestTotal > len(linkRequest) {
+				gologger.Warning().Msgf("%s: the page made %d requests, kept the first %d", fullURL, linkRequestTotal, len(linkRequest))
+			}
 			pHash, err = calculatePerceptionHash(screenshotBytes)
 			if err != nil {
 				gologger.Warning().Msgf("%v: %s", err, fullURL)
@@ -3364,8 +3367,6 @@ retry:
 		Timestamp:        time.Now(),
 		Request:          request,
 		LinkRequest:      linkRequest,
-
-		LinkRequestCount: linkRequestTotal,
 		ResponseHeaders:  responseHeaders,
 		RawHeaders:       rawResponseHeaders,
 		Scheme:           parsed.Scheme,
