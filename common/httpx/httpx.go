@@ -342,6 +342,8 @@ func New(options *Options) (*HTTPX, error) {
 			last.err = nil
 			last.resp = nil
 			last.body = nil
+			last.bodyErr = nil
+			last.declaredContentLength = 0
 		}
 	}
 
@@ -603,7 +605,16 @@ get_response:
 	// dump produced anyway, as it wrote the headers and then the body. Reading
 	// the body once instead of once per dump keeps a response to a single copy
 	// of it, where the full dump made two more.
-	headers, err := dumpResponseHeaders(httpresp)
+	// A saved redirect response used as fallback has its ContentLength capped
+	// to the saved body for the length check below, while the dumped headers
+	// and the chain keep what the server declared.
+	declaredContentLength := httpresp.ContentLength
+	if httpresp.Request != nil {
+		if last, ok := httpresp.Request.Context().Value(lastRedirectKey{}).(*lastRedirect); ok && last.resp == httpresp {
+			declaredContentLength = last.declaredContentLength
+		}
+	}
+	headers, err := dumpResponseHeadersWithContentLength(httpresp, declaredContentLength)
 	if err != nil {
 		if stringsutil.ContainsAny(err.Error(), "tls: user canceled") {
 			shouldIgnoreErrors = true
@@ -663,6 +674,7 @@ get_response:
 			return nil, fmt.Errorf("ContentLength=%d with Body length %d", httpresp.ContentLength, len(respbody))
 		}
 	}
+	httpresp.ContentLength = declaredContentLength
 	resp.RawHeaders = string(headers)
 	// a response that carries no body section, a HEAD one above all, is its
 	// headers alone: the dump wrote no framing for it, and chunk framing added
@@ -817,6 +829,18 @@ func getChain(r *http.Response) ([]pdhttputil.ChainItem, error) {
 // make the client reserve this much before it sends a byte, so it is kept to a
 // size that covers typical pages. A larger body grows the buffer as it arrives.
 const maxPreallocSize = 1 << 20
+
+// dumpResponseHeadersWithContentLength dumps resp headers with contentLength
+// as the Content-Length line, which differs from resp.ContentLength on the
+// capped body-length check of a saved redirect.
+func dumpResponseHeadersWithContentLength(resp *http.Response, contentLength int64) ([]byte, error) {
+	if resp.ContentLength == contentLength {
+		return dumpResponseHeaders(resp)
+	}
+	clone := *resp
+	clone.ContentLength = contentLength
+	return dumpResponseHeaders(&clone)
+}
 
 // dumpResponseHeaders returns the status line and headers of resp, in the form
 // a raw response dump starts with.
@@ -1015,7 +1039,11 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 	// a timeout to fall back from, a cancelled caller is not.
 	if err != nil && last.resp != nil && caller.Err() == nil {
 		gologger.Debug().Msgf("Could not follow redirect from %s: %s\n", last.resp.Request.URL, err)
-		last.resp.Body = io.NopCloser(bytes.NewReader(last.body))
+		body := io.Reader(bytes.NewReader(last.body))
+		if last.bodyErr != nil && strings.Contains(last.bodyErr.Error(), "gzip: invalid header") {
+			body = io.MultiReader(body, redirectBodyError{err: last.bodyErr})
+		}
+		last.resp.Body = io.NopCloser(body)
 		release()
 		return last.resp, nil
 	}
@@ -1054,7 +1082,18 @@ type lastRedirect struct {
 	resp *http.Response
 	body []byte
 	err  error
+	// bodyErr is the error that ended the read of the saved body, so a gzip
+	// header error can replay through Do's identity-encoding retry.
+	bodyErr error
+	// declaredContentLength is the ContentLength resp advertised before it
+	// was capped to the saved body for the body-length check.
+	declaredContentLength int64
 }
+
+// redirectBodyError reports a saved body's read error after the bytes read.
+type redirectBodyError struct{ err error }
+
+func (e redirectBodyError) Read([]byte) (int, error) { return 0, e.err }
 
 func (h *HTTPX) hasRedirectDeadline() bool {
 	return h.Options != nil && h.Options.Timeout > 0 && h.Options.ClientTimeout > h.Options.Timeout
@@ -1160,18 +1199,20 @@ func (h *HTTPX) saveRedirectResponse(last *lastRedirect, resp *http.Response) {
 	if h.Options.MaxResponseBodySizeToRead > 0 && h.Options.MaxResponseBodySizeToRead < keepLimit {
 		keepLimit = h.Options.MaxResponseBodySizeToRead
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, keepLimit))
+	declaredContentLength := resp.ContentLength
+	body, bodyErr := io.ReadAll(io.LimitReader(resp.Body, keepLimit))
 	_ = resp.Body.Close()
 	resp.Body = http.NoBody
 	// The body may be shorter than the advertised length after a read error or
-	// the cap: match it on a copy so the reported response is not rejected as
-	// incomplete, while the response kept in the redirect chain keeps its
-	// original length.
+	// the cap: match it on the copy used for the body-length check, while the
+	// response kept in the redirect chain keeps its original length.
 	saved := *resp
 	if saved.ContentLength > int64(len(body)) {
 		saved.ContentLength = int64(len(body))
 	}
 	last.resp, last.body = &saved, body
+	last.bodyErr = bodyErr
+	last.declaredContentLength = declaredContentLength
 }
 
 // redirectResponseTransport wraps the transport to keep redirecting responses

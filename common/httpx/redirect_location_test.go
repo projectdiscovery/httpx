@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +178,10 @@ func TestDo_MalformedLocationWithTruncatedBody(t *testing.T) {
 	require.Equal(t, http.StatusFound, resp.StatusCode)
 	require.Equal(t, "/sale/50%off", http.Header(resp.Headers).Get("Location"))
 	require.Equal(t, "moved", string(resp.Data))
+	require.Contains(t, resp.RawHeaders, "Content-Length: 100")
+	require.Contains(t, resp.Raw, "Content-Length: 100")
+	require.Len(t, resp.Chain, 1)
+	require.Contains(t, string(resp.Chain[0].Response), "Content-Length: 100")
 }
 
 // A malformed redirect with a truncated body after a valid redirect keeps the
@@ -254,4 +259,69 @@ func TestDo_HeadRedirectKeepsChainContentLength(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Len(t, resp.Chain, 2)
 	require.Contains(t, string(resp.Chain[0].Response), "Content-Length: 1234")
+}
+
+// A HEAD malformed redirect reports the declared Content-Length in the raw
+// headers and the final chain item, even though no body is saved.
+func TestDo_MalformedLocationHeadKeepsDeclaredContentLength(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/sale/50%off")
+		w.Header().Set("Content-Length", "1234")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodHead, srv.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Contains(t, resp.RawHeaders, "Content-Length: 1234")
+	require.Contains(t, resp.Raw, "Content-Length: 1234")
+	require.Len(t, resp.Chain, 1)
+	require.Contains(t, string(resp.Chain[0].Response), "Content-Length: 1234")
+}
+
+// A malformed redirect that advertises a gzip body but sends plain bytes is
+// retried with identity encoding, so the reported redirect keeps its body.
+func TestDo_MalformedLocationGzipHeaderWithoutGzipBodyRetriesWithIdentity(t *testing.T) {
+	const body = "plain-body-not-gzip"
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Location", "/sale/50%off")
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+		}
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "/sale/50%off", http.Header(resp.Headers).Get("Location"))
+	require.Equal(t, body, string(resp.Data))
+	require.EqualValues(t, 2, requests.Load())
 }
