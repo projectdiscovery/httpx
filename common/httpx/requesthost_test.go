@@ -163,14 +163,16 @@ func TestRecordDialedIP(t *testing.T) {
 // A proxied request does its TLS handshake after the dial returns, where the
 // request's cancellation is no longer watched, so both transports have to carry
 // a handshake bound: without one a CONNECT tunnel that never answers the
-// handshake holds the connection for the life of the process.
+// handshake holds the connection for the life of the process. The client's
+// transport is wrapped to keep a redirecting response whose Location does not
+// parse, so the handshake bound is read from the transport underneath.
 func TestTransportsBoundTheTLSHandshake(t *testing.T) {
 	h, err := New(&Options{Timeout: 7 * time.Second})
 	if err != nil {
 		t.Fatalf("could not create httpx instance: %v", err)
 	}
 	for name, roundTripper := range map[string]http.RoundTripper{"client": h.client.HTTPClient.Transport, "client2": h.client2.Transport} {
-		transport, ok := roundTripper.(*http.Transport)
+		transport, ok := underlyingTransport(roundTripper)
 		if !ok {
 			t.Fatalf("%s: unexpected transport %T", name, roundTripper)
 		}
@@ -184,7 +186,7 @@ func TestTransportsBoundTheTLSHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("could not create httpx instance: %v", err)
 	}
-	transport, ok := h.client.HTTPClient.Transport.(*http.Transport)
+	transport, ok := underlyingTransport(h.client.HTTPClient.Transport)
 	if !ok {
 		t.Fatalf("unexpected transport %T", h.client.HTTPClient.Transport)
 	}
