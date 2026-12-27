@@ -22,9 +22,6 @@ const (
 	potentialDomainRegex = `(?:^|['"/@])` + `([a-z0-9]+[a-z0-9.-]*\.[a-z]{2,})` + `(?:['"/@]|$)`
 )
 
-// jsBlank matches one whitespace character or comment in JavaScript.
-const jsBlank = `(?:[\s\v\p{Z}\x{FEFF}]|/\*(?:[^*]|\*+[^*/])*\*+/|//[^\n\r\x{2028}\x{2029}]*[\n\r\x{2028}\x{2029}])`
-
 var (
 	potentialDomainsCompiled = regexp.MustCompile(potentialDomainRegex)
 	reModuleKeyword          = regexp.MustCompile(`^(?:import|export|await)\b`)
@@ -267,8 +264,9 @@ func isModuleSyntaxError(script string, err error) bool {
 func awaitKeywordBefore(src string) (int, bool, bool) {
 	scan := &jsScan{src: src}
 	scan.code(0, false)
+	lastBreak := strings.LastIndexAny(src, "\n\r")
 	for i := len(scan.awaits) - 1; i >= 0; i-- {
-		if awaitTailOK(src[scan.awaits[i].end:]) {
+		if awaitTailOK(src[scan.awaits[i].end:], lastBreak-scan.awaits[i].end) {
 			return scan.awaits[i].start, scan.awaits[i].property, true
 		}
 	}
@@ -277,8 +275,9 @@ func awaitKeywordBefore(src string) (int, bool, bool) {
 
 // awaitTailOK reports whether only blanks, comments or the rest of a regexp
 // literal can follow the keyword, which is what the parser reads between the
-// await and the token it stops at.
-func awaitTailOK(rest string) bool {
+// await and the token it stops at. lastBreak is the index of the last line break
+// in rest, or below 0 when there is none.
+func awaitTailOK(rest string, lastBreak int) bool {
 	for i := 0; i < len(rest); {
 		switch c := rest[i]; {
 		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
@@ -304,7 +303,7 @@ func awaitTailOK(rest string) bool {
 			}
 			i += 2 + j + 2
 		case c == '/':
-			return !strings.ContainsAny(rest[i:], "\n\r")
+			return i > lastBreak
 		default:
 			return false
 		}
@@ -325,9 +324,13 @@ type jsScan struct {
 	src    string
 	awaits []jsAwait
 	prev   []byte
+	// word is the identifier read last, when it is the last code read and does
+	// not name a property.
+	word string
 }
 
 func (s *jsScan) push(c byte) {
+	s.word = ""
 	s.prev = append(s.prev, c)
 	if len(s.prev) > 3 {
 		s.prev = s.prev[len(s.prev)-3:]
@@ -351,7 +354,15 @@ func (s *jsScan) regexpAllowed() bool {
 		return true
 	}
 	c := s.prev[len(s.prev)-1]
-	return !isJSIdentByte(c) && c != ')' && c != ']'
+	if isJSIdentByte(c) {
+		// after these keywords an expression starts, as in return/re/.test(s)
+		switch s.word {
+		case "return", "typeof", "instanceof", "in", "case", "void", "delete", "throw", "else", "do":
+			return true
+		}
+		return false
+	}
+	return c != ')' && c != ']'
 }
 
 // code reads source from i and returns the index after what it could read. With
@@ -390,14 +401,22 @@ func (s *jsScan) code(i int, stopAtBrace bool) int {
 			for i < len(src) && isJSIdentByte(src[i]) {
 				i++
 			}
+			property := s.propertyName()
 			if src[start:i] == "await" {
-				s.awaits = append(s.awaits, jsAwait{start: start, end: i, property: s.propertyName()})
+				s.awaits = append(s.awaits, jsAwait{start: start, end: i, property: property})
 			}
 			s.push(src[i-1])
+			if !property {
+				s.word = src[start:i]
+			}
 		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
 			i++
 		case c >= utf8.RuneSelf:
-			_, size := utf8.DecodeRuneInString(src[i:])
+			r, size := utf8.DecodeRuneInString(src[i:])
+			if !unicode.IsSpace(r) && r != '\ufeff' {
+				// a non-ASCII identifier character, as in é / 2
+				s.push('a')
+			}
 			i += size
 		default:
 			if stopAtBrace {

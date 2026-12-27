@@ -46,3 +46,12 @@ func TestModuleSyntaxScanStaysLinearOnRepeatedComments(t *testing.T) {
 	extractDomainsFromJS(script, map[string]struct{}{}, map[string]struct{}{}, "")
 	require.Less(t, time.Since(start), 500*time.Millisecond, "the scan reads the body more than once")
 }
+
+// Awaits followed by a regexp literal on one long line must not make the scan
+// quadratic: every candidate used to read on to the next line break.
+func TestModuleSyntaxScanStaysLinearOnAwaitRegexps(t *testing.T) {
+	script := strings.Repeat("await/x;", 40000) + "\nvar x = ;"
+	start := time.Now()
+	extractDomainsFromJS(script, map[string]struct{}{}, map[string]struct{}{}, "")
+	require.Less(t, time.Since(start), 500*time.Millisecond, "the scan reads the line once per await")
+}
