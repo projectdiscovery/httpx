@@ -21,10 +21,15 @@ const (
 	potentialDomainRegex = `(?:^|['"/@])` + `([a-z0-9]+[a-z0-9.-]*\.[a-z]{2,})` + `(?:['"/@]|$)`
 )
 
+// jsBlank matches one whitespace character or comment in JavaScript.
+const jsBlank = `(?:[\s\v\p{Z}\x{FEFF}]|/\*(?:[^*]|\*+[^*/])*\*+/|//[^\n\r\x{2028}\x{2029}]*[\n\r\x{2028}\x{2029}])`
+
 var (
 	potentialDomainsCompiled = regexp.MustCompile(potentialDomainRegex)
 	reModuleKeyword          = regexp.MustCompile(`^(?:import|export|await)\b`)
-	reAwaitBefore            = regexp.MustCompile(`\bawait(?:[\s\v\p{Z}\x{FEFF}]|/\*(?:[^*]|\*+[^*/])*\*+/|//[^\n\r\x{2028}\x{2029}]*[\n\r\x{2028}\x{2029}])+$`)
+	// The operand can be a regexp literal, which goja reads as divisions.
+	reAwaitBefore            = regexp.MustCompile(`\bawait` + jsBlank + `*(?:` + jsBlank + `|/[^\n\r]*)$`)
+	reTrailingBlanks         = regexp.MustCompile(jsBlank + `+$`)
 	defaultDenylist          = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
 	suffixBlacklist          = map[string]struct{}{}
 
@@ -222,8 +227,8 @@ func extractDomainsFromJS(script string, domains, fqdns map[string]struct{}, inp
 
 // isModuleSyntaxError reports whether goja stopped at module syntax. The first
 // error is at the import, export or "for await" keyword, or, because goja reads a
-// top-level await as an identifier, at the token after it. Only whitespace and
-// comments can be between the two.
+// top-level await as an identifier, at the token after it. Only whitespace,
+// comments and a part of a regexp literal can be between the two.
 func isModuleSyntaxError(script string, err error) bool {
 	offset, ok := firstErrorOffset(script, err)
 	if !ok {
@@ -233,7 +238,7 @@ func isModuleSyntaxError(script string, err error) bool {
 		return true
 	}
 	loc := reAwaitBefore.FindStringIndex(script[:offset])
-	if loc == nil {
+	if loc == nil || isPropertyName(script[:loc[0]]) {
 		return false
 	}
 	// The await can be part of a comment. Then the same error is still there
@@ -246,6 +251,13 @@ func isModuleSyntaxError(script string, err error) bool {
 	}
 	next, ok := firstErrorOffset(blanked, err)
 	return ok && next != offset
+}
+
+// isPropertyName reports whether the name after before is a property, as in
+// obj.await. After a spread, as in [...await x], it is not.
+func isPropertyName(before string) bool {
+	before = reTrailingBlanks.ReplaceAllString(before, "")
+	return strings.HasSuffix(before, ".") && !strings.HasSuffix(before, "...")
 }
 
 // firstErrorOffset returns the position in script of the first error in err.
