@@ -1,8 +1,22 @@
 package customlist
 
-import "github.com/projectdiscovery/httpx/common/fileutil"
+import (
+	"errors"
+
+	"github.com/projectdiscovery/httpx/common/fileutil"
+)
 
 const maxRecursion = 10
+
+// ErrInvalidEntry is matched by errors.Is for the error Set returns when a
+// value holds an entry that cannot apply.
+var ErrInvalidEntry = errors.New("invalid allow/deny entry")
+
+type invalidEntryError struct{ err error }
+
+func (e *invalidEntryError) Error() string        { return e.err.Error() }
+func (e *invalidEntryError) Unwrap() error        { return e.err }
+func (e *invalidEntryError) Is(target error) bool { return target == ErrInvalidEntry }
 
 // CustomList for fastdialer
 type CustomList []string
@@ -18,7 +32,7 @@ func (c *CustomList) String() string {
 func (c *CustomList) Set(value string) error {
 	values, err := fileutil.LoadCidrsFromSliceOrFileWithMaxRecursion(value, ",", maxRecursion)
 	if err != nil {
-		return err
+		return &invalidEntryError{err: err}
 	}
 	*c = append(*c, values...)
 	return nil
