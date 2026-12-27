@@ -154,7 +154,7 @@ func (h *HTTPX) unsafeClientForProxy(proxyURL *url.URL, dialer *fastdialer.Diale
 // handshakes, falling back to the package's shared probing TLS config.
 func (h *HTTPX) proxyTLSConfig() *tls.Config {
 	if h.client != nil && h.client.HTTPClient != nil {
-		if tr, ok := h.client.HTTPClient.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+		if tr, ok := underlyingTransport(h.client.HTTPClient.Transport); ok && tr.TLSClientConfig != nil {
 			cfg := tr.TLSClientConfig.Clone()
 			cfg.ServerName = ""
 			cfg.NextProtos = nil

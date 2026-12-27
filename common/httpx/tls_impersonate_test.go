@@ -10,7 +10,6 @@ import (
 	"crypto/x509/pkix"
 	"math/big"
 	"net"
-	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -334,7 +333,7 @@ func TestTLSImpersonate_EndToEnd_HTTPX(t *testing.T) {
 			ht, err := New(&options)
 			require.NoError(t, err)
 
-			tr, ok := ht.client.HTTPClient.Transport.(*http.Transport)
+			tr, ok := underlyingTransport(ht.client.HTTPClient.Transport)
 			require.True(t, ok)
 			conn, err := tr.DialTLSContext(context.Background(), "tcp", addr)
 			if tt.wantErr {
@@ -364,7 +363,7 @@ func TestTLSImpersonate_EndToEnd_JA3(t *testing.T) {
 	ht, err := New(&options)
 	require.NoError(t, err)
 
-	tr, ok := ht.client.HTTPClient.Transport.(*http.Transport)
+	tr, ok := underlyingTransport(ht.client.HTTPClient.Transport)
 	require.True(t, ok)
 	conn, err := tr.DialTLSContext(context.Background(), "tcp", addr)
 	require.NoError(t, err)
