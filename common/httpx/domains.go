@@ -304,7 +304,7 @@ func awaitTailOK(rest string) bool {
 			}
 			i += 2 + j + 2
 		case c == '/':
-			return strings.IndexAny(rest[i:], "\n\r") < 0
+			return !strings.ContainsAny(rest[i:], "\n\r")
 		default:
 			return false
 		}
@@ -341,7 +341,7 @@ func (s *jsScan) propertyName() bool {
 	if n == 0 || s.prev[n-1] != '.' {
 		return false
 	}
-	return !(n >= 3 && s.prev[n-2] == '.' && s.prev[n-3] == '.')
+	return n < 3 || s.prev[n-2] != '.' || s.prev[n-3] != '.'
 }
 
 // regexpAllowed reports whether a slash at this point opens a regexp literal
