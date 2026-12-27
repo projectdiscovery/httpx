@@ -2510,9 +2510,21 @@ retry:
 		}
 	}
 
-	// The body is set through the retryable form so that a retry and a 307/308
-	// redirect send it again instead of announcing a length they no longer fill.
-	if err := httpx.SetRequestBody(req, scanopts.RequestBody); err != nil {
+	if scanopts.Unsafe {
+		// rawhttp frames and replays the body itself, and FrameUnsafeBody sizes
+		// it without copying when the reader is seekable, so the body stays the
+		// plain string reader here.
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = httpx.StringBody(scanopts.RequestBody)
+		} else {
+			req.ContentLength = 0
+			req.Body = nil
+		}
+	} else if err := httpx.SetRequestBody(req, scanopts.RequestBody); err != nil {
+		// The retryable form keeps a reader and a GetBody, so a retry and a
+		// 307/308 redirect send the body again instead of announcing a length
+		// they no longer fill.
 		return Result{URL: URL.String(), Input: origInput, Err: err}
 	}
 
@@ -2549,8 +2561,9 @@ retry:
 	var requestDump []byte
 	if scanopts.Unsafe {
 		// hp.Do consumed req.Body, so restore it before dumping
-		if errRestore := httpx.SetRequestBody(req, scanopts.RequestBody); errRestore != nil {
-			return Result{URL: URL.String(), Input: origInput, Err: errRestore}
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = httpx.StringBody(scanopts.RequestBody)
 		}
 		dumpHeaders, dumpBody, errDump := httpx.FrameUnsafeBody(req.Header, req.Body)
 		if errDump != nil {
@@ -2570,8 +2583,9 @@ retry:
 		}
 	} else {
 		// Create a copy on the fly of the request body
-		if errRestore := httpx.SetRequestBody(req, scanopts.RequestBody); errRestore != nil {
-			return Result{URL: URL.String(), Input: origInput, Err: errRestore}
+		if scanopts.RequestBody != "" {
+			req.ContentLength = int64(len(scanopts.RequestBody))
+			req.Body = io.NopCloser(strings.NewReader(scanopts.RequestBody))
 		}
 		var errDump error
 		requestDump, errDump = httputil.DumpRequestOut(req.Request, true)
