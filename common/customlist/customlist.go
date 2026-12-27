@@ -12,9 +12,14 @@ func (c *CustomList) String() string {
 	return "Custom Global List"
 }
 
-// Set a new global header
+// Set parses a comma separated list of IPs and CIDRs, or a file holding one per
+// line. An entry that is neither is an error: dropping it would leave the scan
+// probing a host the user listed as allowed or denied.
 func (c *CustomList) Set(value string) error {
-	values := fileutil.LoadCidrsFromSliceOrFileWithMaxRecursion(value, ",", maxRecursion)
+	values, err := fileutil.LoadCidrsFromSliceOrFileWithMaxRecursion(value, ",", maxRecursion)
+	if err != nil {
+		return err
+	}
 	*c = append(*c, values...)
 	return nil
 }

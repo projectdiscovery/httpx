@@ -3,6 +3,7 @@ package fileutil
 import (
 	"bufio"
 	"errors"
+	"fmt"
 
 	"net"
 	"os"
@@ -61,24 +62,45 @@ func FileNameIsGlob(pattern string) bool {
 	return err == nil
 }
 
-func LoadCidrsFromSliceOrFileWithMaxRecursion(option string, splitchar string, maxRecursion int) (networkList []string) {
+// LoadCidrsFromSliceOrFileWithMaxRecursion reads a comma separated list of IPs
+// and CIDRs, or a file holding one per line, and returns an error naming an
+// entry that is neither. A value that cannot apply must not be dropped: a scan
+// would then probe what the user asked it to leave alone.
+func LoadCidrsFromSliceOrFileWithMaxRecursion(option string, splitchar string, maxRecursion int) (networkList []string, err error) {
 	if maxRecursion < 0 {
-		return
+		return nil, errors.New("files are nested too deeply")
 	}
 	items := stringz.SplitByCharAndTrimSpace(option, splitchar)
 	for _, item := range items {
-		if net.ParseIP(item) != nil {
+		switch {
+		case item == "":
+			continue
+		case net.ParseIP(item) != nil:
 			networkList = append(networkList, item)
-		} else if _, _, err := net.ParseCIDR(item); err == nil {
+		case isCIDR(item):
 			networkList = append(networkList, item)
-		} else if fileutil.FileExists(item) {
-			if filedata, err := os.ReadFile(item); err == nil && len(filedata) > 0 {
-				networkList = append(networkList, LoadCidrsFromSliceOrFileWithMaxRecursion(string(filedata), "\n", maxRecursion-1)...)
+		case fileutil.FileExists(item):
+			filedata, readErr := os.ReadFile(item)
+			if readErr != nil {
+				return nil, fmt.Errorf("could not read %q: %w", item, readErr)
 			}
+			fromFile, fileErr := LoadCidrsFromSliceOrFileWithMaxRecursion(string(filedata), "\n", maxRecursion-1)
+			if fileErr != nil {
+				return nil, fmt.Errorf("in %q: %w", item, fileErr)
+			}
+			networkList = append(networkList, fromFile...)
+		default:
+			return nil, fmt.Errorf("%q is not an IP, a CIDR or a file of them", item)
 		}
 	}
 
-	return
+	return networkList, nil
+}
+
+// isCIDR reports whether value is an address in CIDR notation.
+func isCIDR(value string) bool {
+	_, _, err := net.ParseCIDR(value)
+	return err == nil
 }
 
 func AbsPathOrDefault(p string) string {
