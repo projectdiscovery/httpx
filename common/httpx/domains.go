@@ -28,13 +28,9 @@ const jsBlank = `(?:[\s\v\p{Z}\x{FEFF}]|/\*(?:[^*]|\*+[^*/])*\*+/|//[^\n\r\x{202
 var (
 	potentialDomainsCompiled = regexp.MustCompile(potentialDomainRegex)
 	reModuleKeyword          = regexp.MustCompile(`^(?:import|export|await)\b`)
-	reAwaitKeyword           = regexp.MustCompile(`\bawait`)
-	// Only blanks, or a blank and part of a regexp literal, which goja reads as
-	// divisions, can follow the await the parser stopped at.
-	reAwaitTail     = regexp.MustCompile(`^` + jsBlank + `*(?:` + jsBlank + `|/[^\n\r]*)?$`)
-	reURLInScript   = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s'\"`<>\\\\]+")
-	defaultDenylist = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
-	suffixBlacklist = map[string]struct{}{}
+	reURLInScript            = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s'\"`<>\\\\]+")
+	defaultDenylist          = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
+	suffixBlacklist          = map[string]struct{}{}
 
 	urlAttrs = []string{"href", "src", "action", "formaction", "poster", "cite", "data-url", "data-href"}
 
@@ -247,8 +243,8 @@ func isModuleSyntaxError(script string, err error) bool {
 	if reModuleKeyword.MatchString(script[offset:]) {
 		return true
 	}
-	start, ok := awaitBefore(script[:offset])
-	if !ok || isPropertyName(script[:start]) {
+	start, property, ok := awaitKeywordBefore(script[:offset])
+	if !ok || property {
 		return false
 	}
 	// The await can be part of a comment. Then the same error is still there
@@ -263,73 +259,240 @@ func isModuleSyntaxError(script string, err error) bool {
 	return ok && next != offset
 }
 
-// awaitBefore returns the start of the await nearest the end of prefix that can
-// be the one the parser stopped at. An await inside an earlier comment or string
-// is not the cause: the blanks after the real await are what reach the offset.
-func awaitBefore(prefix string) (int, bool) {
-	locs := reAwaitKeyword.FindAllStringIndex(prefix, -1)
-	for i := len(locs) - 1; i >= 0; i-- {
-		if reAwaitTail.MatchString(prefix[locs[i][1]:]) {
-			return locs[i][0], true
+// awaitKeywordBefore returns the start of the last await keyword that is code in
+// src, and whether it names a property of the object before it. Comments, string
+// literals, regexp literals and template literals are skipped, including the
+// expressions inside a template, so an await in any of them is not taken for the
+// keyword the parser stopped at.
+func awaitKeywordBefore(src string) (int, bool, bool) {
+	scan := &jsScan{src: src}
+	scan.code(0, false)
+	for i := len(scan.awaits) - 1; i >= 0; i-- {
+		if awaitTailOK(src[scan.awaits[i].end:]) {
+			return scan.awaits[i].start, scan.awaits[i].property, true
 		}
 	}
-	return 0, false
+	return 0, false, false
 }
 
-// isPropertyName reports whether the name after before is a property, as in
-// obj.await. After a spread, as in [...await x], it is not.
-func isPropertyName(before string) bool {
-	code := codeBefore(before)
-	return strings.HasSuffix(code, ".") && !strings.HasSuffix(code, "...")
-}
-
-// codeBefore returns the characters of before that are code. Whitespace,
-// comments and string literals are dropped, so a dot in a comment or in a string
-// cannot make the await look like a property.
-func codeBefore(before string) string {
-	var code strings.Builder
-	code.Grow(len(before))
-	for i := 0; i < len(before); {
-		switch c := before[i]; {
-		case c == '/' && i+1 < len(before) && before[i+1] == '/':
-			j := strings.IndexAny(before[i+2:], "\n\r\u2028\u2029")
-			if j < 0 {
-				i = len(before)
-			} else {
-				i += 2 + j
-			}
-		case c == '/' && i+1 < len(before) && before[i+1] == '*':
-			j := strings.Index(before[i+2:], "*/")
-			if j < 0 {
-				i = len(before)
-			} else {
-				i += 2 + j + 2
-			}
-		case c == '"' || c == '\'' || c == '`':
-			i = skipStringLiteral(before, i, c)
-		default:
-			r, size := utf8.DecodeRuneInString(before[i:])
+// awaitTailOK reports whether only blanks, comments or the rest of a regexp
+// literal can follow the keyword, which is what the parser reads between the
+// await and the token it stops at.
+func awaitTailOK(rest string) bool {
+	for i := 0; i < len(rest); {
+		switch c := rest[i]; {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
+			i++
+		case c >= utf8.RuneSelf:
+			r, size := utf8.DecodeRuneInString(rest[i:])
 			if !unicode.IsSpace(r) && r != '\ufeff' {
-				code.WriteString(before[i : i+size])
+				return false
 			}
 			i += size
+		case strings.HasPrefix(rest[i:], "//"):
+			j := strings.IndexAny(rest[i+2:], "\n\r\u2028\u2029")
+			if j < 0 {
+				return true
+			}
+			i += 2 + j
+			_, size := utf8.DecodeRuneInString(rest[i:])
+			i += size
+		case strings.HasPrefix(rest[i:], "/*"):
+			j := strings.Index(rest[i+2:], "*/")
+			if j < 0 {
+				return false
+			}
+			i += 2 + j + 2
+		case c == '/':
+			return strings.IndexAny(rest[i:], "\n\r") < 0
+		default:
+			return false
 		}
 	}
-	return code.String()
+	return true
 }
 
-// skipStringLiteral returns the index just past the string literal that starts at
-// start, where quote is the quote it opens with.
-func skipStringLiteral(s string, start int, quote byte) int {
+// jsAwait is an await keyword the scanner read as code.
+type jsAwait struct {
+	start, end int
+	property   bool
+}
+
+// jsScan walks JavaScript source once and records the await keywords it reads as
+// code. It tracks the last code characters, so a keyword after a dot is known to
+// name a property, and it reads regexp literals apart from divisions.
+type jsScan struct {
+	src    string
+	awaits []jsAwait
+	prev   []byte
+}
+
+func (s *jsScan) push(c byte) {
+	s.prev = append(s.prev, c)
+	if len(s.prev) > 3 {
+		s.prev = s.prev[len(s.prev)-3:]
+	}
+}
+
+// propertyName reports whether the last code character is a dot that is not a
+// spread, so the name after it is a property.
+func (s *jsScan) propertyName() bool {
+	n := len(s.prev)
+	if n == 0 || s.prev[n-1] != '.' {
+		return false
+	}
+	return !(n >= 3 && s.prev[n-2] == '.' && s.prev[n-3] == '.')
+}
+
+// regexpAllowed reports whether a slash at this point opens a regexp literal
+// rather than dividing, from the last code character read.
+func (s *jsScan) regexpAllowed() bool {
+	if len(s.prev) == 0 {
+		return true
+	}
+	c := s.prev[len(s.prev)-1]
+	return !isJSIdentByte(c) && c != ')' && c != ']'
+}
+
+// code reads source from i and returns the index after what it could read. With
+// stopAtBrace it reads one template expression and returns the index after its
+// closing brace. A construct it cannot read in full ends the scan: what was read
+// before it is kept, and the caller falls back to it.
+func (s *jsScan) code(i int, stopAtBrace bool) int {
+	src := s.src
+	depth := 0
+	for i < len(src) {
+		c := src[i]
+		switch {
+		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+			j := strings.IndexAny(src[i+2:], "\n\r\u2028\u2029")
+			if j < 0 {
+				return len(src)
+			}
+			i += 2 + j
+		case c == '/' && i+1 < len(src) && src[i+1] == '*':
+			j := strings.Index(src[i+2:], "*/")
+			if j < 0 {
+				return len(src)
+			}
+			i += 2 + j + 2
+		case c == '"' || c == '\'':
+			i = skipJSString(src, i, c)
+			s.push(')')
+		case c == '`':
+			i = s.template(i)
+			s.push(')')
+		case c == '/' && s.regexpAllowed():
+			i = skipJSRegexp(src, i)
+			s.push(')')
+		case isJSIdentStart(c):
+			start := i
+			for i < len(src) && isJSIdentByte(src[i]) {
+				i++
+			}
+			if src[start:i] == "await" {
+				s.awaits = append(s.awaits, jsAwait{start: start, end: i, property: s.propertyName()})
+			}
+			s.push(src[i-1])
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
+			i++
+		case c >= utf8.RuneSelf:
+			_, size := utf8.DecodeRuneInString(src[i:])
+			i += size
+		default:
+			if stopAtBrace {
+				switch c {
+				case '}':
+					if depth == 0 {
+						return i + 1
+					}
+					depth--
+				case '{':
+					depth++
+				}
+			}
+			s.push(c)
+			i++
+		}
+	}
+	return i
+}
+
+// template reads the template literal that starts at the backtick at i and
+// returns the index after it, reading the expressions between "${" and "}" as
+// code so an await inside one is seen.
+func (s *jsScan) template(i int) int {
+	src := s.src
+	i++
+	for i < len(src) {
+		switch src[i] {
+		case '\\':
+			i += 2
+		case '`':
+			return i + 1
+		case '$':
+			if i+1 < len(src) && src[i+1] == '{' {
+				i = s.code(i+2, true)
+				continue
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return len(src)
+}
+
+// skipJSString returns the index just past the string literal that starts at
+// start, where quote is the quote it opens with. An unterminated string ends at
+// the line break.
+func skipJSString(s string, start int, quote byte) int {
 	for i := start + 1; i < len(s); i++ {
 		switch s[i] {
 		case '\\':
 			i++
 		case quote:
 			return i + 1
+		case '\n', '\r':
+			return i
 		}
 	}
 	return len(s)
+}
+
+// skipJSRegexp returns the index just past the regexp literal that starts at
+// start, past its flags. An unterminated literal ends at the line break.
+func skipJSRegexp(s string, start int) int {
+	inClass := false
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '/':
+			if !inClass {
+				i++
+				for i < len(s) && isJSIdentByte(s[i]) {
+					i++
+				}
+				return i
+			}
+		case '\n', '\r':
+			return i
+		}
+	}
+	return len(s)
+}
+
+func isJSIdentStart(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isJSIdentByte(c byte) bool {
+	return isJSIdentStart(c) || (c >= '0' && c <= '9')
 }
 
 // firstErrorOffset returns the position in script of the first error in err.
