@@ -28,10 +28,11 @@ var (
 	potentialDomainsCompiled = regexp.MustCompile(potentialDomainRegex)
 	reModuleKeyword          = regexp.MustCompile(`^(?:import|export|await)\b`)
 	// The operand can be a regexp literal, which goja reads as divisions.
-	reAwaitBefore            = regexp.MustCompile(`\bawait` + jsBlank + `*(?:` + jsBlank + `|/[^\n\r]*)$`)
-	reTrailingBlanks         = regexp.MustCompile(jsBlank + `+$`)
-	defaultDenylist          = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
-	suffixBlacklist          = map[string]struct{}{}
+	reAwaitBefore    = regexp.MustCompile(`\bawait` + jsBlank + `*(?:` + jsBlank + `|/[^\n\r]*)?$`)
+	reTrailingBlanks = regexp.MustCompile(jsBlank + `+$`)
+	reURLInScript    = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s'\"`<>\\\\]+")
+	defaultDenylist  = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
+	suffixBlacklist  = map[string]struct{}{}
 
 	urlAttrs = []string{"href", "src", "action", "formaction", "poster", "cite", "data-url", "data-href"}
 
@@ -207,6 +208,13 @@ func extractDomainsFromJS(script string, domains, fqdns map[string]struct{}, inp
 	if err != nil {
 		if isModuleSyntaxError(script, err) {
 			extractDomainsFromRegex(script, domains, fqdns, input)
+			// the regex needs a quote or slash after the host, so URLs with a
+			// port, query or fragment there are read as URLs too
+			for _, u := range reURLInScript.FindAllString(script, -1) {
+				if host := hostnameFromURL(u); host != "" {
+					addDomainCandidate(host, domains, fqdns, input)
+				}
+			}
 		}
 		return
 	}
