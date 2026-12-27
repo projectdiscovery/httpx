@@ -226,6 +226,20 @@ func TestQueryAuthStrategy(t *testing.T) {
 		}
 	})
 
+	t.Run("Apply keeps existing param for an escaped secret key", func(t *testing.T) {
+		for _, key := range []string{"api+key", "api%5Fkey"} {
+			escaped := NewQueryAuthStrategy(&Secret{
+				Params: []KV{{Key: key, Value: "secret"}},
+			})
+			req, _ := http.NewRequest("GET", "http://example.com/path?"+key+"=target", nil)
+			escaped.Apply(req)
+
+			if got, want := req.URL.RawQuery, key+"=target"; got != want {
+				t.Errorf("key %q: query = %q, want %q", key, got, want)
+			}
+		}
+	})
+
 	t.Run("ApplyOnRR", func(t *testing.T) {
 		req, _ := retryablehttp.NewRequest("GET", "http://example.com/path?existing=value", nil)
 		strategy.ApplyOnRR(req)

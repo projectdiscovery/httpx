@@ -32,7 +32,7 @@ func (s *QueryAuthStrategy) Apply(req *http.Request) {
 		return true
 	})
 	for _, p := range s.Data.Params {
-		if _, ok := existing[p.Key]; ok {
+		if _, ok := existing[decodeKey(p.Key)]; ok {
 			continue
 		}
 		q.Add(p.Key, p.Value)
