@@ -1179,10 +1179,15 @@ func TestBodyDomainGrabModuleScripts(t *testing.T) {
 		{"await and block comment", `const r = await/* a * b **/fetch("https://api.example.org/v1");`, []string{"api.example.org"}},
 		{"await and line comment", "const r = await // load it\n fetch(\"https://api.example.org/v1\");", []string{"api.example.org"}},
 		{"await and other whitespace", "const r = await\v\u00a0\ufefffetch(\"https://api.example.org/v1\");", []string{"api.example.org"}},
+		{"await and line comment ended by a carriage return", "const r = (await // load it\r fetch(\"https://api.example.org/v1\"));", []string{"api.example.org"}},
+		{"await and line comment ended by a line separator", "const r = (await // load it\u2028 fetch(\"https://api.example.org/v1\"));", []string{"api.example.org"}},
+		{"two awaits", `const a = await f(); const b = await fetch("https://api.example.org/v1");`, []string{"api.example.org"}},
 		{"for await", `const u = "https://api.example.org/v1"; for await (const x of y) {}`, []string{"api.example.org"}},
 		{"inline module", `<html><script type="module">import "./a.js"; const u = "https://api.example.org/v1";</script></html>`, []string{"api.example.org"}},
 		{"broken script", `<html><script>var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
 		{"broken script with keyword in comment", `<html><script>/* await */ var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
+		{"broken script with await in a line comment", "<html><script>var x = // await\n; \"https://api.example.org/v1\";</script></html>", nil},
+		{"broken script with await in a block comment", "<html><script>var x = /* await */ ; \"https://api.example.org/v1\";</script></html>", nil},
 		{"broken script with keyword in string", `<html><script>var s = "import x"; var x = {{{invalid js; "https://api.example.org/v1"</script></html>`, nil},
 	}
 	for _, tt := range tests {
