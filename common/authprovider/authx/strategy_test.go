@@ -226,6 +226,20 @@ func TestQueryAuthStrategy(t *testing.T) {
 		}
 	})
 
+	t.Run("Apply keeps existing param for an escaped secret key", func(t *testing.T) {
+		for _, key := range []string{"api+key", "api%5Fkey"} {
+			escaped := NewQueryAuthStrategy(&Secret{
+				Params: []KV{{Key: key, Value: "secret"}},
+			})
+			req, _ := http.NewRequest("GET", "http://example.com/path?"+key+"=target", nil)
+			escaped.Apply(req)
+
+			if got, want := req.URL.RawQuery, key+"=target"; got != want {
+				t.Errorf("key %q: query = %q, want %q", key, got, want)
+			}
+		}
+	})
+
 	t.Run("ApplyOnRR", func(t *testing.T) {
 		req, _ := retryablehttp.NewRequest("GET", "http://example.com/path?existing=value", nil)
 		strategy.ApplyOnRR(req)
@@ -239,6 +253,36 @@ func TestQueryAuthStrategy(t *testing.T) {
 		}
 		if got := query.Get("existing"); got != "value" {
 			t.Errorf("existing = %v, want value", got)
+		}
+	})
+
+	t.Run("ApplyOnRR replaces target params with the same key", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			params []KV
+			query  string
+			want   string
+		}{
+			"plain key":     {[]KV{{Key: "token", Value: "secret"}}, "token=old&a=1&token=older", "a=1&token=secret"},
+			"encoded key":   {[]KV{{Key: "token", Value: "secret"}}, "%74oken=old&a=1", "a=1&token=secret"},
+			"repeated key":  {[]KV{{Key: "tag", Value: "a"}, {Key: "tag", Value: "b"}}, "tag=old", "tag=a&tag=b"},
+			"other key":     {[]KV{{Key: "token", Value: "secret"}}, "Token=keep", "Token=keep&token=secret"},
+			"without query": {[]KV{{Key: "token", Value: "secret"}}, "", "token=secret"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				req, err := retryablehttp.NewRequest("GET", "http://example.com/path?"+tc.query, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				NewQueryAuthStrategy(&Secret{Params: tc.params}).ApplyOnRR(req)
+
+				if got := req.Request.URL.RawQuery; got != tc.want {
+					t.Errorf("RawQuery = %q, want %q", got, tc.want)
+				}
+				// sent by the raw client in unsafe mode
+				if got, want := req.String(), "http://example.com/path?"+tc.want; got != want {
+					t.Errorf("req.String() = %q, want %q", got, want)
+				}
+			})
 		}
 	})
 
