@@ -233,7 +233,7 @@ func New(options *Options) (*Runner, error) {
 		}
 	}
 
-	if options.WordPress || options.JSONOutput || options.CSVOutput {
+	if options.WordPress || options.JSONOutput || options.CSVOutput || options.MarkDownOutput {
 		runner.wpDetector, err = NewWordPressDetector()
 		if err != nil {
 			gologger.Warning().Msgf("Could not create WordPress detector: %s", err)

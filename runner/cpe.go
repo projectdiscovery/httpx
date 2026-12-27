@@ -91,13 +91,14 @@ func generateCPE(vendor, product string) string {
 		strings.ToLower(strings.ReplaceAll(product, " ", "_")))
 }
 
-// techDetectRequired reports whether tech-detect must run: JSON/CSV output,
-// asset upload, and -cpe (which reuses detected versions) all consume the
-// technology list.
+// techDetectRequired reports whether tech-detect must run: JSON, CSV and
+// markdown output all carry the technology list, and asset upload and -cpe
+// (which reuses detected versions) consume it too.
 func techDetectRequired(options *Options) bool {
 	return options.TechDetect ||
 		options.JSONOutput ||
 		options.CSVOutput ||
+		options.MarkDownOutput ||
 		options.AssetUpload ||
 		options.CPEDetect
 }
