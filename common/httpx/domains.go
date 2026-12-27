@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/projectdiscovery/goja/ast"
@@ -27,12 +28,13 @@ const jsBlank = `(?:[\s\v\p{Z}\x{FEFF}]|/\*(?:[^*]|\*+[^*/])*\*+/|//[^\n\r\x{202
 var (
 	potentialDomainsCompiled = regexp.MustCompile(potentialDomainRegex)
 	reModuleKeyword          = regexp.MustCompile(`^(?:import|export|await)\b`)
-	// The operand can be a regexp literal, which goja reads as divisions.
-	reAwaitBefore    = regexp.MustCompile(`\bawait` + jsBlank + `*(?:` + jsBlank + `|/[^\n\r]*)?$`)
-	reTrailingBlanks = regexp.MustCompile(jsBlank + `+$`)
-	reURLInScript    = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s'\"`<>\\\\]+")
-	defaultDenylist  = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
-	suffixBlacklist  = map[string]struct{}{}
+	reAwaitKeyword           = regexp.MustCompile(`\bawait`)
+	// Only blanks, or a blank and part of a regexp literal, which goja reads as
+	// divisions, can follow the await the parser stopped at.
+	reAwaitTail     = regexp.MustCompile(`^` + jsBlank + `*(?:` + jsBlank + `|/[^\n\r]*)?$`)
+	reURLInScript   = regexp.MustCompile("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s'\"`<>\\\\]+")
+	defaultDenylist = []string{".3g2", ".3gp", ".7z", ".apk", ".arj", ".avi", ".axd", ".bmp", ".csv", ".deb", ".dll", ".doc", ".drv", ".eot", ".exe", ".flv", ".gif", ".gifv", ".gz", ".h264", ".ico", ".iso", ".jar", ".jpeg", ".jpg", ".lock", ".m4a", ".m4v", ".map", ".mkv", ".mov", ".mp3", ".mp4", ".mpeg", ".mpg", ".msi", ".ogg", ".ogm", ".ogv", ".otf", ".pdf", ".pkg", ".png", ".ppt", ".psd", ".rar", ".rm", ".rpm", ".svg", ".swf", ".sys", ".tar.gz", ".tar", ".tif", ".tiff", ".ttf", ".txt", ".vob", ".wav", ".webm", ".webp", ".wmv", ".woff", ".woff2", ".xcf", ".xls", ".xlsx", ".zip", ".css", ".js", ".map", ".php", ".sheet", ".ms", ".wp", ".html", ".htm", ".md"}
+	suffixBlacklist = map[string]struct{}{}
 
 	urlAttrs = []string{"href", "src", "action", "formaction", "poster", "cite", "data-url", "data-href"}
 
@@ -245,14 +247,14 @@ func isModuleSyntaxError(script string, err error) bool {
 	if reModuleKeyword.MatchString(script[offset:]) {
 		return true
 	}
-	loc := reAwaitBefore.FindStringIndex(script[:offset])
-	if loc == nil || isPropertyName(script[:loc[0]]) {
+	start, ok := awaitBefore(script[:offset])
+	if !ok || isPropertyName(script[:start]) {
 		return false
 	}
 	// The await can be part of a comment. Then the same error is still there
 	// without it.
 	const keyword = "await"
-	blanked := script[:loc[0]] + strings.Repeat(" ", len(keyword)) + script[loc[0]+len(keyword):]
+	blanked := script[:start] + strings.Repeat(" ", len(keyword)) + script[start+len(keyword):]
 	_, err = parser.ParseFile(nil, "", blanked, 0)
 	if err == nil {
 		return true
@@ -261,11 +263,73 @@ func isModuleSyntaxError(script string, err error) bool {
 	return ok && next != offset
 }
 
+// awaitBefore returns the start of the await nearest the end of prefix that can
+// be the one the parser stopped at. An await inside an earlier comment or string
+// is not the cause: the blanks after the real await are what reach the offset.
+func awaitBefore(prefix string) (int, bool) {
+	locs := reAwaitKeyword.FindAllStringIndex(prefix, -1)
+	for i := len(locs) - 1; i >= 0; i-- {
+		if reAwaitTail.MatchString(prefix[locs[i][1]:]) {
+			return locs[i][0], true
+		}
+	}
+	return 0, false
+}
+
 // isPropertyName reports whether the name after before is a property, as in
 // obj.await. After a spread, as in [...await x], it is not.
 func isPropertyName(before string) bool {
-	before = reTrailingBlanks.ReplaceAllString(before, "")
-	return strings.HasSuffix(before, ".") && !strings.HasSuffix(before, "...")
+	code := codeBefore(before)
+	return strings.HasSuffix(code, ".") && !strings.HasSuffix(code, "...")
+}
+
+// codeBefore returns the characters of before that are code. Whitespace,
+// comments and string literals are dropped, so a dot in a comment or in a string
+// cannot make the await look like a property.
+func codeBefore(before string) string {
+	var code strings.Builder
+	code.Grow(len(before))
+	for i := 0; i < len(before); {
+		switch c := before[i]; {
+		case c == '/' && i+1 < len(before) && before[i+1] == '/':
+			j := strings.IndexAny(before[i+2:], "\n\r\u2028\u2029")
+			if j < 0 {
+				i = len(before)
+			} else {
+				i += 2 + j
+			}
+		case c == '/' && i+1 < len(before) && before[i+1] == '*':
+			j := strings.Index(before[i+2:], "*/")
+			if j < 0 {
+				i = len(before)
+			} else {
+				i += 2 + j + 2
+			}
+		case c == '"' || c == '\'' || c == '`':
+			i = skipStringLiteral(before, i, c)
+		default:
+			r, size := utf8.DecodeRuneInString(before[i:])
+			if !unicode.IsSpace(r) && r != '\ufeff' {
+				code.WriteString(before[i : i+size])
+			}
+			i += size
+		}
+	}
+	return code.String()
+}
+
+// skipStringLiteral returns the index just past the string literal that starts at
+// start, where quote is the quote it opens with.
+func skipStringLiteral(s string, start int, quote byte) int {
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case quote:
+			return i + 1
+		}
+	}
+	return len(s)
 }
 
 // firstErrorOffset returns the position in script of the first error in err.
