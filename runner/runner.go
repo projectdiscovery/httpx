@@ -511,7 +511,10 @@ func New(options *Options) (*Runner, error) {
 	scanopts.ExcludeCDN = runner.excludeCdn
 	scanopts.HostMaxErrors = options.HostMaxErrors
 	scanopts.ProbeAllIPS = options.ProbeAllIPS
-	scanopts.Favicon = options.Favicon
+	// -ffc and -mfc compare against the favicon hash, so they need it computed
+	// even when -favicon was not given: without it -mfc matched nothing and the
+	// scan printed nothing, and -ffc filtered nothing.
+	scanopts.Favicon = options.Favicon || len(options.OutputMatchFavicon) > 0 || len(options.OutputFilterFavicon) > 0
 	scanopts.LeaveDefaultPorts = options.LeaveDefaultPorts
 	scanopts.OutputLinesCount = options.OutputLinesCount
 	scanopts.OutputWordsCount = options.OutputWordsCount
