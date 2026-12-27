@@ -101,6 +101,19 @@ func New(options *Options) (*HTTPX, error) {
 	var retryablehttpOptions = retryablehttp.DefaultOptionsSpraying
 	retryablehttpOptions.Timeout = clientTimeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
+	// A redirect whose Location does not parse is a response the transport has
+	// already kept, not a send that failed: retrying it would ask the site the
+	// same question again, with backoff, for an answer it already gave.
+	retryPolicy := retryablehttpOptions.CheckRetry
+	if retryPolicy == nil {
+		retryPolicy = retryablehttp.DefaultRetryPolicy()
+	}
+	retryablehttpOptions.CheckRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+		if err != nil && isUnparsableLocationError(err) {
+			return false, nil
+		}
+		return retryPolicy(ctx, resp, err)
+	}
 	retryablehttpOptions.Trace = options.Trace
 	handleHSTS := func(req *http.Request) {
 		if req.Response.Header.Get("Strict-Transport-Security") == "" {
@@ -1001,6 +1014,16 @@ func (h *HTTPX) getResponse(req *retryablehttp.Request, unsafeOptions UnsafeOpti
 		release()
 		return nil, last.err
 	}
+	// net/http parses a redirect's Location itself, before any redirect policy
+	// runs, and drops the response that carried one it cannot parse. Ask once
+	// more with redirects not followed, so the 3xx is reported instead of the
+	// site printing nothing at all.
+	if err != nil && caller.Err() == nil && isUnparsableLocationError(err) {
+		if saved, replayErr := h.replayWithoutRedirects(req); replayErr == nil {
+			gologger.Debug().Msgf("Could not parse the redirect of %s: %s\n", req.URL, err)
+			resp, err = saved, nil
+		}
+	}
 	// A redirect target that failed still leaves the redirecting response to
 	// report, unless the caller itself gave up: the internal deadline expiring is
 	// a timeout to fall back from, a cancelled caller is not.
@@ -1036,6 +1059,42 @@ func (b *bridgedBody) Read(p []byte) (int, error) {
 func (b *bridgedBody) Close() error {
 	b.release()
 	return b.ReadCloser.Close()
+}
+
+// replayWithoutRedirects sends req once more with redirects not followed. It is
+// the second send of a request whose redirect the client dropped: the response
+// that carried the redirect is gone by then, and the only way to report it is
+// to ask the site again for the answer it already gave. The body is replayed
+// when the request has one, and a body that cannot be replayed is not sent.
+func (h *HTTPX) replayWithoutRedirects(req *retryablehttp.Request) (*http.Response, error) {
+	if req == nil || req.Request == nil {
+		return nil, errors.New("no request to replay")
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		if req.GetBody == nil {
+			return nil, errors.New("the request body cannot be replayed")
+		}
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		req.Body = body
+	}
+	// The redirect policy is not consulted for a Location that does not parse:
+	// net/http parses the header first and gives up there, whatever the policy
+	// would answer. Only a round trip skips that step, so the send goes to the
+	// transport itself, which returns the response as it arrived.
+	resp, err := h.client.HTTPClient.Transport.RoundTrip(req.Request)
+	if resp != nil {
+		resp.Request = req.Request
+	}
+	return resp, err
+}
+
+// isUnparsableLocationError reports whether err is net/http refusing a
+// redirect because the Location header it carries does not parse.
+func isUnparsableLocationError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "failed to parse Location header")
 }
 
 type lastRedirectKey struct{}
