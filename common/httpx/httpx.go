@@ -102,6 +102,15 @@ func New(options *Options) (*HTTPX, error) {
 	retryablehttpOptions.Timeout = clientTimeout
 	retryablehttpOptions.RetryMax = httpx.Options.RetryMax
 	retryablehttpOptions.Trace = options.Trace
+	// net/http parses a redirect Location header before calling CheckRedirect
+	// and returns nil on a parse error, dropping the redirecting response.
+	// Observe responses so that one can be reported instead of lost.
+	retryablehttpOptions.WrapTransport = func(transport http.RoundTripper) http.RoundTripper {
+		return &redirectResponseTransport{
+			transport:   transport,
+			onMalformed: httpx.keepUnparseableRedirectResponse,
+		}
+	}
 	handleHSTS := func(req *http.Request) {
 		if req.Response.Header.Get("Strict-Transport-Security") == "" {
 			return
@@ -1128,18 +1137,112 @@ func (h *HTTPX) keepRedirectResponse(req *http.Request) {
 	if !ok || req.Response == nil {
 		return
 	}
+	h.saveRedirectResponse(last, req.Response)
+}
+
+// keepUnparseableRedirectResponse keeps a redirecting response whose Location
+// header net/http cannot parse. The client parses that header before calling
+// CheckRedirect and returns nil with the parse error, so keepRedirectResponse
+// never sees the response.
+func (h *HTTPX) keepUnparseableRedirectResponse(req *http.Request, resp *http.Response) {
+	last, ok := req.Context().Value(lastRedirectKey{}).(*lastRedirect)
+	if !ok {
+		return
+	}
+	h.saveRedirectResponse(last, resp)
+}
+
+// saveRedirectResponse stores resp and its body in last. The body is read up
+// to the saved limit and closed, because the client closes it on its own
+// before following the redirect or returns the parse error without it.
+func (h *HTTPX) saveRedirectResponse(last *lastRedirect, resp *http.Response) {
 	keepLimit := int64(maxSavedRedirectBody)
 	if h.Options.MaxResponseBodySizeToRead > 0 && h.Options.MaxResponseBodySizeToRead < keepLimit {
 		keepLimit = h.Options.MaxResponseBodySizeToRead
 	}
-	body, err := io.ReadAll(io.LimitReader(req.Response.Body, keepLimit))
-	_ = req.Response.Body.Close()
-	req.Response.Body = http.NoBody
+	body, err := io.ReadAll(io.LimitReader(resp.Body, keepLimit))
+	_ = resp.Body.Close()
+	resp.Body = http.NoBody
 	if err != nil {
 		last.resp, last.body = nil, nil
 		return
 	}
-	last.resp, last.body = req.Response, body
+	// The body may be shorter than the advertised length after the cap: match
+	// it so the reported response is not rejected as an incomplete body.
+	if resp.ContentLength > int64(len(body)) {
+		resp.ContentLength = int64(len(body))
+	}
+	last.resp, last.body = resp, body
+}
+
+// redirectResponseTransport wraps the transport to keep redirecting responses
+// whose Location header net/http fails to parse.
+type redirectResponseTransport struct {
+	transport   http.RoundTripper
+	onMalformed func(req *http.Request, resp *http.Response)
+}
+
+func (t *redirectResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.transport.RoundTrip(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	if t.onMalformed != nil && hasMalformedRedirectLocation(req, resp) {
+		t.onMalformed(req, resp)
+	}
+	return resp, nil
+}
+
+func (t *redirectResponseTransport) CloseIdleConnections() {
+	if closer, ok := t.transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// hasMalformedRedirectLocation reports whether net/http will drop resp
+// because it cannot parse the Location header of a redirect it would follow.
+// It mirrors redirect handling in net/http's Client.
+func hasMalformedRedirectLocation(req *http.Request, resp *http.Response) bool {
+	if !followsRedirectResponse(req, resp) {
+		return false
+	}
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return false
+	}
+	_, err := req.URL.Parse(loc)
+	return err != nil
+}
+
+func followsRedirectResponse(req *http.Request, resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther:
+		return true
+	case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		// A 307 or 308 is only followed when the initial request body can be
+		// replayed, or there is none.
+		initial := req
+		for initial.Response != nil && initial.Response.Request != nil {
+			initial = initial.Response.Request
+		}
+		return initial.GetBody != nil || initial.Body == nil || initial.Body == http.NoBody
+	default:
+		return false
+	}
+}
+
+// underlyingTransport returns the *http.Transport behind redirectResponseTransport.
+func underlyingTransport(rt http.RoundTripper) (*http.Transport, bool) {
+	for {
+		switch t := rt.(type) {
+		case *http.Transport:
+			return t, true
+		case *redirectResponseTransport:
+			rt = t.transport
+		default:
+			return nil, false
+		}
+	}
 }
 
 // doUnsafe does an unsafe http request

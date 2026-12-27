@@ -1,0 +1,151 @@
+package httpx
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	retryablehttp "github.com/projectdiscovery/retryablehttp-go"
+	"github.com/stretchr/testify/require"
+)
+
+// net/http parses a redirect Location header before CheckRedirect and returns
+// the parse error with a nil response, so a redirecting response with a
+// malformed Location used to be dropped. It should be reported instead, like
+// in unsafe mode.
+func TestDo_MalformedLocationRedirectIsReported(t *testing.T) {
+	const malformed = "/sale/50%off"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		if err != nil {
+			status = http.StatusFound
+		}
+		w.Header().Set("Location", malformed)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("moved"))
+	}))
+	defer srv.Close()
+
+	policies := []struct {
+		name string
+		set  func(*Options)
+	}{
+		{"default", nil},
+		{"-fr", func(o *Options) { o.FollowRedirects = true }},
+		{"-fhr", func(o *Options) { o.FollowHostRedirects = true }},
+	}
+	for _, status := range []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		for _, policy := range policies {
+			t.Run(fmt.Sprintf("%d/%s", status, policy.name), func(t *testing.T) {
+				options := DefaultOptions
+				options.CdnCheck = "false"
+				options.Timeout = 5 * time.Second
+				options.RetryMax = 0
+				options.MaxRedirects = 10
+				if policy.set != nil {
+					policy.set(&options)
+				}
+				ht, err := New(&options)
+				require.NoError(t, err)
+				defer ht.Close()
+
+				req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/"+strconv.Itoa(status), nil)
+				require.NoError(t, err)
+				resp, err := ht.Do(req, UnsafeOptions{})
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				require.Equal(t, status, resp.StatusCode)
+				require.Equal(t, malformed, http.Header(resp.Headers).Get("Location"))
+				require.Equal(t, "moved", string(resp.Data))
+				require.Len(t, resp.Chain, 1)
+				require.Equal(t, status, resp.Chain[0].StatusCode)
+			})
+		}
+	}
+}
+
+// The chain followed before the malformed redirect is still reported when
+// following redirects.
+func TestDo_MalformedLocationAfterValidRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			w.Header().Set("Location", "/middle")
+			w.WriteHeader(http.StatusMovedPermanently)
+			_, _ = w.Write([]byte("start"))
+		case "/middle":
+			w.Header().Set("Location", "/sale/50%off")
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write([]byte("middle"))
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.MaxRedirects = 10
+	options.FollowRedirects = true
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Equal(t, "/sale/50%off", http.Header(resp.Headers).Get("Location"))
+	require.Equal(t, "middle", string(resp.Data))
+	require.Len(t, resp.Chain, 2)
+	require.Equal(t, http.StatusMovedPermanently, resp.Chain[0].StatusCode)
+	require.Equal(t, srv.URL+"/middle", resp.Chain[0].Location)
+	require.Equal(t, http.StatusFound, resp.Chain[1].StatusCode)
+	require.Empty(t, resp.Chain[1].Location)
+}
+
+// The body kept for a malformed redirect is bounded like any other saved
+// redirect body, and the reported response is not rejected as incomplete.
+func TestDo_MalformedLocationSavedBodyIsBounded(t *testing.T) {
+	const size = 2 * maxSavedRedirectBody
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/sale/50%off")
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		w.WriteHeader(http.StatusFound)
+		_, _ = w.Write([]byte(strings.Repeat("a", size)))
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 5 * time.Second
+	options.RetryMax = 0
+	options.MaxRedirects = 10
+	options.FollowRedirects = true
+	options.MaxResponseBodySizeToRead = 0
+	ht, err := New(&options)
+	require.NoError(t, err)
+	defer ht.Close()
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+	require.Len(t, resp.Data, maxSavedRedirectBody)
+}
