@@ -50,8 +50,21 @@ func fingerprint(dialer *fastdialer.Dialer, t target, duration int, beforeDial f
 	addr := net.JoinHostPort(t.Host, fmt.Sprintf("%d", t.Port))
 	timeout := time.Duration(duration) * time.Second
 
-	ctx, cancel := context.WithTimeout(context.Background(), (time.Duration(duration*poolCount) * time.Second))
+	// The fingerprint's budget is time spent working, not time spent waiting for
+	// admission: a scan that is told to make one request a minute would
+	// otherwise spend its whole deadline in the first wait and report nothing.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	watchdog := time.AfterFunc(time.Duration(duration*poolCount)*time.Second, cancel)
+	defer watchdog.Stop()
+	if beforeDial != nil {
+		admitted := beforeDial
+		beforeDial = func() {
+			watchdog.Stop()
+			admitted()
+			watchdog.Reset(time.Duration(duration*poolCount) * time.Second)
+		}
+	}
 
 	pool, err := newOneTimePool(ctx, addr, poolCount)
 	if err != nil {

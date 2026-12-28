@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestRunBacksOffOnDialFailure: a target that refuses every connection must
@@ -79,4 +82,41 @@ func TestRunStopsOnCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run is stuck on a full pool after cancel: goroutine leaked")
 	}
+}
+
+// The fingerprint's deadline covers the work it does, not the time it waits to
+// be admitted: a scan that allows one request a minute must not lose its whole
+// budget to the first wait and report nothing.
+func TestJarmAdmissionWaitIsOutsideTheDeadline(t *testing.T) {
+	var accepted atomic.Int64
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = conn.Close()
+		}
+	}()
+
+	var once sync.Once
+	// a wait longer than the whole fingerprint budget
+	slow := func() { once.Do(func() { time.Sleep(4 * time.Second) }) }
+
+	done := make(chan struct{})
+	go func() {
+		Jarm(nil, "https://"+ln.Addr().String(), 1, WithBeforeDial(slow))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the fingerprint did not finish")
+	}
+
+	require.Positive(t, accepted.Load(), "the fingerprint opened its connection after waiting for admission")
 }
