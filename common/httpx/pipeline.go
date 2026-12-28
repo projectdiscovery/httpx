@@ -100,7 +100,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 	if config.beforeSend != nil {
 		config.beforeSend()
 	}
-	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout)
+	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout, config.beforeSend)
 	if err != nil {
 		return false
 	}
@@ -167,7 +167,7 @@ type pipelineDialInfo struct {
 	proxyURL     *url.URL
 }
 
-func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, pipelineDialInfo, error) {
+func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration, beforeSend func()) (net.Conn, pipelineDialInfo, error) {
 	var info pipelineDialInfo
 	protocol = strings.ToLower(protocol)
 	if protocol != "http" && protocol != "https" {
@@ -226,7 +226,11 @@ func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.
 			conn, err = hd.DialContext(ctx, "tcp", addr)
 			if err != nil && protocol == "http" && isCONNECTRejected(err) {
 				// Forward-only proxies reject CONNECT on plain HTTP ports.
-				// Fall back to an absolute-form request through the proxy.
+				// Fall back to an absolute-form request through the proxy, which
+				// is another connection attempt and takes its own slot.
+				if beforeSend != nil {
+					beforeSend()
+				}
 				conn, err = hd.dialProxy(ctx)
 				if err == nil {
 					_ = conn.SetDeadline(time.Time{})
