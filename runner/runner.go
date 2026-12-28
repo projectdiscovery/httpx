@@ -2310,7 +2310,10 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 		}
 	}
 	if dropped > 0 {
-		gologger.Debug().Msgf("CSP of %s named %d domains; probed the first %d", result.URL, probed+dropped, maxCSPProbesPerResponse)
+		// len(domains) is what the policy named: probed and dropped count only
+		// the entries this response got to, and a domain already seen is
+		// neither.
+		gologger.Debug().Msgf("CSP of %s named %d domains; probed %d, dropped %d past the cap of %d", result.URL, len(domains), probed, dropped, maxCSPProbesPerResponse)
 	}
 }
 
