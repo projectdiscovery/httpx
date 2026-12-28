@@ -23,6 +23,24 @@ import (
 // and reading back responses expecting at least 2 with HTTP/1.1 or HTTP/1.0
 const pipelineMinReplies = 2
 
+// PipelineOption customises the pipeline probe.
+type PipelineOption func(*pipelineOptions)
+
+type pipelineOptions struct {
+	beforeSend func()
+}
+
+// WithBeforeSend runs fn before each request the probe writes. A caller that
+// accounts for every request passes its admission check here, so the probe's
+// ten pipelined requests are admitted one by one rather than all at once.
+func WithBeforeSend(fn func()) PipelineOption {
+	return func(o *pipelineOptions) {
+		if fn != nil {
+			o.beforeSend = fn
+		}
+	}
+}
+
 // pipelineMaxBytes caps what the probe reads, so a server that keeps sending
 // without ever completing a reply cannot hold it.
 const pipelineMaxBytes = 64 * 1024
@@ -57,7 +75,11 @@ func countFramedResponses(data []byte, method string) int {
 	return count
 }
 
-func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
+func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ...PipelineOption) bool {
+	config := &pipelineOptions{}
+	for _, opt := range opts {
+		opt(config)
+	}
 	protocol = strings.ToLower(protocol)
 	addr := host
 	if port == 0 {
@@ -96,6 +118,9 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	// send some probes
 	nprobes := 10
 	for i := 0; i < nprobes; i++ {
+		if config.beforeSend != nil {
+			config.beforeSend()
+		}
 		if _, err = conn.Write([]byte(dummyReq)); err != nil {
 			return false
 		}

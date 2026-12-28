@@ -2912,8 +2912,8 @@ retry:
 				port = p
 			}
 		}
-		r.takeProbeSlot()
-		pipeline = hp.SupportPipeline(protocol, method, URL.Host, port)
+		// the probe writes ten requests, so each one takes a slot
+		pipeline = hp.SupportPipeline(protocol, method, URL.Host, port, httpx.WithBeforeSend(r.takeProbeSlot))
 		if pipeline {
 			builder.WriteString(" [pipeline]")
 		}

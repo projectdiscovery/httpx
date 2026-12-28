@@ -1,14 +1,17 @@
 package runner
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -157,4 +160,93 @@ func TestJarmTakesASlotPerConnection(t *testing.T) {
 	require.Greater(t, jarmConns, 1, "the fingerprint opened more than one connection")
 	require.GreaterOrEqual(t, limiter.count()-1, jarmConns,
 		"every connection the fingerprint opened took a slot")
+}
+
+// requestCountingServer answers every HTTP request it reads on a connection and
+// counts them, so a test can compare the requests a probe sent with the slots
+// the scan took.
+type requestCountingServer struct {
+	net.Listener
+	requests atomic.Int64
+}
+
+func newRequestCountingServer(t *testing.T) *requestCountingServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := &requestCountingServer{Listener: ln}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				reader := bufio.NewReader(conn)
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if !strings.HasPrefix(line, "GET ") {
+						continue
+					}
+					// drain the request headers
+					for {
+						header, err := reader.ReadString('\n')
+						if err != nil || strings.TrimSpace(header) == "" {
+							break
+						}
+					}
+					srv.requests.Add(1)
+					if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return srv
+}
+
+// The pipeline probe writes ten requests on one connection. -rl is what the
+// user allowed the whole scan, so each of those requests takes a slot: charging
+// the probe once let ten requests leave in one burst at -rl 1.
+func TestPipelineProbeTakesASlotPerRequest(t *testing.T) {
+	srv := newRequestCountingServer(t)
+
+	limiter := &countingLimiter{}
+	options := &Options{
+		Threads:                   1,
+		RateLimit:                 1,
+		Retries:                   0,
+		Timeout:                   5,
+		Delay:                     -1,
+		Methods:                   http.MethodGet,
+		NoFallbackScheme:          true,
+		DisableStdout:             true,
+		Pipeline:                  true,
+		InputTargetHost:           []string{"http://" + srv.Addr().String()},
+		MaxResponseBodySizeToRead: 1 << 20,
+		MaxResponseBodySizeToSave: 1 << 20,
+		OnResult:                  func(Result) {},
+	}
+	require.NoError(t, options.ValidateOptions())
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.ratelimiter = limiter
+	r.RunEnumeration()
+	require.NoError(t, r.Err())
+
+	// the probe writes asynchronously to the fixture, so let the last writes land
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && limiter.count() < int(srv.requests.Load()) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	sent := int(srv.requests.Load())
+	require.Greater(t, sent, 1, "the pipeline probe wrote more than one request")
+	require.GreaterOrEqual(t, limiter.count(), sent, "every request the probe wrote took a slot")
 }
