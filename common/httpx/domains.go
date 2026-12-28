@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/projectdiscovery/goja/ast"
@@ -245,20 +246,287 @@ func isModuleSyntaxError(script string, err error) bool {
 	if reModuleKeyword.MatchString(script[offset:]) {
 		return true
 	}
-	loc := reAwaitBefore.FindStringIndex(script[:offset])
-	if loc == nil || isPropertyName(script[:loc[0]]) {
+	start, property, ok := awaitKeywordBefore(script[:offset])
+	if ok && property {
 		return false
+	}
+	if !ok {
+		// The scanner can read a slash the wrong way and lose the await. Then
+		// the check that does not read the source as code decides.
+		loc := reAwaitBefore.FindStringIndex(script[:offset])
+		if loc == nil || isPropertyName(script[:loc[0]]) {
+			return false
+		}
+		start = loc[0]
 	}
 	// The await can be part of a comment. Then the same error is still there
 	// without it.
 	const keyword = "await"
-	blanked := script[:loc[0]] + strings.Repeat(" ", len(keyword)) + script[loc[0]+len(keyword):]
+	blanked := script[:start] + strings.Repeat(" ", len(keyword)) + script[start+len(keyword):]
 	_, err = parser.ParseFile(nil, "", blanked, 0)
 	if err == nil {
 		return true
 	}
 	next, ok := firstErrorOffset(blanked, err)
 	return ok && next != offset
+}
+
+// awaitKeywordBefore returns the start of the last await keyword that is code in
+// src, and whether it names a property of the object before it. Comments, string
+// literals, regexp literals and template literals are skipped, including the
+// expressions inside a template, so an await in any of them is not taken for the
+// keyword the parser stopped at.
+func awaitKeywordBefore(src string) (int, bool, bool) {
+	scan := &jsScan{src: src}
+	scan.code(0, false)
+	lastBreak := strings.LastIndexAny(src, "\n\r")
+	for i := len(scan.awaits) - 1; i >= 0; i-- {
+		if awaitTailOK(src[scan.awaits[i].end:], lastBreak-scan.awaits[i].end) {
+			return scan.awaits[i].start, scan.awaits[i].property, true
+		}
+	}
+	return 0, false, false
+}
+
+// awaitTailOK reports whether only blanks, comments or the rest of a regexp
+// literal can follow the keyword, which is what the parser reads between the
+// await and the token it stops at. lastBreak is the index of the last line break
+// in rest, or below 0 when there is none.
+func awaitTailOK(rest string, lastBreak int) bool {
+	for i := 0; i < len(rest); {
+		switch c := rest[i]; {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
+			i++
+		case c >= utf8.RuneSelf:
+			r, size := utf8.DecodeRuneInString(rest[i:])
+			if !unicode.IsSpace(r) && r != '\ufeff' {
+				return false
+			}
+			i += size
+		case strings.HasPrefix(rest[i:], "//"):
+			j := strings.IndexAny(rest[i+2:], "\n\r\u2028\u2029")
+			if j < 0 {
+				return true
+			}
+			i += 2 + j
+			_, size := utf8.DecodeRuneInString(rest[i:])
+			i += size
+		case strings.HasPrefix(rest[i:], "/*"):
+			j := strings.Index(rest[i+2:], "*/")
+			if j < 0 {
+				return false
+			}
+			i += 2 + j + 2
+		case c == '/':
+			return i > lastBreak
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// jsAwait is an await keyword the scanner read as code.
+type jsAwait struct {
+	start, end int
+	property   bool
+}
+
+// jsScan walks JavaScript source once and records the await keywords it reads as
+// code. It tracks the last code characters, so a keyword after a dot is known to
+// name a property, and it reads regexp literals apart from divisions.
+type jsScan struct {
+	src    string
+	awaits []jsAwait
+	prev   []byte
+	// word is the identifier read last, when it is the last code read and does
+	// not name a property.
+	word string
+}
+
+func (s *jsScan) push(c byte) {
+	s.word = ""
+	s.prev = append(s.prev, c)
+	if len(s.prev) > 3 {
+		s.prev = s.prev[len(s.prev)-3:]
+	}
+}
+
+// propertyName reports whether the last code character is a dot that is not a
+// spread, so the name after it is a property.
+func (s *jsScan) propertyName() bool {
+	n := len(s.prev)
+	if n == 0 || s.prev[n-1] != '.' {
+		return false
+	}
+	return n < 3 || s.prev[n-2] != '.' || s.prev[n-3] != '.'
+}
+
+// regexpAllowed reports whether a slash at this point opens a regexp literal
+// rather than dividing, from the last code character read.
+func (s *jsScan) regexpAllowed() bool {
+	if len(s.prev) == 0 {
+		return true
+	}
+	c := s.prev[len(s.prev)-1]
+	if isJSIdentByte(c) {
+		// after these keywords an expression starts, as in return/re/.test(s)
+		switch s.word {
+		case "return", "typeof", "instanceof", "in", "case", "void", "delete", "throw", "else", "do":
+			return true
+		}
+		return false
+	}
+	return c != ')' && c != ']'
+}
+
+// code reads source from i and returns the index after what it could read. With
+// stopAtBrace it reads one template expression and returns the index after its
+// closing brace. A construct it cannot read in full ends the scan: what was read
+// before it is kept, and the caller falls back to it.
+func (s *jsScan) code(i int, stopAtBrace bool) int {
+	src := s.src
+	depth := 0
+	for i < len(src) {
+		c := src[i]
+		switch {
+		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+			j := strings.IndexAny(src[i+2:], "\n\r\u2028\u2029")
+			if j < 0 {
+				return len(src)
+			}
+			i += 2 + j
+		case c == '/' && i+1 < len(src) && src[i+1] == '*':
+			j := strings.Index(src[i+2:], "*/")
+			if j < 0 {
+				return len(src)
+			}
+			i += 2 + j + 2
+		case c == '"' || c == '\'':
+			i = skipJSString(src, i, c)
+			s.push(')')
+		case c == '`':
+			i = s.template(i)
+			s.push(')')
+		case c == '/' && s.regexpAllowed():
+			i = skipJSRegexp(src, i)
+			s.push(')')
+		case isJSIdentStart(c):
+			start := i
+			for i < len(src) && isJSIdentByte(src[i]) {
+				i++
+			}
+			property := s.propertyName()
+			if src[start:i] == "await" {
+				s.awaits = append(s.awaits, jsAwait{start: start, end: i, property: property})
+			}
+			s.push(src[i-1])
+			if !property {
+				s.word = src[start:i]
+			}
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
+			i++
+		case c >= utf8.RuneSelf:
+			r, size := utf8.DecodeRuneInString(src[i:])
+			if !unicode.IsSpace(r) && r != '\ufeff' {
+				// a non-ASCII identifier character, as in é / 2
+				s.push('a')
+			}
+			i += size
+		default:
+			if stopAtBrace {
+				switch c {
+				case '}':
+					if depth == 0 {
+						return i + 1
+					}
+					depth--
+				case '{':
+					depth++
+				}
+			}
+			s.push(c)
+			i++
+		}
+	}
+	return i
+}
+
+// template reads the template literal that starts at the backtick at i and
+// returns the index after it, reading the expressions between "${" and "}" as
+// code so an await inside one is seen.
+func (s *jsScan) template(i int) int {
+	src := s.src
+	i++
+	for i < len(src) {
+		switch src[i] {
+		case '\\':
+			i += 2
+		case '`':
+			return i + 1
+		case '$':
+			if i+1 < len(src) && src[i+1] == '{' {
+				i = s.code(i+2, true)
+				continue
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return len(src)
+}
+
+// skipJSString returns the index just past the string literal that starts at
+// start, where quote is the quote it opens with. An unterminated string ends at
+// the line break.
+func skipJSString(s string, start int, quote byte) int {
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case quote:
+			return i + 1
+		case '\n', '\r':
+			return i
+		}
+	}
+	return len(s)
+}
+
+// skipJSRegexp returns the index just past the regexp literal that starts at
+// start, past its flags. An unterminated literal ends at the line break.
+func skipJSRegexp(s string, start int) int {
+	inClass := false
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '/':
+			if !inClass {
+				i++
+				for i < len(s) && isJSIdentByte(s[i]) {
+					i++
+				}
+				return i
+			}
+		case '\n', '\r':
+			return i
+		}
+	}
+	return len(s)
+}
+
+func isJSIdentStart(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isJSIdentByte(c byte) bool {
+	return isJSIdentStart(c) || (c >= '0' && c <= '9')
 }
 
 // isPropertyName reports whether the name after before is a property, as in
