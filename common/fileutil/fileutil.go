@@ -3,6 +3,7 @@ package fileutil
 import (
 	"bufio"
 	"errors"
+	"fmt"
 
 	"net"
 	"os"
@@ -62,23 +63,47 @@ func FileNameIsGlob(pattern string) bool {
 }
 
 func LoadCidrsFromSliceOrFileWithMaxRecursion(option string, splitchar string, maxRecursion int) (networkList []string) {
+	networkList, _ = LoadCidrsFromSliceOrFileWithMaxRecursionStrict(option, splitchar, maxRecursion)
+	return
+}
+
+// LoadCidrsFromSliceOrFileWithMaxRecursionStrict resolves IPs, CIDRs and files
+// like LoadCidrsFromSliceOrFileWithMaxRecursion, but reports entries that
+// cannot be applied instead of silently dropping them.
+func LoadCidrsFromSliceOrFileWithMaxRecursionStrict(option string, splitchar string, maxRecursion int) (networkList []string, err error) {
 	if maxRecursion < 0 {
-		return
+		return nil, errors.New("maximum file nesting depth exceeded")
 	}
 	items := stringz.SplitByCharAndTrimSpace(option, splitchar)
 	for _, item := range items {
+		if item == "" {
+			continue
+		}
 		if net.ParseIP(item) != nil {
 			networkList = append(networkList, item)
 		} else if _, _, err := net.ParseCIDR(item); err == nil {
 			networkList = append(networkList, item)
 		} else if fileutil.FileExists(item) {
-			if filedata, err := os.ReadFile(item); err == nil && len(filedata) > 0 {
-				networkList = append(networkList, LoadCidrsFromSliceOrFileWithMaxRecursion(string(filedata), "\n", maxRecursion-1)...)
+			filedata, readErr := os.ReadFile(item)
+			if readErr != nil {
+				return networkList, fmt.Errorf("could not read %s: %w", item, readErr)
 			}
+			if len(filedata) > 0 {
+				if maxRecursion == 0 {
+					return networkList, fmt.Errorf("could not apply %q: maximum file nesting depth exceeded", item)
+				}
+				nested, nestedErr := LoadCidrsFromSliceOrFileWithMaxRecursionStrict(string(filedata), "\n", maxRecursion-1)
+				networkList = append(networkList, nested...)
+				if nestedErr != nil {
+					return networkList, nestedErr
+				}
+			}
+		} else {
+			return networkList, fmt.Errorf("could not apply %q: expected an IP, CIDR, or existing file", item)
 		}
 	}
 
-	return
+	return networkList, nil
 }
 
 func AbsPathOrDefault(p string) string {

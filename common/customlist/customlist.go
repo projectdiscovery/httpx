@@ -14,7 +14,10 @@ func (c *CustomList) String() string {
 
 // Set a new global header
 func (c *CustomList) Set(value string) error {
-	values := fileutil.LoadCidrsFromSliceOrFileWithMaxRecursion(value, ",", maxRecursion)
+	values, err := fileutil.LoadCidrsFromSliceOrFileWithMaxRecursionStrict(value, ",", maxRecursion)
+	if err != nil {
+		return err
+	}
 	*c = append(*c, values...)
 	return nil
 }
