@@ -2,6 +2,7 @@ package customheader
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -16,14 +17,21 @@ func (c *CustomHeaders) String() string {
 	return "Custom Global Headers"
 }
 
-// Set validates and appends a new global header.
-// Control characters (including CR, LF, NUL, and DEL; excluding HTAB) are rejected
-// to prevent HTTP header injection and Has() bypasses.
+// Set a new global header
 func (c *CustomHeaders) Set(value string) error {
-	if hasInvalidControlChar(value) {
-		return ErrInvalidHeader
-	}
 	*c = append(*c, value)
+	return nil
+}
+
+// Validate rejects headers with control characters (including CR, LF, NUL,
+// and DEL; excluding HTAB) inside them. Leading and trailing whitespace is
+// ignored, as the runner trims it. Raw (-unsafe) requests skip this check.
+func (c CustomHeaders) Validate() error {
+	for _, value := range c {
+		if hasInvalidControlChar(strings.TrimSpace(value)) {
+			return fmt.Errorf("%w: %q", ErrInvalidHeader, value)
+		}
+	}
 	return nil
 }
 

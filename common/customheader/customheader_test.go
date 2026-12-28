@@ -1,6 +1,9 @@
 package customheader
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestCustomHeadersHas(t *testing.T) {
 	headers := CustomHeaders{
@@ -35,7 +38,7 @@ func TestCustomHeadersHas(t *testing.T) {
 	}
 }
 
-func TestCustomHeadersSetRejectsControlCharacters(t *testing.T) {
+func TestCustomHeadersValidateRejectsControlCharacters(t *testing.T) {
 	invalid := []struct {
 		name  string
 		value string
@@ -45,28 +48,30 @@ func TestCustomHeadersSetRejectsControlCharacters(t *testing.T) {
 		{name: "bare cr", value: "X-Safe: ok\rX-Injected: 1"},
 		{name: "nul byte", value: "X-Safe: ok\x00bad"},
 		{name: "other control char", value: "X-Safe: ok\x07bell"},
+		{name: "highest control char", value: "X-Safe: ok\x1fbad"},
 		{name: "del char", value: "X-Safe: ok\x7fdel"},
+		{name: "line break in the middle with trailing newline", value: "X-Safe: ok\nX-Injected: 1\n"},
 	}
 
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
-			var h CustomHeaders
-			if err := h.Set(tc.value); err == nil {
-				t.Errorf("Set(%q) = nil, want error", tc.value)
-			}
-			if len(h) != 0 {
-				t.Errorf("Set(%q) modified slice: got %v", tc.value, h)
+			h := CustomHeaders{"User-Agent: httpx/1.0", tc.value}
+			if err := h.Validate(); !errors.Is(err, ErrInvalidHeader) {
+				t.Errorf("Validate(%q) = %v, want ErrInvalidHeader", tc.value, err)
 			}
 		})
 	}
 }
 
-func TestCustomHeadersSetAllowsValidHeaders(t *testing.T) {
+func TestCustomHeadersValidateAllowsValidHeaders(t *testing.T) {
 	valid := []string{
 		"User-Agent: httpx/1.0",
 		"X-Tab: a\tb",
 		"X-Empty:",
 		"X-UTF8: テスト",
+		"X-Trailing-Newline: abc\n",
+		"X-Trailing-CRLF: abc\r\n",
+		"\t X-Leading-Space: abc",
 	}
 	var h CustomHeaders
 	for _, v := range valid {
@@ -77,7 +82,10 @@ func TestCustomHeadersSetAllowsValidHeaders(t *testing.T) {
 	if len(h) != len(valid) {
 		t.Fatalf("len(h) = %d, want %d", len(h), len(valid))
 	}
-	if !h.Has("User-Agent") || !h.Has("X-Tab") {
+	if err := h.Validate(); err != nil {
+		t.Errorf("Validate() unexpected error: %v", err)
+	}
+	if !h.Has("User-Agent") || !h.Has("X-Tab") || !h.Has("X-Trailing-Newline") {
 		t.Errorf("expected valid headers to be found by Has()")
 	}
 }

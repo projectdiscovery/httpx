@@ -789,6 +789,11 @@ func (options *Options) classificationEnabled() bool {
 }
 
 func (options *Options) ValidateOptions() error {
+	if !options.Unsafe {
+		if err := options.CustomHeaders.Validate(); err != nil {
+			return err
+		}
+	}
 	if options.TechDetectRuntime && !options.TechDetect {
 		return errors.New("-tdr/-tech-detect-runtime requires -td/-tech-detect")
 	}
