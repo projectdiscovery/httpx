@@ -1,10 +1,16 @@
 package pdcp
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	pdcpauth "github.com/projectdiscovery/utils/auth/pdcp"
 	"github.com/stretchr/testify/require"
@@ -12,11 +18,20 @@ import (
 
 // The upload sets the API key and team id as custom headers, which net/http
 // copies to every redirect target. A redirect to another host must not
-// receive them; a redirect on the same host still must.
+// receive them; a redirect on the same host still must. Both clients of the
+// upload are checked, and the body must survive the 307.
 func TestUploadClientKeepsKeyOnTheUploadHost(t *testing.T) {
-	gotKey := map[string]string{}
+	type seen struct{ key, body string }
+	var mu sync.Mutex
+	got := map[string]seen{}
+	record := func(name string, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		got[name] = seen{key: r.Header.Get(pdcpauth.ApiKeyHeaderName) + "|" + r.Header.Get(teamIDHeader), body: string(body)}
+	}
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotKey["other"] = r.Header.Get(pdcpauth.ApiKeyHeaderName) + "|" + r.Header.Get(teamIDHeader)
+		record("other", r)
 	}))
 	defer other.Close()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -24,32 +39,51 @@ func TestUploadClientKeepsKeyOnTheUploadHost(t *testing.T) {
 		case "/same":
 			http.Redirect(w, r, "/landed", http.StatusTemporaryRedirect)
 		case "/landed":
-			gotKey["same"] = r.Header.Get(pdcpauth.ApiKeyHeaderName) + "|" + r.Header.Get(teamIDHeader)
+			record("same", r)
 		default:
-			// 127.0.0.1 and localhost are different hosts to net/http
-			target := strings.Replace(other.URL, "127.0.0.1", "localhost", 1) + "/stolen"
-			http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+			// other.test is dialled to the other server below, so it is a
+			// different host to net/http on every platform
+			port := other.Listener.Addr().(*net.TCPAddr).Port
+			http.Redirect(w, r, fmt.Sprintf("http://other.test:%d/stolen", port), http.StatusTemporaryRedirect)
 		}
 	}))
 	defer origin.Close()
 
 	client := newUploadClient()
-	for _, c := range []*http.Client{client.HTTPClient, client.HTTPClient2} {
-		if tr, ok := c.Transport.(*http.Transport); ok {
-			tr.Proxy = nil
+	clients := map[string]*http.Client{"HTTPClient": client.HTTPClient, "HTTPClient2": client.HTTPClient2}
+	for name, c := range clients {
+		require.NotNil(t, c, name)
+		require.NotNil(t, c.CheckRedirect, name)
+		tr, ok := c.Transport.(*http.Transport)
+		require.True(t, ok, name)
+		tr = tr.Clone()
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if host, _, err := net.SplitHostPort(addr); err == nil && host == "other.test" {
+				addr = other.Listener.Addr().String()
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		}
+		c := &http.Client{Transport: tr, CheckRedirect: c.CheckRedirect, Timeout: 10 * time.Second}
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			got = map[string]seen{}
+			mu.Unlock()
+			for _, path := range []string{"/same", "/cross"} {
+				req, err := http.NewRequest(http.MethodPost, origin.URL+path, strings.NewReader(`{"x":1}`))
+				require.NoError(t, err)
+				req.Header.Set(pdcpauth.ApiKeyHeaderName, "secret")
+				req.Header.Set(teamIDHeader, "team")
+				resp, err := c.Do(req)
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, seen{key: "secret|team", body: `{"x":1}`}, got["same"])
+			require.Equal(t, seen{key: "|", body: `{"x":1}`}, got["other"])
+		})
 	}
-	for _, path := range []string{"/same", "/cross"} {
-		req, err := http.NewRequest(http.MethodPost, origin.URL+path, strings.NewReader("{}"))
-		require.NoError(t, err)
-		req.Header.Set(pdcpauth.ApiKeyHeaderName, "secret")
-		req.Header.Set(teamIDHeader, "team")
-		resp, err := client.HTTPClient.Do(req)
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-	}
-	require.Equal(t, "secret|team", gotKey["same"])
-	require.Equal(t, "|", gotKey["other"])
 }
 
 func TestCheckUploadRedirectDropsKeyOnDowngrade(t *testing.T) {
@@ -97,4 +131,31 @@ func TestIsDomainOrSubdomain(t *testing.T) {
 	require.False(t, isDomainOrSubdomain("1.2.3.4", "2.3.4"))
 	require.False(t, isDomainOrSubdomain("2001:db8::1%.api.example.com", "api.example.com"))
 	require.False(t, isDomainOrSubdomain("İ.example.com", "i.example.com"))
+}
+
+// A downgrade anywhere in the chain drops the key for good, also when the
+// chain started on plain http: http, then https, then http again.
+func TestCheckUploadRedirectDropsKeyOnAnyDowngrade(t *testing.T) {
+	newReq := func(u string) *http.Request {
+		r, err := http.NewRequest(http.MethodGet, u, nil)
+		require.NoError(t, err)
+		return r
+	}
+	check := func(chain ...string) string {
+		via := make([]*http.Request, 0, len(chain)-1)
+		for _, u := range chain[:len(chain)-1] {
+			via = append(via, newReq(u))
+		}
+		next := newReq(chain[len(chain)-1])
+		next.Header.Set(pdcpauth.ApiKeyHeaderName, "secret")
+		next.Header.Set(teamIDHeader, "team")
+		require.NoError(t, checkUploadRedirect(next, via))
+		return next.Header.Get(pdcpauth.ApiKeyHeaderName) + "|" + next.Header.Get(teamIDHeader)
+	}
+	require.Equal(t, "|", check("http://api.example.com/a", "https://api.example.com/b", "http://api.example.com/c"))
+	require.Equal(t, "|", check("https://api.example.com/a", "http://api.example.com/b", "https://api.example.com/c"))
+	require.Equal(t, "|", check("http://api.example.com/a", "https://api.example.com/b", "http://api.example.com/c", "https://api.example.com/d"))
+	// an http upload host was plain text from the start and keeps working
+	require.Equal(t, "secret|team", check("http://api.example.com/a", "http://api.example.com/b"))
+	require.Equal(t, "secret|team", check("http://api.example.com/a", "https://api.example.com/b"))
 }

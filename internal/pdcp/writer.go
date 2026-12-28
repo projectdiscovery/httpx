@@ -284,22 +284,26 @@ func checkUploadRedirect(req *http.Request, via []*http.Request) error {
 		return nil
 	}
 	// net/http copies the first request's headers to every hop, so check
-	// the whole chain: once a hop has left the upload host, a later hop back
-	// to it still goes where the other host chose, and must not get the key.
+	// the whole chain: once a hop has left the upload host, or any hop has
+	// gone from https to plain http, a later hop that comes back still goes
+	// where that hop chose, and must not get the key.
+	prev := via[0].URL
 	for _, hop := range append(via[1:len(via):len(via)], req) {
-		if hop.URL == nil || !staysOnUploadHost(via[0].URL, hop.URL) {
+		if hop.URL == nil || !staysOnUploadHost(via[0].URL, prev, hop.URL) {
 			req.Header.Del(pdcpauth.ApiKeyHeaderName)
 			req.Header.Del(teamIDHeader)
 			break
 		}
+		prev = hop.URL
 	}
 	return nil
 }
 
-// staysOnUploadHost reports whether a redirect hop to next keeps to the
-// upload host or a subdomain of it, without going from https to plain http.
-func staysOnUploadHost(origin, next *url.URL) bool {
-	if origin.Scheme == "https" && next.Scheme != "https" {
+// staysOnUploadHost reports whether a redirect hop from prev to next keeps
+// to the upload host of origin or a subdomain of it, without going from
+// https to plain http.
+func staysOnUploadHost(origin, prev, next *url.URL) bool {
+	if (origin.Scheme == "https" || prev.Scheme == "https") && next.Scheme != "https" {
 		return false
 	}
 	return isDomainOrSubdomain(next.Hostname(), origin.Hostname())
