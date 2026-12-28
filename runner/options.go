@@ -644,7 +644,11 @@ func ParseOptions() *Options {
 		flagSet.StringVarP(&options.AssetFileUpload, "dashboard-upload", "pdu", "", "upload httpx output file (jsonl) in projectdiscovery cloud (pdcp) UI dashboard"),
 	)
 
-	_ = flagSet.Parse()
+	// an -allow/-deny entry that cannot apply stops the scan wherever it comes
+	// from, the default config file included. Any other error stays ignored.
+	if err := flagSet.Parse(); errors.Is(err, customlist.ErrInvalidEntry) {
+		gologger.Fatal().Msgf("%s", err)
+	}
 
 	if options.ListOutputFields {
 		fields, err := structs.GetStructFields(Result{})
