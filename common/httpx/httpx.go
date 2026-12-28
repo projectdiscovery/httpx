@@ -179,6 +179,11 @@ func New(options *Options) (*HTTPX, error) {
 			sameScope := isSameHostOrSubdomain(newHost, initialHost)
 			if !sameScope {
 				redirectedRequest.Header.Del("Cookie")
+				// The headers the user supplied with -H belong to the target, and
+				// they go before the destination's own secrets are applied: a
+				// credential the destination is entitled to is not removed with
+				// the target's when the two share a name.
+				httpx.stripCustomHeadersForRedirect(redirectedRequest)
 			}
 
 			applyAuthForRedirect(redirectedRequest, previousRequests)
@@ -1487,6 +1492,10 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 	if !sameScope {
 		deleteUnsafeHeader(nextHeaders, "Cookie")
 		deleteUnsafeHeader(nextHeaders, "Authorization")
+		// The headers the user supplied with -H belong to the target, and they
+		// go before the destination's own secrets are applied, so a credential
+		// the destination is entitled to is not removed with the target's.
+		h.stripCustomHeadersFromUnsafeHop(nextHeaders)
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
@@ -1511,6 +1520,26 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 		nextURL = redirectReq.URL.String()
 	}
 	return nextHeaders, nextURL
+}
+
+// stripCustomHeadersFromUnsafeHop removes the headers supplied with -H from a
+// raw hop that leaves the target's host, keeping the ones that carry no
+// credential.
+func (h *HTTPX) stripCustomHeadersFromUnsafeHop(headers http.Header) {
+	for name := range h.CustomHeaders {
+		// -unsafe keeps a header line as it was given, name and value in one key
+		if before, _, ok := strings.Cut(name, ":"); ok {
+			name = before
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, keep := nonCredentialCustomHeaders[strings.ToLower(name)]; keep {
+			continue
+		}
+		deleteUnsafeHeader(headers, name)
+	}
 }
 
 // deleteUnsafeHeader removes name in any case, including the raw "Name: value"
@@ -1972,6 +2001,38 @@ func (h *HTTPX) NewRequestWithContext(ctx context.Context, method, targetURL str
 }
 
 // SetCustomHeaders on the provided request
+// nonCredentialCustomHeaders are the headers supplied with -H that carry no
+// credential and stay on a redirect that leaves the target's host.
+var nonCredentialCustomHeaders = map[string]struct{}{
+	"accept":          {},
+	"accept-charset":  {},
+	"accept-encoding": {},
+	"accept-language": {},
+	"cache-control":   {},
+	"content-type":    {},
+	"user-agent":      {},
+}
+
+// stripCustomHeadersForRedirect removes the headers the user supplied with -H
+// from a redirect that leaves the target's host, so a credential given for one
+// target is not sent to another.
+func (h *HTTPX) stripCustomHeadersForRedirect(req *http.Request) {
+	for name := range h.CustomHeaders {
+		// -unsafe keeps a header line as it was given, name and value in one key
+		if before, _, ok := strings.Cut(name, ":"); ok {
+			name = before
+		}
+		name = http.CanonicalHeaderKey(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		if _, keep := nonCredentialCustomHeaders[strings.ToLower(name)]; keep {
+			continue
+		}
+		req.Header.Del(name)
+	}
+}
+
 func (h *HTTPX) SetCustomHeaders(r *retryablehttp.Request, headers map[string][]string) {
 	// Coalesce values by canonical header key first. net/http canonicalizes keys
 	// on Del/Add, so case-variant duplicates (e.g. "X-Test" and "x-test") would
