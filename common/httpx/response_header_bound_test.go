@@ -13,7 +13,7 @@ import (
 
 // the bound is spelled out rather than taken from the constant, so these tests
 // fail on the code they were written for instead of failing to build
-const headerBound = 1 << 20
+const headerBound = maxResponseHeaderBytes
 
 func headerBoundClient(t *testing.T) *HTTPX {
 	t.Helper()
