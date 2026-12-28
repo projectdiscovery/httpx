@@ -52,7 +52,20 @@ func TestFaviconCredentialsStayOnThePageHost(t *testing.T) {
 	defer third.Close()
 	thirdURL := third.URL
 
+	// the same hostname as the target on another port is another service
+	otherPort := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record(remote, "port"+r.URL.Path, r.Header)
+		w.Header().Set("Content-Type", "image/gif")
+		_, _ = w.Write(testFaviconGIF)
+	}))
+	defer otherPort.Close()
+	otherPortURL := otherPort.URL
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("/same-host-icon", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, fmt.Sprintf(`<html><head><link rel="icon" href="%s/icon.gif"></head><body>port</body></html>`, otherPortURL))
+	})
 	mux.HandleFunc("/remote-icon", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = io.WriteString(w, fmt.Sprintf(`<html><head><link rel="icon" href="%s/icon.gif"></head><body>remote</body></html>`, thirdURL))
@@ -118,6 +131,12 @@ static:
 	require.Empty(t, got.Get("X-Api-Key"), "secret-file header scoped to the page was sent to the icon's host")
 	require.Empty(t, got.Get("Cookie"), "the page's -H cookie was sent to the icon's host")
 	require.Empty(t, got.Get("Authorization"), "the page's -H authorization header was sent to the icon's host")
+
+	scan("/same-host-icon")
+	got = get(remote, "port/icon.gif")
+	require.NotNil(t, got, "the favicon on the same hostname and another port was not fetched")
+	require.Empty(t, got.Get("X-Api-Key"), "secret-file header scoped to the page's port was sent to another port")
+	require.Empty(t, got.Get("Cookie"), "the page's -H cookie was sent to another port")
 
 	scan("/own-icon")
 	got = get(own, "/favicon.ico")

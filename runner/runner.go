@@ -3631,7 +3631,12 @@ func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, page
 	}
 	pageHost := pageURL.Hostname()
 	faviconHost := faviconURL.Hostname()
-	if pageHost == "" || faviconHost == "" || sameHostScope(faviconHost, pageHost) {
+	if pageHost == "" || faviconHost == "" {
+		return
+	}
+	// the secrets were matched against the page's host and port, so an icon on
+	// the same hostname on another port is another service and does not get them
+	if sameHostScope(faviconHost, pageHost) && strings.EqualFold(faviconURL.Host, pageURL.Host) {
 		return
 	}
 	httpx.DeleteUnsafeHeader(faviconReq.Header, "Cookie")
