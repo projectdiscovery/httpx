@@ -194,6 +194,23 @@ func (h *HTTPX) newProxyDialer(proxyURL *url.URL) (proxy.Dialer, error) {
 	}
 }
 
+// ProbeDialer returns the dialer a probe that opens its own connections should
+// use for rawURL. When a proxy applies to that URL, the dialer reaches the target
+// through the proxy, so the probe takes the same route as the request it belongs
+// to instead of connecting from this machine. It returns the shared dialer when
+// no proxy applies.
+func (h *HTTPX) ProbeDialer(rawURL string) (*fastdialer.Dialer, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return h.Dialer, nil
+	}
+	proxyURL, err := h.proxyForRequest(req)
+	if err != nil || proxyURL == nil {
+		return h.Dialer, err
+	}
+	return h.proxyDialerForURL(proxyURL)
+}
+
 // proxyForTLSGrab returns the proxy that the HTTP transport uses for the
 // request of r, or nil when the request goes directly to the target.
 func (h *HTTPX) proxyForTLSGrab(r *http.Response) (*url.URL, error) {

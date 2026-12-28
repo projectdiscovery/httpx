@@ -3168,7 +3168,13 @@ retry:
 	}
 	jarmhash := ""
 	if r.options.Jarm {
-		jarmhash = jarm.Jarm(r.hp.Dialer, fullURL, r.options.Timeout)
+		// jarm opens its own connections, so it takes the same route as the
+		// request: through the proxy when one applies to this URL
+		jarmDialer := r.hp.Dialer
+		if probeDialer, err := r.hp.ProbeDialer(fullURL); err == nil && probeDialer != nil {
+			jarmDialer = probeDialer
+		}
+		jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout)
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
 			builder.WriteString(aurora.Magenta(jarmhash).String())
