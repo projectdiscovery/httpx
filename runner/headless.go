@@ -152,26 +152,35 @@ func bodyLimited(page *rod.Page, limit int) (string, error) {
 	// The cut runs in an isolated world, so the scripts of the page cannot
 	// replace the built-ins it uses: a page that overrides String.prototype.slice
 	// would otherwise hand back the whole document.
-	world, err := proto.PageCreateIsolatedWorld{
-		FrameID:   page.FrameID,
-		WorldName: "httpx-body",
-	}.Call(page)
-	if err != nil {
-		return "", err
-	}
 	expression := `(() => {
 		const root = document.documentElement;
 		if (!root) { return ""; }
 		const html = root.outerHTML || "";
 		return html.length > ` + strconv.Itoa(limit) + ` ? html.slice(0, ` + strconv.Itoa(limit) + `) : html;
 	})()`
-	res, err := proto.RuntimeEvaluate{
-		Expression:    expression,
-		ContextID:     world.ExecutionContextID,
-		ReturnByValue: true,
-	}.Call(page)
-	if err != nil {
-		return "", err
+	// A document that is replaced between creating the world and evaluating in
+	// it invalidates the context. Recreate it once rather than lose the capture,
+	// and never fall back to the page's own realm, where the cut can be undone.
+	var res *proto.RuntimeEvaluateResult
+	for attempt := 0; ; attempt++ {
+		world, err := proto.PageCreateIsolatedWorld{
+			FrameID:   page.FrameID,
+			WorldName: "httpx-body",
+		}.Call(page)
+		if err != nil {
+			return "", err
+		}
+		res, err = proto.RuntimeEvaluate{
+			Expression:    expression,
+			ContextID:     world.ExecutionContextID,
+			ReturnByValue: true,
+		}.Call(page)
+		if err == nil {
+			break
+		}
+		if attempt > 0 {
+			return "", err
+		}
 	}
 	if res.ExceptionDetails != nil {
 		return "", fmt.Errorf("reading the document: %s", res.ExceptionDetails.Text)
@@ -375,23 +384,33 @@ func (b *Browser) SetNetworkPolicy(np *networkpolicy.NetworkPolicy, dialer *fast
 }
 
 func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle time.Duration, headers []string, fullPage bool, jsCodes []string, bodyLimit int) ([]byte, string, []NetworkRequest, int, error) {
-	page, router, networkRequests, total, err := b.setupPageAndNavigate(url, timeout, idle, headers, jsCodes)
+	page, router, requests, err := b.setupPageAndNavigate(url, timeout, idle, headers, jsCodes)
 	if router != nil {
 		defer func() { _ = router.Stop() }()
 	}
 	if page != nil {
 		defer b.closePage(page)
 	}
+	// The total is read after the capture, so a request the page starts while
+	// the screenshot or the body is taken is counted too.
+	snapshot := func() ([]NetworkRequest, int) {
+		if requests == nil {
+			return nil, 0
+		}
+		return requests.snapshot()
+	}
 	if err != nil {
-		return nil, "", networkRequests, total, err
+		collected, total := snapshot()
+		return nil, "", collected, total, err
 	}
 
 	screenshot, body, err := b.takeScreenshotAndGetBody(page, fullPage, bodyLimit)
+	collected, total := snapshot()
 	if err != nil {
-		return nil, "", networkRequests, total, err
+		return nil, "", collected, total, err
 	}
 
-	return screenshot, body, networkRequests, total, nil
+	return screenshot, body, collected, total, nil
 }
 
 // NavigateForRuntime loads url the same way a screenshot does, so the network
@@ -400,7 +419,7 @@ func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle tim
 // the router. The cleanup is never nil and is safe to call on every path,
 // including after an error, where it does nothing.
 func (b *Browser) NavigateForRuntime(url string, timeout, idle time.Duration, headers []string) (*rod.Page, func(), error) {
-	page, router, _, _, err := b.setupPageAndNavigate(url, timeout, idle, headers, nil)
+	page, router, _, err := b.setupPageAndNavigate(url, timeout, idle, headers, nil)
 	cleanup := func() {
 		if page != nil {
 			b.closePage(page)
@@ -417,10 +436,10 @@ func (b *Browser) NavigateForRuntime(url string, timeout, idle time.Duration, he
 }
 
 // setupPageAndNavigate opens a page, performs all adaptive actions including JS injection
-func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle time.Duration, headers []string, jsCodes []string) (*rod.Page, *rod.HijackRouter, []NetworkRequest, int, error) {
+func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle time.Duration, headers []string, jsCodes []string) (*rod.Page, *rod.HijackRouter, *pageRequests, error) {
 	page, err := b.engine.Page(proto.TargetCreateTarget{})
 	if err != nil {
-		return nil, nil, []NetworkRequest{}, 0, err
+		return nil, nil, nil, err
 	}
 
 	// Enable network
@@ -470,8 +489,7 @@ func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle t
 	// Page-wide SetExtraHeaders would send them to every origin.
 	router, err := b.hijackRequests(page, url, parseHeaders(headers))
 	if err != nil {
-		collected, total := requests.snapshot()
-		return page, nil, collected, total, err
+		return page, nil, requests, err
 	}
 
 	page = page.Timeout(timeout)
@@ -488,22 +506,19 @@ func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle t
 	}
 
 	if err := page.Navigate(url); err != nil {
-		collected, total := requests.snapshot()
-		return page, router, collected, total, err
+		return page, router, requests, err
 	}
 
 	if len(jsCodes) > 0 {
 		_, err := b.ExecuteJavascriptCodesWithPage(page, jsCodes)
 		if err != nil {
-			collected, total := requests.snapshot()
-			return page, router, collected, total, err
+			return page, router, requests, err
 		}
 	}
 
 	b.waitPageReady(page.Context(readyCtx), idle, waitReqIdle)
 
-	collected, total := requests.snapshot()
-	return page, router, collected, total, nil
+	return page, router, requests, nil
 }
 
 // hijackRequests intercepts the page requests. WebSocket connections are not

@@ -147,6 +147,8 @@ document.getElementById('x').textContent = '\u4e2d'.repeat(%d);
 
 	_, body, _, _, err := browser.ScreenshotWithBody(srv.URL+"/cjk", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
 	require.NoError(t, err)
+	require.NotEmpty(t, body, "the page text is returned")
+	require.Contains(t, body, "\u4e2d", "the body that comes back is the document")
 	require.LessOrEqual(t, len(body), limit, "the limit is in bytes, not UTF-16 units")
 	require.True(t, utf8.ValidString(body), "the cut does not split a rune")
 }
