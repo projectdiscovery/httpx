@@ -95,11 +95,14 @@ static:
 			InputTargetHost: goflags.StringSlice{target.URL + path},
 			Favicon:         true,
 			SecretFile:      secrets,
-			CustomHeaders:   customheader.CustomHeaders{"Cookie: sess=SECRET-H-COOKIE"},
-			Threads:         1,
-			Timeout:         5,
-			DisableStdout:   true,
-			OnResult:        func(Result) {},
+			CustomHeaders: customheader.CustomHeaders{
+				"Cookie: sess=SECRET-H-COOKIE",
+				"Authorization: Bearer SECRET-H-AUTH",
+			},
+			Threads:       1,
+			Timeout:       5,
+			DisableStdout: true,
+			OnResult:      func(Result) {},
 		}
 		require.NoError(t, options.ValidateOptions())
 		r, err := New(options)
@@ -114,11 +117,13 @@ static:
 	require.NotNil(t, got, "the favicon on the other host was not fetched")
 	require.Empty(t, got.Get("X-Api-Key"), "secret-file header scoped to the page was sent to the icon's host")
 	require.Empty(t, got.Get("Cookie"), "the page's -H cookie was sent to the icon's host")
+	require.Empty(t, got.Get("Authorization"), "the page's -H authorization header was sent to the icon's host")
 
 	scan("/own-icon")
 	got = get(own, "/favicon.ico")
 	require.NotNil(t, got, "the favicon on the page's own host was not fetched")
 	require.Equal(t, "SECRET-SF-KEY", got.Get("X-Api-Key"), "the page's own secret-file header is missing from its own favicon")
+	require.Equal(t, "Bearer SECRET-H-AUTH", got.Get("Authorization"), "the page's own authorization header is missing from its own favicon")
 	cookies := (&http.Request{Header: got}).Cookies()
 	names := map[string]int{}
 	for _, c := range cookies {

@@ -1524,6 +1524,12 @@ func deleteUnsafeHeader(headers http.Header, name string) {
 	}
 }
 
+// DeleteUnsafeHeader removes a header in both the canonical key net/http uses
+// and the raw "Name: value" key unsafe mode keeps for -H lines.
+func DeleteUnsafeHeader(headers http.Header, name string) {
+	deleteUnsafeHeader(headers, name)
+}
+
 // MergeUnsafeCookieHeaders moves the raw "Cookie: ..." keys that unsafe mode
 // keeps for -H lines into the canonical Cookie header, so a cookie auth
 // strategy applied afterwards adds to that one line instead of a second one.

@@ -3504,14 +3504,12 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		}
 	}
 
-	// Clone original request (reuse headers/cookies and the pinned ip)
-	clone := req.Clone(httpx.PinnedContext(req.Request))
 	// net/http sets Host to the URL host; any other value was set by the user
 	// (-H "Host: ..." or a vhost,ip input) and selects the virtual host the
 	// target serves. It has to be kept for an icon on the hostname the request
 	// was sent to. An icon elsewhere, such as the target of a redirect or a
 	// CDN, is requested by its own host.
-	explicitHost := clone.Host
+	explicitHost := req.Host
 	if explicitHost == req.URL.Host {
 		explicitHost = ""
 	}
@@ -3564,13 +3562,16 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 			continue
 		}
 
+		// each attempt gets its own clone of the page request, so what one
+		// attempt dropped for its host cannot follow the next one
+		clone := req.Clone(httpx.PinnedContext(req.Request))
 		clone.SetURL(resolvedURL)
 		// The icon of a redirect target or a CDN is fetched by its own host; a
 		// Host header set by -H or a vhost,ip input still selects the virtual
 		// host of the hostname the request was sent to.
 		clone.Host = faviconRequestHost(explicitHost, requestHostname, resolvedURL)
-		// An icon on another host is another origin: it gets only the
-		// credentials scoped to it, never the page's own.
+		// An icon on another host is another origin, so it does not carry the
+		// page's credentials.
 		r.scopeFaviconCredentials(clone, req.URL, resolvedURL)
 		respFav, err := hp.Do(clone, httpx.UnsafeOptions{})
 		if err != nil || len(respFav.Data) == 0 {
@@ -3583,10 +3584,13 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 				if err2 != nil {
 					continue
 				}
-				clone.SetURL(rootResolvedURL)
-				r.scopeFaviconCredentials(clone, req.URL, rootResolvedURL)
-				if respFav2, err3 := hp.Do(clone, httpx.UnsafeOptions{}); err3 == nil && len(respFav2.Data) > 0 {
+				rootClone := req.Clone(httpx.PinnedContext(req.Request))
+				rootClone.SetURL(rootResolvedURL)
+				rootClone.Host = faviconRequestHost(explicitHost, requestHostname, rootResolvedURL)
+				r.scopeFaviconCredentials(rootClone, req.URL, rootResolvedURL)
+				if respFav2, err3 := hp.Do(rootClone, httpx.UnsafeOptions{}); err3 == nil && len(respFav2.Data) > 0 {
 					respFav = respFav2
+					clone = rootClone
 				} else {
 					continue
 				}
@@ -3613,11 +3617,14 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 }
 
 // scopeFaviconCredentials applies to a favicon fetch the same scope rule the
-// redirect hook applies to a hop. The clone carries the secrets that were
-// applied for the page's URL, so an icon served from another host would send
-// them to a host they are not scoped to: those are removed, the secrets scoped
-// to the icon's own host are applied, and a cookie set with -H for the page is
-// dropped. An icon on the page's own host keeps everything, as before.
+// redirect hook applies to a hop. The clone carries the credentials the page's
+// request was sent with, so an icon served from another host would take them to
+// a host they are not scoped to: a cookie or an authorization header set with
+// -H is dropped in both the canonical and the raw unsafe-mode form, and so are
+// the secrets the secret file applied for the page's URL. Nothing is added for
+// the icon's host: its own secrets would land in the URL and in the debug line
+// that the caller redacts with the page's list, and an icon that needs them is
+// not worth that. An icon on the page's own host keeps everything, as before.
 func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, pageURL, faviconURL *urlutil.URL) {
 	if faviconReq == nil || pageURL == nil || faviconURL == nil {
 		return
@@ -3627,15 +3634,13 @@ func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, page
 	if pageHost == "" || faviconHost == "" || sameHostScope(faviconHost, pageHost) {
 		return
 	}
-	faviconReq.Header.Del("Cookie")
+	httpx.DeleteUnsafeHeader(faviconReq.Header, "Cookie")
+	httpx.DeleteUnsafeHeader(faviconReq.Header, "Authorization")
 	if r.authProvider == nil {
 		return
 	}
 	for _, strategy := range r.authProvider.LookupURLX(pageURL) {
 		strategy.RemoveOnRR(faviconReq)
-	}
-	for _, strategy := range r.authProvider.LookupURLX(faviconURL) {
-		strategy.ApplyOnRR(faviconReq)
 	}
 }
 
