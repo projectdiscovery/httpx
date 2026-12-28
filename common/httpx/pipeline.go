@@ -116,14 +116,15 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 		}
 	}
 	dummyReq := fmt.Sprintf("%s %s HTTP/1.1\nHost: %s\n%s\n", method, requestTarget, addr, proxyHeader)
-	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-		return false
-	}
 	// send some probes
 	nprobes := 10
 	for i := 0; i < nprobes; i++ {
 		if config.beforeSend != nil {
 			config.beforeSend()
+		}
+		// the deadline covers this write, not the wait for its slot
+		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return false
 		}
 		if _, err = conn.Write([]byte(dummyReq)); err != nil {
 			return false
