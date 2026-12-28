@@ -80,6 +80,22 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 	for _, opt := range opts {
 		opt(config)
 	}
+	// The connection is held while each request waits for its slot, so a server
+	// with a short idle timeout can close it between two writes. One reconnect
+	// keeps that from being read as a server that cannot pipeline; the replayed
+	// requests take their slots like any other request.
+	supported, err := h.pipelineAttempt(protocol, method, host, port, config)
+	if err == nil {
+		return supported
+	}
+	supported, _ = h.pipelineAttempt(protocol, method, host, port, config)
+	return supported
+}
+
+// pipelineAttempt sends the pipelined requests over one connection. A
+// transport failure is returned as an error, so the caller can tell a
+// connection that died from a server that answered without pipelining.
+func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config *pipelineOptions) (bool, error) {
 	protocol = strings.ToLower(protocol)
 	addr := host
 	if port == 0 {
@@ -102,7 +118,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 	}
 	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout, config.beforeSend)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer func() { _ = conn.Close() }()
 	requestTarget := "/"
@@ -124,10 +140,10 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 		}
 		// the deadline covers this write, not the wait for its slot
 		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-			return false
+			return false, err
 		}
 		if _, err = conn.Write([]byte(dummyReq)); err != nil {
-			return false
+			return false, err
 		}
 	}
 	gotReplies := 0
@@ -145,7 +161,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 			break
 		}
 		if err := conn.SetReadDeadline(readBy); err != nil {
-			return false
+			return false, err
 		}
 		n, err := conn.Read(reply)
 		// Only the bytes of this read are new, the rest of the buffer is stale.
@@ -157,7 +173,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 	}
 
 	// expect at least 2 replies
-	return gotReplies >= pipelineMinReplies
+	return gotReplies >= pipelineMinReplies, nil
 }
 
 // pipelineDialInfo records how the pipeline probe reached the target through

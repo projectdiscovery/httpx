@@ -558,3 +558,63 @@ func TestSupportPipelineUsesCustomResolver(t *testing.T) {
 	require.True(t, h.SupportPipeline("http", "GET", "pipeline.internal", port))
 	require.Equal(t, int32(1), atomic.LoadInt32(&serverConns))
 }
+
+// The probe holds one connection while each request waits for its rate-limit
+// slot, so a server with a short idle timeout can close it between two writes.
+// A connection that expired is not a server that cannot pipeline: the probe
+// reconnects once, and the replayed requests take their slots as usual.
+func TestSupportPipelineReconnectsWhenTheServerClosesTheConnection(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	var accepted int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if atomic.AddInt32(&accepted, 1) == 1 {
+				// the first connection is dropped after the first request, as a
+				// server with a short idle timeout does during a slot wait
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = bufio.NewReader(conn).ReadString('\n')
+					time.Sleep(20 * time.Millisecond)
+				}(conn)
+				continue
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				reader := bufio.NewReader(conn)
+				for i := 0; i < 10; i++ {
+					// request line, Host header, blank line
+					for line := 0; line < 3; line++ {
+						if _, err := reader.ReadString('\n'); err != nil {
+							return
+						}
+					}
+					if _, err := conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	opts := DefaultOptions
+	opts.Timeout = 2 * time.Second
+	h, err := New(&opts)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	wait := func() { time.Sleep(100 * time.Millisecond) }
+	require.True(t, h.SupportPipeline("http", "GET", "127.0.0.1", port, WithBeforeSend(wait)))
+	require.GreaterOrEqual(t, atomic.LoadInt32(&accepted), int32(2), "the probe did not reconnect after the server closed the first connection")
+}
