@@ -3569,6 +3569,9 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		// Host header set by -H or a vhost,ip input still selects the virtual
 		// host of the hostname the request was sent to.
 		clone.Host = faviconRequestHost(explicitHost, requestHostname, resolvedURL)
+		// An icon on another host is another origin: it gets only the
+		// credentials scoped to it, never the page's own.
+		r.scopeFaviconCredentials(clone, req.URL, resolvedURL)
 		respFav, err := hp.Do(clone, httpx.UnsafeOptions{})
 		if err != nil || len(respFav.Data) == 0 {
 			tries++
@@ -3581,6 +3584,7 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 					continue
 				}
 				clone.SetURL(rootResolvedURL)
+				r.scopeFaviconCredentials(clone, req.URL, rootResolvedURL)
 				if respFav2, err3 := hp.Do(clone, httpx.UnsafeOptions{}); err3 == nil && len(respFav2.Data) > 0 {
 					respFav = respFav2
 				} else {
@@ -3606,6 +3610,47 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 	}
 
 	return faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, nil
+}
+
+// scopeFaviconCredentials applies to a favicon fetch the same scope rule the
+// redirect hook applies to a hop. The clone carries the secrets that were
+// applied for the page's URL, so an icon served from another host would send
+// them to a host they are not scoped to: those are removed, the secrets scoped
+// to the icon's own host are applied, and a cookie set with -H for the page is
+// dropped. An icon on the page's own host keeps everything, as before.
+func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, pageURL, faviconURL *urlutil.URL) {
+	if faviconReq == nil || pageURL == nil || faviconURL == nil {
+		return
+	}
+	pageHost := pageURL.Hostname()
+	faviconHost := faviconURL.Hostname()
+	if pageHost == "" || faviconHost == "" || sameHostScope(faviconHost, pageHost) {
+		return
+	}
+	faviconReq.Header.Del("Cookie")
+	if r.authProvider == nil {
+		return
+	}
+	for _, strategy := range r.authProvider.LookupURLX(pageURL) {
+		strategy.RemoveOnRR(faviconReq)
+	}
+	for _, strategy := range r.authProvider.LookupURLX(faviconURL) {
+		strategy.ApplyOnRR(faviconReq)
+	}
+}
+
+// sameHostScope reports whether child is parent or one of its subdomains, the
+// scope a -H cookie and a secret-file entry are kept within.
+func sameHostScope(child, parent string) bool {
+	child = strings.ToLower(strings.TrimSpace(child))
+	parent = strings.ToLower(strings.TrimSpace(parent))
+	if child == "" || parent == "" {
+		return false
+	}
+	if child == parent {
+		return true
+	}
+	return strings.HasSuffix(child, "."+parent)
 }
 
 // faviconRequestHost returns the Host header of a favicon request. A Host
