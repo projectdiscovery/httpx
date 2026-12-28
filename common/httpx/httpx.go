@@ -1499,7 +1499,9 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 		// A Host the user supplied is gone with them, and rawhttp writes no Host
 		// line of its own in this run, so the hop names the destination itself.
 		if h.suppliedHostHeader() {
-			nextHeaders.Set("Host", nextHost)
+			// parsed.Host keeps the port and the brackets of an IPv6 literal,
+			// which a bare hostname would drop from the Host line.
+			nextHeaders.Set("Host", parsed.Host)
 		}
 	}
 	if h.Options.AuthProvider != nil {
@@ -1527,35 +1529,38 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 	return nextHeaders, nextURL
 }
 
-// suppliedHostHeader reports whether the user supplied a Host header with -H.
-func (h *HTTPX) suppliedHostHeader() bool {
+// markedCustomHeaderNames returns the names supplied with -H that carry a
+// credential, normalized and without the ones a hop may keep.
+func (h *HTTPX) markedCustomHeaderNames() map[string]struct{} {
+	marked := make(map[string]struct{}, len(h.CustomHeaders))
 	for name := range h.CustomHeaders {
+		// -unsafe keeps a header line as it was given, name and value in one key
 		if before, _, ok := strings.Cut(name, ":"); ok {
 			name = before
 		}
-		if strings.EqualFold(strings.TrimSpace(name), "Host") {
-			return true
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
 		}
+		if _, keep := nonCredentialCustomHeaders[name]; keep {
+			continue
+		}
+		marked[name] = struct{}{}
 	}
-	return false
+	return marked
+}
+
+// suppliedHostHeader reports whether the user supplied a Host header with -H.
+func (h *HTTPX) suppliedHostHeader() bool {
+	_, ok := h.markedCustomHeaderNames()["host"]
+	return ok
 }
 
 // stripCustomHeadersFromUnsafeHop removes the headers supplied with -H from a
 // raw hop that leaves the target's host, keeping the ones that carry no
 // credential.
 func (h *HTTPX) stripCustomHeadersFromUnsafeHop(headers http.Header) {
-	for name := range h.CustomHeaders {
-		// -unsafe keeps a header line as it was given, name and value in one key
-		if before, _, ok := strings.Cut(name, ":"); ok {
-			name = before
-		}
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if _, keep := nonCredentialCustomHeaders[strings.ToLower(name)]; keep {
-			continue
-		}
+	for name := range h.markedCustomHeaderNames() {
 		deleteUnsafeHeader(headers, name)
 	}
 }
@@ -2036,21 +2041,7 @@ var nonCredentialCustomHeaders = map[string]struct{}{
 // from a redirect that leaves the target's host, so a credential given for one
 // target is not sent to another.
 func (h *HTTPX) stripCustomHeadersForRedirect(req *http.Request) {
-	marked := make(map[string]struct{}, len(h.CustomHeaders))
-	for name := range h.CustomHeaders {
-		// -unsafe keeps a header line as it was given, name and value in one key
-		if before, _, ok := strings.Cut(name, ":"); ok {
-			name = before
-		}
-		name = strings.ToLower(strings.TrimSpace(name))
-		if name == "" {
-			continue
-		}
-		if _, keep := nonCredentialCustomHeaders[name]; keep {
-			continue
-		}
-		marked[name] = struct{}{}
-	}
+	marked := h.markedCustomHeaderNames()
 	// The keys are matched as they are stored: a -H line can keep its value in
 	// the key, so deleting the bare name would leave the line in place.
 	for key := range req.Header {

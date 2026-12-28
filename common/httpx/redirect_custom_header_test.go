@@ -10,6 +10,7 @@ import (
 
 	"github.com/projectdiscovery/httpx/common/authprovider"
 	"github.com/projectdiscovery/httpx/common/authprovider/authx"
+	"github.com/projectdiscovery/rawhttp"
 	"github.com/projectdiscovery/retryablehttp-go"
 
 	"github.com/stretchr/testify/require"
@@ -196,8 +197,14 @@ func TestCustomHeaderStripKeepsContentEncodingUnsafe(t *testing.T) {
 // own host rather than the target's: rawhttp writes no Host line of its own in
 // this run.
 func TestCustomHostDoesNotFollowACrossHostRedirectUnsafe(t *testing.T) {
+	// rawhttp writes a Host line of its own only while this is on, and the
+	// runner turns it off for a scan, so the test turns it off too: otherwise
+	// the client would supply the destination's Host whatever the strip does.
+	rawhttp.AutomaticHostHeader(false)
+	t.Cleanup(func() { rawhttp.AutomaticHostHeader(true) })
+
 	seen := redirectWithHeaders(t, crossHostLocation, map[string][]string{"Host": {"origin.example"}}, true)
 	_, host := seen()
 	require.NotEqual(t, "origin.example", host, "the target's Host reached another host")
-	require.NotEmpty(t, host, "the hop carries a Host line for the destination")
+	require.True(t, strings.HasPrefix(host, "localhost:"), "the hop is asked for the destination's own host, port included: %q", host)
 }
