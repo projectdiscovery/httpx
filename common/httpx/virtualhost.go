@@ -11,7 +11,17 @@ import (
 const simMultiplier = 100
 
 // IsVirtualHost checks if the target endpoint is a virtual host
-func (h *HTTPX) IsVirtualHost(req *retryablehttp.Request, unsafeOptions UnsafeOptions) (bool, error) {
+func (h *HTTPX) IsVirtualHost(req *retryablehttp.Request, unsafeOptions UnsafeOptions, opts ...ProbeOption) (bool, error) {
+	config := &pipelineOptions{}
+	for _, opt := range opts {
+		opt(config)
+	}
+	beforeSend := func() {
+		if config.beforeSend != nil {
+			config.beforeSend()
+		}
+	}
+	beforeSend()
 	httpresp1, err := h.Do(req, unsafeOptions)
 	if err != nil {
 		return false, err
@@ -22,6 +32,7 @@ func (h *HTTPX) IsVirtualHost(req *retryablehttp.Request, unsafeOptions UnsafeOp
 	req.Host = fmt.Sprintf("%s.%s", xid.New().String(), req.Host)
 	defer func() { req.Host = originalHost }()
 
+	beforeSend()
 	httpresp2, err := h.Do(req, unsafeOptions)
 	if err != nil {
 		return false, err

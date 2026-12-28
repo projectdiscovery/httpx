@@ -2891,8 +2891,8 @@ retry:
 	// check for virtual host
 	isvhost := false
 	if scanopts.VHost {
-		r.takeProbeSlot()
-		isvhost, _ = hp.IsVirtualHost(req, httpx.UnsafeOptions{})
+		// the probe sends the target request and a random-host request
+		isvhost, _ = hp.IsVirtualHost(req, httpx.UnsafeOptions{}, httpx.WithBeforeSend(r.takeProbeSlot))
 		if isvhost {
 			builder.WriteString(" [vhost]")
 		}

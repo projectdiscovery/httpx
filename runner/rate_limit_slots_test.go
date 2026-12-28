@@ -250,3 +250,41 @@ func TestPipelineProbeTakesASlotPerRequest(t *testing.T) {
 	require.Greater(t, sent, 1, "the pipeline probe wrote more than one request")
 	require.GreaterOrEqual(t, limiter.count(), sent, "every request the probe wrote took a slot")
 }
+
+// The virtual-host probe sends the target request and a random-host request.
+// Both take a slot, so -rl counts them like any other request.
+func TestVirtualHostProbeTakesASlotPerRequest(t *testing.T) {
+	srv := newRequestCountingServer(t)
+
+	limiter := &countingLimiter{}
+	options := &Options{
+		Threads:                   1,
+		RateLimit:                 1,
+		Retries:                   0,
+		Timeout:                   5,
+		Delay:                     -1,
+		Methods:                   http.MethodGet,
+		NoFallbackScheme:          true,
+		DisableStdout:             true,
+		VHost:                     true,
+		InputTargetHost:           []string{"http://" + srv.Addr().String()},
+		MaxResponseBodySizeToRead: 1 << 20,
+		MaxResponseBodySizeToSave: 1 << 20,
+		OnResult:                  func(Result) {},
+	}
+	require.NoError(t, options.ValidateOptions())
+	r, err := New(options)
+	require.NoError(t, err)
+	defer r.Close()
+	r.ratelimiter = limiter
+	r.RunEnumeration()
+	require.NoError(t, r.Err())
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && limiter.count() < int(srv.requests.Load()) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	sent := int(srv.requests.Load())
+	require.Greater(t, sent, 1, "the virtual-host probe sent more than one request")
+	require.GreaterOrEqual(t, limiter.count(), sent, "every request the probe sent took a slot")
+}

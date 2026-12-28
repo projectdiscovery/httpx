@@ -23,8 +23,8 @@ import (
 // and reading back responses expecting at least 2 with HTTP/1.1 or HTTP/1.0
 const pipelineMinReplies = 2
 
-// PipelineOption customises the pipeline probe.
-type PipelineOption func(*pipelineOptions)
+// ProbeOption customises a probe that sends requests of its own.
+type ProbeOption func(*pipelineOptions)
 
 type pipelineOptions struct {
 	beforeSend func()
@@ -33,7 +33,7 @@ type pipelineOptions struct {
 // WithBeforeSend runs fn before each request the probe writes. A caller that
 // accounts for every request passes its admission check here, so the probe's
 // ten pipelined requests are admitted one by one rather than all at once.
-func WithBeforeSend(fn func()) PipelineOption {
+func WithBeforeSend(fn func()) ProbeOption {
 	return func(o *pipelineOptions) {
 		if fn != nil {
 			o.beforeSend = fn
@@ -75,7 +75,7 @@ func countFramedResponses(data []byte, method string) int {
 	return count
 }
 
-func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ...PipelineOption) bool {
+func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ...ProbeOption) bool {
 	config := &pipelineOptions{}
 	for _, opt := range opts {
 		opt(config)
