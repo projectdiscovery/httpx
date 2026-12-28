@@ -159,4 +159,11 @@ func testJarmProbeRoute(t *testing.T, proxyScheme string) {
 
 	require.Positive(t, fromProxy, "the request went through the proxy")
 	require.Empty(t, direct, "handshakes that did not come through a proxy tunnel")
+	// -jarm fingerprints the target, so an http proxy tunnels more than the one
+	// request: a run that skipped the fingerprint would pass the checks above.
+	// An ftp proxy cannot build the probe dialer, so the fingerprint is skipped
+	// there and the request alone is the expected result.
+	if proxyScheme == "http://" {
+		require.Greater(t, fromProxy, 1, "the fingerprint did not reach the target through the proxy")
+	}
 }
