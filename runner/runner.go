@@ -2283,15 +2283,22 @@ func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, 
 // turns -csp-probe off, which stops them from probing their own CSP domains.
 // The copy is a plain struct copy: ScanOptions.Clone leaves out some fields,
 // such as ExcludeCDN and ProbeAllIPS, which the probes still need.
+// maxCSPProbesPerResponse bounds the probes a single response's CSP can
+// trigger. The policy is target-controlled, so a hostile page must not choose
+// how much work -csp-probe does.
+const maxCSPProbesPerResponse = 100
+
 func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	probeopts := *scanopts
 	probeopts.CSPProbe = false
 	domains := append(slices.Clone(result.CSPData.Domains), result.CSPData.Fqdns...)
+	probed := 0
 	for _, domain := range domains {
-		if r.IsInterrupted() {
+		if r.IsInterrupted() || probed >= maxCSPProbesPerResponse {
 			return
 		}
 		if r.testAndSet(domain) {
+			probed++
 			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
 	}

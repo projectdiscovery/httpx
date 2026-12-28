@@ -87,3 +87,39 @@ func TestCSPProbeProbesCSPDomainsWithCustomPorts(t *testing.T) {
 		require.True(t, r.seen(domain), "CSP domain %s was not probed", domain)
 	}
 }
+
+// A response's CSP is target-controlled, so -csp-probe bounds the probes one
+// response can trigger: a page listing 250 domains must not cost 250 requests.
+func TestCSPProbeIsBoundedPerResponse(t *testing.T) {
+	const domains = 250
+	sources := make([]string, 0, domains)
+	for i := 0; i < domains; i++ {
+		sources = append(sources, "https://csp-cap-"+strconv.Itoa(i)+".invalid")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; connect-src "+strings.Join(sources, " "))
+	}))
+	defer srv.Close()
+
+	r, err := New(&Options{
+		Threads:         5,
+		RateLimit:       1000,
+		Timeout:         1,
+		Methods:         http.MethodGet,
+		Delay:           -1,
+		CSPProbe:        true,
+		InputTargetHost: []string{strings.TrimPrefix(srv.URL, "http://")},
+	})
+	require.NoError(t, err)
+	defer r.Close()
+	r.RunEnumeration()
+
+	probed := 0
+	for i := 0; i < domains; i++ {
+		if r.seen("csp-cap-" + strconv.Itoa(i) + ".invalid") {
+			probed++
+		}
+	}
+	require.LessOrEqual(t, probed, 100, "a single CSP made httpx probe %d domains", probed)
+	require.Positive(t, probed, "no CSP domain was probed at all")
+}
