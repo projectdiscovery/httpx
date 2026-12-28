@@ -3636,7 +3636,7 @@ func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, page
 	}
 	// the secrets were matched against the page's host and port, so an icon on
 	// the same hostname on another port is another service and does not get them
-	if sameHostScope(faviconHost, pageHost) && strings.EqualFold(faviconURL.Host, pageURL.Host) {
+	if sameHostScope(faviconHost, pageHost) && sameAuthority(faviconURL, pageURL) {
 		return
 	}
 	httpx.DeleteUnsafeHeader(faviconReq.Header, "Cookie")
@@ -3650,6 +3650,29 @@ func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, page
 	for _, strategy := range r.authProvider.LookupURLX(pageURL) {
 		strategy.RemoveOnRR(faviconReq)
 	}
+}
+
+// sameAuthority reports whether two URLs name the same host and port, counting
+// the scheme's default port as the port it stands for.
+func sameAuthority(a, b *urlutil.URL) bool {
+	return authorityWithPort(a) == authorityWithPort(b)
+}
+
+func authorityWithPort(u *urlutil.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // sameHostScope reports whether child is parent or one of its subdomains, the

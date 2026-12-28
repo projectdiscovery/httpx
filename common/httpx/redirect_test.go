@@ -1,6 +1,7 @@
 package httpx
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -457,12 +458,12 @@ func TestUnsafeRedirect_RawCredentialHeadersDropped(t *testing.T) {
 	}
 	h.SetCustomHeaders(req, headers)
 
-	next, _ := h.unsafeRedirectHeaders(req.Header, "a.example", nil, "http://b.example/next")
+	next, _ := h.unsafeRedirectHeaders(context.Background(), req.Header, "a.example", nil, "http://b.example/next")
 	require.False(t, HasHeader(next, "Cookie"), "raw Cookie line should be dropped: %v", next)
 	require.False(t, HasHeader(next, "Authorization"), "raw Authorization line should be dropped: %v", next)
 	require.True(t, HasHeader(next, "X-Keep"), "unrelated raw header should stay: %v", next)
 
-	same, _ := h.unsafeRedirectHeaders(req.Header, "a.example", nil, "http://a.example/next")
+	same, _ := h.unsafeRedirectHeaders(context.Background(), req.Header, "a.example", nil, "http://a.example/next")
 	require.True(t, HasHeader(same, "Cookie"))
 	require.True(t, HasHeader(same, "Authorization"))
 	require.True(t, HasHeader(same, "X-Keep"))
@@ -490,7 +491,7 @@ func TestUnsafeRedirect_CustomCookieRestoredAfterSecretRemoval(t *testing.T) {
 	require.NoError(t, err)
 	previous := []*url.URL{prevA.URL, prevB.URL}
 
-	next, _ := h.unsafeRedirectHeaders(headers, "a.example", previous, "http://a.example/three")
+	next, _ := h.unsafeRedirectHeaders(context.Background(), headers, "a.example", previous, "http://a.example/three")
 	require.Equal(t, []string{"session=custom"}, next.Values("Cookie"))
 
 	mockAuth.strategies["a.example"] = []authx.AuthStrategy{
@@ -498,7 +499,7 @@ func TestUnsafeRedirect_CustomCookieRestoredAfterSecretRemoval(t *testing.T) {
 			Cookies: []authx.Cookie{{Key: "session", Value: "from-secret"}},
 		}),
 	}
-	next, _ = h.unsafeRedirectHeaders(headers, "a.example", previous, "http://a.example/three")
+	next, _ = h.unsafeRedirectHeaders(context.Background(), headers, "a.example", previous, "http://a.example/three")
 	require.Equal(t, []string{"session=from-secret"}, next.Values("Cookie"))
 }
 
@@ -522,7 +523,7 @@ func TestUnsafeRedirect_RawCustomCookieRestoredAfterSecretRemoval(t *testing.T) 
 	prevA, err := urlutil.ParseURL("http://a.example/one", true)
 	require.NoError(t, err)
 
-	next, _ := h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
+	next, _ := h.unsafeRedirectHeaders(context.Background(), headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
 	require.Equal(t, []string{"session=custom"}, next.Values("Cookie"))
 
 	mockAuth.strategies["sub.a.example"] = []authx.AuthStrategy{
@@ -530,7 +531,7 @@ func TestUnsafeRedirect_RawCustomCookieRestoredAfterSecretRemoval(t *testing.T) 
 			Cookies: []authx.Cookie{{Key: "session", Value: "dest"}},
 		}),
 	}
-	next, _ = h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
+	next, _ = h.unsafeRedirectHeaders(context.Background(), headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
 	require.Equal(t, []string{"session=dest"}, next.Values("Cookie"))
 }
 
@@ -553,7 +554,7 @@ func TestUnsafeRedirect_DestinationCookieReplacesCustom(t *testing.T) {
 	prevA, err := urlutil.ParseURL("http://a.example/one", true)
 	require.NoError(t, err)
 
-	next, _ := h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
+	next, _ := h.unsafeRedirectHeaders(context.Background(), headers, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
 	require.Len(t, next.Values("Cookie"), 1, "cookie header: %v", next.Values("Cookie"))
 	cookies := (&http.Request{Header: next}).Cookies()
 	values := make(map[string][]string)
@@ -583,7 +584,7 @@ func TestUnsafeRedirect_CustomAuthorizationKeptOnReturn(t *testing.T) {
 	prevB, err := urlutil.ParseURL("http://b.example/two", true)
 	require.NoError(t, err)
 
-	next, _ := h.unsafeRedirectHeaders(headers, "a.example", []*url.URL{prevA.URL, prevB.URL}, "http://a.example/three")
+	next, _ := h.unsafeRedirectHeaders(context.Background(), headers, "a.example", []*url.URL{prevA.URL, prevB.URL}, "http://a.example/three")
 	require.Equal(t, []string{"Bearer custom"}, next.Values("Authorization"))
 }
 
@@ -612,7 +613,7 @@ func TestUnsafeRedirect_RawCredentialHeadersReplaced(t *testing.T) {
 	prevA, err := urlutil.ParseURL("http://a.example/one", true)
 	require.NoError(t, err)
 
-	next, _ := h.unsafeRedirectHeaders(req.Header, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
+	next, _ := h.unsafeRedirectHeaders(context.Background(), req.Header, "a.example", []*url.URL{prevA.URL}, "http://sub.a.example/two")
 	require.Equal(t, []string{"Bearer secret"}, next.Values("Authorization"))
 	require.Len(t, next.Values("Cookie"), 1, "cookie header: %v", next.Values("Cookie"))
 	cookies := (&http.Request{Header: next}).Cookies()

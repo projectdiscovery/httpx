@@ -1462,7 +1462,7 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		if currentParsed, parseErr := urlutil.ParseURL(currentURL, true); parseErr == nil {
 			previousURLs = append(previousURLs, currentParsed.URL)
 		}
-		hopHeaders, nextURL = h.unsafeRedirectHeaders(headers, initialHost, previousURLs, nextURL)
+		hopHeaders, nextURL = h.unsafeRedirectHeaders(req.Context(), headers, initialHost, previousURLs, nextURL)
 		currentURL = nextURL
 	}
 }
@@ -1470,7 +1470,7 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 // unsafeRedirectHeaders builds the headers for the next redirect hop and
 // returns the URL to request. Custom headers leave the initial host scope on a
 // redirect to another host, and secret-file strategies follow the next URL.
-func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, previousURLs []*url.URL, nextURL string) (http.Header, string) {
+func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, initialHost string, previousURLs []*url.URL, nextURL string) (http.Header, string) {
 	nextHeaders := headers.Clone()
 	if nextHeaders == nil {
 		nextHeaders = http.Header{}
@@ -1490,7 +1490,9 @@ func (h *HTTPX) unsafeRedirectHeaders(headers http.Header, initialHost string, p
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
-		redirectReq := &http.Request{URL: parsed.URL, Header: nextHeaders}
+		// the hop carries the request's context, so a marker set for it, such as
+		// WithoutCustomCookies, still applies
+		redirectReq := (&http.Request{URL: parsed.URL, Header: nextHeaders}).WithContext(ctx)
 		// The hop headers come from the original request, so only strategies
 		// that matched the initial URL can have left values in them. Removing
 		// later hops' strategies would delete custom headers they never set.
