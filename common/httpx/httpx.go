@@ -267,8 +267,9 @@ func New(options *Options) (*HTTPX, error) {
 		gologger.Warning().Msg("HTTP/3 is experimental and currently falls back to default TLS negotiation")
 	}
 	transport := &http.Transport{
-		DialContext:         recordDialedIP(httpx.Dialer.Dial),
-		MaxIdleConnsPerHost: -1,
+		DialContext:            recordDialedIP(httpx.Dialer.Dial),
+		MaxIdleConnsPerHost:    -1,
+		MaxResponseHeaderBytes: maxResponseHeaderBytes,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         tls.VersionTLS10,
@@ -353,7 +354,8 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts := *options
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
-		DialContext: httpx.Dialer.Dial,
+		DialContext:            httpx.Dialer.Dial,
+		MaxResponseHeaderBytes: maxResponseHeaderBytes,
 		// The client only probes a target once, an idle connection kept open
 		// for it would hold a file descriptor for the rest of the scan.
 		DisableKeepAlives: true,
@@ -823,6 +825,13 @@ func getChain(r *http.Response) ([]pdhttputil.ChainItem, error) {
 	}
 	return chain, nil
 }
+
+// maxResponseHeaderBytes bounds the response headers one hop may carry. A target
+// chooses how large they are, Go's own default allows ten megabytes per
+// response, and a redirect chain keeps every hop's headers alive: a chain of ten
+// hops could otherwise hold a hundred megabytes for a single host before
+// anything is printed.
+const maxResponseHeaderBytes = 1 << 20
 
 // maxPreallocSize bounds the buffer a response body reserves up front from the
 // length the server advertised: a server that advertises a huge body can still
