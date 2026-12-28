@@ -60,6 +60,7 @@ type pageRequests struct {
 	mu       sync.Mutex
 	limit    int
 	total    int
+	dropped  int
 	pending  map[proto.NetworkRequestID]*NetworkRequest
 	finished []NetworkRequest
 }
@@ -82,6 +83,9 @@ func (p *pageRequests) start(id proto.NetworkRequestID, req NetworkRequest) {
 	// is replaced, not added.
 	if p.limit > 0 && len(p.pending) >= p.limit {
 		if _, tracked := p.pending[id]; !tracked {
+			// Counted as dropped, not as kept: the warning in the runner is
+			// about what the cap took away, not about the page's traffic.
+			p.dropped++
 			return
 		}
 	}
@@ -128,18 +132,20 @@ func (p *pageRequests) fail(id proto.NetworkRequestID, errorType string) {
 
 func (p *pageRequests) keep(req NetworkRequest) {
 	if p.limit > 0 && len(p.finished) >= p.limit {
+		p.dropped++
 		return
 	}
 	p.finished = append(p.finished, req)
 }
 
-// snapshot returns the kept requests and how many the page made in total.
-func (p *pageRequests) snapshot() ([]NetworkRequest, int) {
+// snapshot returns the kept requests, how many the page made in total, and how
+// many the cap dropped.
+func (p *pageRequests) snapshot() ([]NetworkRequest, int, int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := make([]NetworkRequest, len(p.finished))
 	copy(out, p.finished)
-	return out, p.total
+	return out, p.total, p.dropped
 }
 
 // bodyLimited returns the serialized document cut at limit bytes. The cut
@@ -160,8 +166,9 @@ func bodyLimited(page *rod.Page, limit int) (string, error) {
 		return html.length > ` + strconv.Itoa(limit) + ` ? html.slice(0, ` + strconv.Itoa(limit) + `) : html;
 	})()`
 	// A document that is replaced between creating the world and evaluating in
-	// it invalidates the context. Recreate it once rather than lose the capture,
-	// and never fall back to the page's own realm, where the cut can be undone.
+	// it invalidates the context. The world is recreated until the page's context
+	// ends, and the cut never falls back to the page's own realm, where it can be
+	// undone.
 	var res *proto.RuntimeEvaluateResult
 	backoff := 5 * time.Millisecond
 	for {
@@ -395,7 +402,7 @@ func (b *Browser) SetNetworkPolicy(np *networkpolicy.NetworkPolicy, dialer *fast
 	b.dialer = dialer
 }
 
-func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle time.Duration, headers []string, fullPage bool, jsCodes []string, bodyLimit int) ([]byte, string, []NetworkRequest, int, error) {
+func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle time.Duration, headers []string, fullPage bool, jsCodes []string, bodyLimit int) ([]byte, string, []NetworkRequest, int, int, error) {
 	page, router, requests, err := b.setupPageAndNavigate(url, timeout, idle, headers, jsCodes)
 	if router != nil {
 		defer func() { _ = router.Stop() }()
@@ -405,26 +412,26 @@ func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle tim
 	}
 	// The total is read after the capture, so a request the page starts while
 	// the screenshot or the body is taken is counted too.
-	snapshot := func() ([]NetworkRequest, int) {
+	snapshot := func() ([]NetworkRequest, int, int) {
 		if requests == nil {
-			return nil, 0
+			return nil, 0, 0
 		}
 		return requests.snapshot()
 	}
 	if err != nil {
-		collected, total := snapshot()
-		return nil, "", collected, total, err
+		collected, total, dropped := snapshot()
+		return nil, "", collected, total, dropped, err
 	}
 
 	screenshot, body, err := b.takeScreenshotAndGetBody(page, fullPage, bodyLimit)
-	collected, total := snapshot()
+	collected, total, dropped := snapshot()
 	if err != nil {
 		// The screenshot is taken before the body is read, so it is kept even
 		// when reading the body failed.
-		return screenshot, "", collected, total, err
+		return screenshot, "", collected, total, dropped, err
 	}
 
-	return screenshot, body, collected, total, nil
+	return screenshot, body, collected, total, dropped, nil
 }
 
 // NavigateForRuntime loads url the same way a screenshot does, so the network

@@ -25,9 +25,10 @@ func TestPageRequestsCapsTheListAndReportsTheTotal(t *testing.T) {
 		requests.finish(id)
 	}
 
-	kept, total := requests.snapshot()
+	kept, total, dropped := requests.snapshot()
 	require.Len(t, kept, 3, "the kept list is capped")
 	require.Equal(t, 10, total, "the page made 10 requests and that is reported")
+	require.Equal(t, 7, dropped, "the 7 requests the cap did not keep are counted as dropped")
 	require.Empty(t, requests.pending, "finished requests leave the in-flight map")
 }
 
@@ -54,7 +55,7 @@ document.getElementById('x').textContent = 'A'.repeat(%d);
 	require.NoError(t, err)
 	defer browser.Close()
 
-	_, body, _, _, err := browser.ScreenshotWithBody(srv.URL+"/big", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
+	_, body, _, _, _, err := browser.ScreenshotWithBody(srv.URL+"/big", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(body), limit, "the body is cut at the limit")
 	require.True(t, strings.Contains(body, "AAAA"), "the body that comes back is the document")
@@ -88,7 +89,7 @@ for (let i = 0; i < 200; i++) { fetch('/r?' + i).catch(function(){}); }
 	require.NoError(t, err)
 	defer browser.Close()
 
-	_, _, requests, total, err := browser.ScreenshotWithBody(srv.URL+"/many", 45*time.Second, 2*time.Second, nil, false, nil, 0)
+	_, _, requests, total, _, err := browser.ScreenshotWithBody(srv.URL+"/many", 45*time.Second, 2*time.Second, nil, false, nil, 0)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(requests), 50, "the kept list is capped")
 	require.Greater(t, total, len(requests), "the count says how many the page made")
@@ -118,7 +119,7 @@ document.getElementById('x').textContent = 'A'.repeat(%d);
 	require.NoError(t, err)
 	defer browser.Close()
 
-	_, body, _, _, err := browser.ScreenshotWithBody(srv.URL+"/hostile", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
+	_, body, _, _, _, err := browser.ScreenshotWithBody(srv.URL+"/hostile", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(body), limit, "a page that overrides slice still gets cut at the limit")
 }
@@ -145,7 +146,7 @@ document.getElementById('x').textContent = '\u4e2d'.repeat(%d);
 	require.NoError(t, err)
 	defer browser.Close()
 
-	_, body, _, _, err := browser.ScreenshotWithBody(srv.URL+"/cjk", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
+	_, body, _, _, _, err := browser.ScreenshotWithBody(srv.URL+"/cjk", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
 	require.NoError(t, err)
 	require.NotEmpty(t, body, "the page text is returned")
 	require.Contains(t, body, "\u4e2d", "the body that comes back is the document")

@@ -57,7 +57,7 @@ func newScreenshotBrowser(t testing.TB, useLocal bool) *Browser {
 
 func captureSPA(t testing.TB, browser *Browser, url string) (screenshot []byte, body string) {
 	t.Helper()
-	screenshot, body, _, _, err := browser.ScreenshotWithBody(url, 15*time.Second, 200*time.Millisecond, nil, false, nil, 0)
+	screenshot, body, _, _, _, err := browser.ScreenshotWithBody(url, 15*time.Second, 200*time.Millisecond, nil, false, nil, 0)
 	if err != nil {
 		t.Fatalf("screenshot: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestScreenshotSPAConcurrentNoEarlyCapture(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			screenshot, body, _, _, err := browser.ScreenshotWithBody(srv.URL, 15*time.Second, 200*time.Millisecond, nil, false, nil, 0)
+			screenshot, body, _, _, _, err := browser.ScreenshotWithBody(srv.URL, 15*time.Second, 200*time.Millisecond, nil, false, nil, 0)
 			if err != nil {
 				errs <- err
 				return
@@ -150,7 +150,7 @@ func BenchmarkScreenshotSPA(b *testing.B) {
 }
 
 func benchCaptureSPA(browser *Browser, url string) error {
-	screenshot, body, _, _, err := browser.ScreenshotWithBody(url, 15*time.Second, 200*time.Millisecond, nil, false, nil, 0)
+	screenshot, body, _, _, _, err := browser.ScreenshotWithBody(url, 15*time.Second, 200*time.Millisecond, nil, false, nil, 0)
 	if err != nil {
 		return fmt.Errorf("screenshot: %w", err)
 	}
