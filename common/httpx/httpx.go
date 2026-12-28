@@ -1536,7 +1536,8 @@ func WithoutCustomCookies(req *retryablehttp.Request) {
 	if req == nil || req.Request == nil {
 		return
 	}
-	req.Request = req.Request.WithContext(context.WithValue(req.Request.Context(), withoutCustomCookiesKey{}, true))
+	httpReq := req.Request
+	req.Request = httpReq.WithContext(context.WithValue(httpReq.Context(), withoutCustomCookiesKey{}, true))
 }
 
 func hasNoCustomCookies(req *http.Request) bool {
