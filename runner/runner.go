@@ -2304,8 +2304,12 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 		domain = cspProbeTarget(domain)
 		if probed >= maxCSPProbesPerResponse {
 			// The rest of the policy is not probed, and that is worth a word:
-			// the response named more domains than -csp-probe will follow.
-			dropped++
+			// the response named more domains than -csp-probe will follow. A
+			// domain that was already probed is not one of them: the cap did
+			// not take it away.
+			if !r.seen(strings.TrimSpace(domain)) {
+				dropped++
+			}
 			continue
 		}
 		if r.testAndSet(domain) {
