@@ -23,8 +23,29 @@ type target struct {
 	Port int
 }
 
+// options customise how a fingerprint opens its connections.
+type options struct {
+	beforeDial func()
+}
+
+// Option customises a fingerprint.
+type Option func(*options)
+
+// WithBeforeDial runs fn before every connection the fingerprint opens,
+// including the pool's prefetches and the dials it retries after a failure. A
+// caller that has to account for each network attempt passes its admission
+// check here, so the whole fingerprint is admitted connection by connection
+// rather than once for the operation.
+func WithBeforeDial(fn func()) Option {
+	return func(o *options) {
+		if fn != nil {
+			o.beforeDial = fn
+		}
+	}
+}
+
 // fingerprint probes a single host/port
-func fingerprint(dialer *fastdialer.Dialer, t target, duration int) string {
+func fingerprint(dialer *fastdialer.Dialer, t target, duration int, beforeDial func()) string {
 	results := []string{}
 	addr := net.JoinHostPort(t.Host, fmt.Sprintf("%d", t.Port))
 	timeout := time.Duration(duration) * time.Second
@@ -37,6 +58,7 @@ func fingerprint(dialer *fastdialer.Dialer, t target, duration int) string {
 		return ""
 	}
 	pool.FastDialer = dialer
+	pool.BeforeDial = beforeDial
 
 	defer pool.Close() //nolint
 	go pool.Run()      //nolint
@@ -68,7 +90,11 @@ func fingerprint(dialer *fastdialer.Dialer, t target, duration int) string {
 	return jarm.RawHashToFuzzyHash(strings.Join(results, ","))
 }
 
-func Jarm(dialer *fastdialer.Dialer, host string, duration int) string {
+func Jarm(dialer *fastdialer.Dialer, host string, duration int, opts ...Option) string {
+	config := &options{}
+	for _, opt := range opts {
+		opt(config)
+	}
 	t := target{}
 	if u, err := url.Parse(host); err == nil {
 		if u.Scheme == "http" {
@@ -84,5 +110,5 @@ func Jarm(dialer *fastdialer.Dialer, host string, duration int) string {
 	if t.Port == 0 {
 		t.Port = defaultPort
 	}
-	return fingerprint(dialer, t, duration)
+	return fingerprint(dialer, t, duration, config.beforeDial)
 }

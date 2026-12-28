@@ -3180,10 +3180,9 @@ retry:
 	}
 	jarmhash := ""
 	if r.options.Jarm {
-		// jarm opens its own connections to the target, so it takes a slot like
-		// any other request
-		r.takeProbeSlot()
-		jarmhash = jarm.Jarm(r.hp.Dialer, fullURL, r.options.Timeout)
+		// jarm opens a connection per probe, so each connection takes a slot
+		// rather than the fingerprint taking one for all of them
+		jarmhash = jarm.Jarm(r.hp.Dialer, fullURL, r.options.Timeout, jarm.WithBeforeDial(r.takeProbeSlot))
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
 			builder.WriteString(aurora.Magenta(jarmhash).String())
