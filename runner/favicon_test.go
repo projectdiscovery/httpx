@@ -231,3 +231,51 @@ func TestFilterFaviconComparesWholeHash(t *testing.T) {
 
 	require.Empty(t, run(hash), "-ffc %s must filter favicon %s", hash, hash)
 }
+
+func TestFaviconFiltersComputeHashWithoutFaviconFlag(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><title>icon</title></head><body>icon</body></html>`))
+		case "/favicon.ico":
+			w.Header().Set("Content-Type", "image/x-icon")
+			_, _ = w.Write(testFaviconGIF)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer srv.Close()
+
+	mmh3, _, err := stringz.FaviconHash(testFaviconGIF)
+	require.NoError(t, err)
+	hash := fmt.Sprintf("%d", mmh3)
+
+	run := func(filter, match []string) []Result {
+		var results []Result
+		options := &Options{
+			Threads:                   1,
+			RateLimit:                 10,
+			Retries:                   0,
+			Timeout:                   5,
+			Methods:                   http.MethodGet,
+			Delay:                     -1,
+			MaxResponseBodySizeToRead: 1 << 20,
+			MaxResponseBodySizeToSave: 1 << 20,
+			OutputFilterFavicon:       filter,
+			OutputMatchFavicon:        match,
+			OnResult:                  func(result Result) { results = append(results, result) },
+			InputTargetHost:           []string{srv.URL},
+		}
+		r, err := New(options)
+		require.NoError(t, err)
+		defer r.Close()
+		r.RunEnumeration()
+		return results
+	}
+
+	require.Empty(t, run([]string{hash}, nil))
+	matched := run(nil, []string{hash})
+	require.Len(t, matched, 1)
+	require.Equal(t, hash, matched[0].FavIconMMH3)
+}

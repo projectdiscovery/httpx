@@ -3087,18 +3087,20 @@ retry:
 
 	var faviconMMH3, faviconMD5, faviconPath, faviconURL string
 	var faviconData []byte
-	if scanopts.Favicon {
+	if scanopts.Favicon || len(r.options.OutputMatchFavicon) > 0 || len(r.options.OutputFilterFavicon) > 0 {
 		var err error
 		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, rawFinalURL, true)
 		faviconURL = stripQueryAuth(faviconURL, chainQueryAuth)
 		if err == nil {
-			builder.WriteString(" [")
-			if !scanopts.OutputWithNoColor {
-				builder.WriteString(aurora.Magenta(faviconMMH3).String())
-			} else {
-				builder.WriteString(faviconMMH3)
+			if scanopts.Favicon {
+				builder.WriteString(" [")
+				if !scanopts.OutputWithNoColor {
+					builder.WriteString(aurora.Magenta(faviconMMH3).String())
+				} else {
+					builder.WriteString(faviconMMH3)
+				}
+				builder.WriteRune(']')
 			}
-			builder.WriteRune(']')
 		} else {
 			gologger.Warning().Msgf("could not calculate favicon hash for path %v : %s", faviconPath, err)
 		}
