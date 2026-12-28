@@ -19,6 +19,7 @@ import (
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/networkpolicy"
 	"github.com/projectdiscovery/rod"
+	"github.com/projectdiscovery/rod/lib/cdp"
 	"github.com/projectdiscovery/rod/lib/launcher"
 	"github.com/projectdiscovery/rod/lib/launcher/flags"
 	"github.com/projectdiscovery/rod/lib/proto"
@@ -162,7 +163,8 @@ func bodyLimited(page *rod.Page, limit int) (string, error) {
 	// it invalidates the context. Recreate it once rather than lose the capture,
 	// and never fall back to the page's own realm, where the cut can be undone.
 	var res *proto.RuntimeEvaluateResult
-	for attempt := 0; ; attempt++ {
+	backoff := 5 * time.Millisecond
+	for {
 		world, err := proto.PageCreateIsolatedWorld{
 			FrameID:   page.FrameID,
 			WorldName: "httpx-body",
@@ -178,8 +180,18 @@ func bodyLimited(page *rod.Page, limit int) (string, error) {
 		if err == nil {
 			break
 		}
-		if attempt > 0 {
+		// A document that replaced the world is worth another try for as long as
+		// the page is alive; any other failure is reported as it came.
+		if !errors.Is(err, cdp.ErrCtxNotFound) {
 			return "", err
+		}
+		select {
+		case <-page.GetContext().Done():
+			return "", err
+		case <-time.After(backoff):
+		}
+		if backoff < 200*time.Millisecond {
+			backoff *= 2
 		}
 	}
 	if res.ExceptionDetails != nil {
@@ -407,7 +419,9 @@ func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle tim
 	screenshot, body, err := b.takeScreenshotAndGetBody(page, fullPage, bodyLimit)
 	collected, total := snapshot()
 	if err != nil {
-		return nil, "", collected, total, err
+		// The screenshot is taken before the body is read, so it is kept even
+		// when reading the body failed.
+		return screenshot, "", collected, total, err
 	}
 
 	return screenshot, body, collected, total, nil

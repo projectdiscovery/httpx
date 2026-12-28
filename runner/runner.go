@@ -3279,7 +3279,10 @@ retry:
 		)
 		if err != nil {
 			gologger.Warning().Msgf("Could not take screenshot '%s': %s", fullURL, err)
-		} else {
+		}
+		// The screenshot is taken before the body is read, so it is kept even
+		// when reading the body failed and the error was reported above.
+		if len(screenshotBytes) > 0 {
 			if linkRequestTotal > len(linkRequest) {
 				gologger.Warning().Msgf("%s: the page made %d requests, kept the first %d", fullURL, linkRequestTotal, len(linkRequest))
 			}
@@ -3291,7 +3294,7 @@ retry:
 			// As we now have headless body, we can also use it for detecting
 			// more technologies in the response. This is a quick trick to get
 			// more detected technologies.
-			if techDetectRequired(r.options) {
+			if techDetectRequired(r.options) && len(headlessBody) > 0 {
 				moreMatches := r.wappalyzer.FingerprintWithInfo(resp.Headers, []byte(headlessBody))
 				for match, data := range moreMatches {
 					technologies = append(technologies, match)
