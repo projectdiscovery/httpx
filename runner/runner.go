@@ -3169,12 +3169,18 @@ retry:
 	jarmhash := ""
 	if r.options.Jarm {
 		// jarm opens its own connections, so it takes the same route as the
-		// request: through the proxy when one applies to this URL
-		jarmDialer := r.hp.Dialer
-		if probeDialer, err := r.hp.ProbeDialer(fullURL); err == nil && probeDialer != nil {
-			jarmDialer = probeDialer
+		// request: through the proxy when one applies to this URL. A proxy that
+		// cannot be built is not a reason to connect directly, since the
+		// handshakes would then leave from this machine, so the fingerprint is
+		// skipped instead.
+		jarmDialer, err := r.hp.ProbeDialer(fullURL)
+		if err != nil {
+			gologger.Debug().Msgf("jarm skipped for %s: could not build the probe dialer: %s\n", fullURL, err)
+			jarmDialer = nil
 		}
-		jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout)
+		if jarmDialer != nil {
+			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout)
+		}
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
 			builder.WriteString(aurora.Magenta(jarmhash).String())
