@@ -3175,7 +3175,9 @@ retry:
 		// skipped instead.
 		jarmDialer, err := r.hp.ProbeDialer(fullURL)
 		if err != nil {
-			gologger.Debug().Msgf("jarm skipped for %s: could not build the probe dialer: %s\n", fullURL, err)
+			// the error is not printed: a proxy url that does not parse is
+			// quoted in it, with its password
+			gologger.Debug().Msgf("jarm skipped for %s: could not build the probe dialer\n", fullURL)
 			jarmDialer = nil
 		}
 		if jarmDialer != nil {
