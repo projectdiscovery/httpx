@@ -55,6 +55,23 @@ func TestCSPProbeProbesCSPDomainsOfEveryTarget(t *testing.T) {
 	}
 }
 
+// An ipv6 CSP host is probed in brackets, as a bare one is no valid target.
+func TestCSPProbeTargetBracketsIPv6(t *testing.T) {
+	r := &Runner{options: &Options{}}
+	for domain, want := range map[string]string{
+		"2001:db8::1":       "[2001:db8::1]",
+		"::1":               "[::1]",
+		"::ffff:192.0.2.10": "[::ffff:192.0.2.10]",
+		"192.0.2.10":        "192.0.2.10",
+		"api.example.com":   "api.example.com",
+	} {
+		target := cspProbeTarget(domain)
+		require.Equal(t, want, target)
+		_, err := r.parseURL(target)
+		require.NoError(t, err, target)
+	}
+}
+
 // -csp-probe probes the CSP domains with -ports too, as -tls-probe does.
 func TestCSPProbeProbesCSPDomainsWithCustomPorts(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

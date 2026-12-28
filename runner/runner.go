@@ -2294,10 +2294,20 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 		if r.IsInterrupted() {
 			return
 		}
+		domain = cspProbeTarget(domain)
 		if r.testAndSet(domain) {
 			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
 	}
+}
+
+// cspProbeTarget brackets an ipv6 CSP host, which does not parse as a target
+// without brackets.
+func cspProbeTarget(domain string) string {
+	if strings.Contains(domain, ":") && net.ParseIP(domain) != nil {
+		return "[" + domain + "]"
+	}
+	return domain
 }
 
 // inline runs work in the goroutine of the caller.

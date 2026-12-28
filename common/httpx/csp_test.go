@@ -1,8 +1,12 @@
 package httpx
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -141,6 +145,26 @@ func TestCSPGrabWildcardPortAndPath(t *testing.T) {
 			domains: []string{"example.com"},
 			fqdns:   []string{"192.0.2.10", "api.example.com"},
 		},
+		{
+			name:   "ipv6_url_with_port_and_path",
+			policy: "connect-src https://[2001:db8::1]:8443/api",
+			fqdns:  []string{"2001:db8::1"},
+		},
+		{
+			name:   "ipv6_wildcard_port",
+			policy: "connect-src https://[2001:db8::1]:*/api",
+			fqdns:  []string{"2001:db8::1"},
+		},
+		{
+			name:   "ipv6_bare_and_with_port",
+			policy: "connect-src [2001:db8::2] [::1]:8080",
+			fqdns:  []string{"2001:db8::2", "::1"},
+		},
+		{
+			name:   "ipv6_ipv4_mapped",
+			policy: "connect-src http://[::ffff:192.0.2.10]:8080/api",
+			fqdns:  []string{"::ffff:192.0.2.10"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -160,4 +184,39 @@ func TestCSPGrabWildcardPortAndPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCSPGrabIPv6LocalServer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Security-Policy", "connect-src https://[2001:db8::1]:8443/api https://api.example.com")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.ExtractCSP = true
+	options.Timeout = 2 * time.Second
+	options.RetryMax = 0
+
+	ht, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(ht.Dialer.Close)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp.CSPData)
+	require.ElementsMatch(t, []string{"example.com"}, resp.CSPData.Domains)
+	require.ElementsMatch(t, []string{"2001:db8::1", "api.example.com"}, resp.CSPData.Fqdns)
+}
+
+func TestCSPGrabIgnoresInvalidBracketedHost(t *testing.T) {
+	response := &Response{
+		Headers: map[string][]string{
+			"Content-Security-Policy": {"connect-src https://[example.com] [not-an-ip]"},
+		},
+	}
+	require.Nil(t, (&HTTPX{}).CSPGrab(response))
 }
