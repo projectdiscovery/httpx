@@ -529,7 +529,10 @@ func New(options *Options) (*Runner, error) {
 	scanopts.ExcludeCDN = runner.excludeCdn
 	scanopts.HostMaxErrors = options.HostMaxErrors
 	scanopts.ProbeAllIPS = options.ProbeAllIPS
-	scanopts.Favicon = options.Favicon
+	// -ffc and -mfc compare against the favicon hash, so they need it computed
+	// even when -favicon was not given: without it -mfc matched nothing and the
+	// scan printed nothing, and -ffc filtered nothing.
+	scanopts.Favicon = options.Favicon || len(options.OutputMatchFavicon) > 0 || len(options.OutputFilterFavicon) > 0
 	scanopts.LeaveDefaultPorts = options.LeaveDefaultPorts
 	scanopts.OutputLinesCount = options.OutputLinesCount
 	scanopts.OutputWordsCount = options.OutputWordsCount
@@ -2309,10 +2312,20 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 		if r.IsInterrupted() {
 			return
 		}
+		domain = cspProbeTarget(domain)
 		if r.testAndSet(domain) {
 			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
 	}
+}
+
+// cspProbeTarget brackets an ipv6 CSP host, which does not parse as a target
+// without brackets.
+func cspProbeTarget(domain string) string {
+	if strings.Contains(domain, ":") && net.ParseIP(domain) != nil {
+		return "[" + domain + "]"
+	}
+	return domain
 }
 
 // inline runs work in the goroutine of the caller.
@@ -3104,13 +3117,17 @@ retry:
 		faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, err = r.HandleFaviconHash(hp, req, resp.Data, rawFinalURL, true)
 		faviconURL = stripQueryAuth(faviconURL, chainQueryAuth)
 		if err == nil {
-			builder.WriteString(" [")
-			if !scanopts.OutputWithNoColor {
-				builder.WriteString(aurora.Magenta(faviconMMH3).String())
-			} else {
-				builder.WriteString(faviconMMH3)
+			// -mfc and -ffc compute the hash to filter on it, but only -favicon
+			// asks for it in the output
+			if r.options.Favicon {
+				builder.WriteString(" [")
+				if !scanopts.OutputWithNoColor {
+					builder.WriteString(aurora.Magenta(faviconMMH3).String())
+				} else {
+					builder.WriteString(faviconMMH3)
+				}
+				builder.WriteRune(']')
 			}
-			builder.WriteRune(']')
 		} else {
 			gologger.Warning().Msgf("could not calculate favicon hash for path %v : %s", faviconPath, err)
 		}
@@ -3180,9 +3197,23 @@ retry:
 	}
 	jarmhash := ""
 	if r.options.Jarm {
-		// jarm opens a connection per probe, so each connection takes a slot
-		// rather than the fingerprint taking one for all of them
-		jarmhash = jarm.Jarm(r.hp.Dialer, fullURL, r.options.Timeout, jarm.WithBeforeDial(r.takeProbeSlot))
+		// jarm opens its own connections, so it takes the same route as the
+		// request: through the proxy when one applies to this URL. A proxy that
+		// cannot be built is not a reason to connect directly, since the
+		// handshakes would then leave from this machine, so the fingerprint is
+		// skipped instead.
+		jarmDialer, err := r.hp.ProbeDialer(fullURL)
+		if err != nil {
+			// the error is not printed: a proxy url that does not parse is
+			// quoted in it, with its password
+			gologger.Debug().Msgf("jarm skipped for %s: could not build the probe dialer\n", fullURL)
+			jarmDialer = nil
+		}
+		if jarmDialer != nil {
+			// jarm opens a connection per probe, so each connection takes a slot
+			// rather than the fingerprint taking one for all of them
+			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout, jarm.WithBeforeDial(r.takeProbeSlot))
+		}
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
 			builder.WriteString(aurora.Magenta(jarmhash).String())
@@ -3511,14 +3542,12 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		}
 	}
 
-	// Clone original request (reuse headers/cookies and the pinned ip)
-	clone := req.Clone(httpx.PinnedContext(req.Request))
 	// net/http sets Host to the URL host; any other value was set by the user
 	// (-H "Host: ..." or a vhost,ip input) and selects the virtual host the
 	// target serves. It has to be kept for an icon on the hostname the request
 	// was sent to. An icon elsewhere, such as the target of a redirect or a
 	// CDN, is requested by its own host.
-	explicitHost := clone.Host
+	explicitHost := req.Host
 	if explicitHost == req.URL.Host {
 		explicitHost = ""
 	}
@@ -3571,11 +3600,17 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 			continue
 		}
 
+		// each attempt gets its own clone of the page request, so what one
+		// attempt dropped for its host cannot follow the next one
+		clone := req.Clone(httpx.PinnedContext(req.Request))
 		clone.SetURL(resolvedURL)
 		// The icon of a redirect target or a CDN is fetched by its own host; a
 		// Host header set by -H or a vhost,ip input still selects the virtual
 		// host of the hostname the request was sent to.
 		clone.Host = faviconRequestHost(explicitHost, requestHostname, resolvedURL)
+		// An icon on another host is another origin, so it does not carry the
+		// page's credentials.
+		r.scopeFaviconCredentials(clone, req.URL, resolvedURL)
 		// the icon is a request of its own, so it takes its own slot
 		r.takeProbeSlot()
 		respFav, err := hp.Do(clone, httpx.UnsafeOptions{})
@@ -3589,10 +3624,14 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 				if err2 != nil {
 					continue
 				}
-				clone.SetURL(rootResolvedURL)
+				rootClone := req.Clone(httpx.PinnedContext(req.Request))
+				rootClone.SetURL(rootResolvedURL)
+				rootClone.Host = faviconRequestHost(explicitHost, requestHostname, rootResolvedURL)
+				r.scopeFaviconCredentials(rootClone, req.URL, rootResolvedURL)
 				r.takeProbeSlot()
-				if respFav2, err3 := hp.Do(clone, httpx.UnsafeOptions{}); err3 == nil && len(respFav2.Data) > 0 {
+				if respFav2, err3 := hp.Do(rootClone, httpx.UnsafeOptions{}); err3 == nil && len(respFav2.Data) > 0 {
 					respFav = respFav2
+					clone = rootClone
 				} else {
 					continue
 				}
@@ -3616,6 +3655,79 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 	}
 
 	return faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, nil
+}
+
+// scopeFaviconCredentials applies to a favicon fetch the same scope rule the
+// redirect hook applies to a hop. The clone carries the credentials the page's
+// request was sent with, so an icon served from another host would take them to
+// a host they are not scoped to: a cookie or an authorization header set with
+// -H is dropped in both the canonical and the raw unsafe-mode form, and so are
+// the secrets the secret file applied for the page's URL. Nothing is added for
+// the icon's host: its own secrets would land in the URL and in the debug line
+// that the caller redacts with the page's list, and an icon that needs them is
+// not worth that. An icon on the page's own host keeps everything, as before.
+func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, pageURL, faviconURL *urlutil.URL) {
+	if faviconReq == nil || pageURL == nil || faviconURL == nil {
+		return
+	}
+	pageHost := pageURL.Hostname()
+	faviconHost := faviconURL.Hostname()
+	if pageHost == "" || faviconHost == "" {
+		return
+	}
+	// the secrets were matched against the page's host and port, so an icon on
+	// the same hostname on another port is another service and does not get them
+	if sameHostScope(faviconHost, pageHost) && sameAuthority(faviconURL, pageURL) {
+		return
+	}
+	httpx.DeleteUnsafeHeader(faviconReq.Header, "Cookie")
+	httpx.DeleteUnsafeHeader(faviconReq.Header, "Authorization")
+	// a redirect that stays on the icon's host would otherwise have the page's
+	// -H cookies re-applied, since the icon's host is the initial host there
+	httpx.WithoutCustomCookies(faviconReq)
+	if r.authProvider == nil {
+		return
+	}
+	for _, strategy := range r.authProvider.LookupURLX(pageURL) {
+		strategy.RemoveOnRR(faviconReq)
+	}
+}
+
+// sameAuthority reports whether two URLs name the same host and port, counting
+// the scheme's default port as the port it stands for.
+func sameAuthority(a, b *urlutil.URL) bool {
+	return authorityWithPort(a) == authorityWithPort(b)
+}
+
+func authorityWithPort(u *urlutil.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// sameHostScope reports whether child is parent or one of its subdomains, the
+// scope a -H cookie and a secret-file entry are kept within.
+func sameHostScope(child, parent string) bool {
+	child = strings.ToLower(strings.TrimSpace(child))
+	parent = strings.ToLower(strings.TrimSpace(parent))
+	if child == "" || parent == "" {
+		return false
+	}
+	if child == parent {
+		return true
+	}
+	return strings.HasSuffix(child, "."+parent)
 }
 
 // faviconRequestHost returns the Host header of a favicon request. A Host
