@@ -301,7 +301,9 @@ func checkUploadRedirect(req *http.Request, via []*http.Request) error {
 
 // staysOnUploadHost reports whether a redirect hop from prev to next keeps
 // to the upload host of origin or a subdomain of it, without going from
-// https to plain http.
+// https to plain http. Hosts are compared by name only, as net/http does for
+// its own sensitive headers and as the same check in subfinder, uncover and
+// asnmap does: a redirect to another port on the upload host keeps the key.
 func staysOnUploadHost(origin, prev, next *url.URL) bool {
 	if (origin.Scheme == "https" || prev.Scheme == "https") && next.Scheme != "https" {
 		return false
