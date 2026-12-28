@@ -24,6 +24,31 @@ func TestSkipCDNPort(t *testing.T) {
 	require.False(t, r.skipCDNPort("example.com", "93.184.216.34", "8443"), "non-cdn target is never skipped")
 }
 
+// A target without a port is probed on 443 or 80, so -e cdn must not skip it.
+func TestSkipKeepsCDNTargetWithoutPort(t *testing.T) {
+	hp, err := httpx.New(&httpx.DefaultOptions)
+	require.NoError(t, err)
+
+	r := &Runner{hp: hp, options: &Options{}}
+	r.scanopts.ExcludeCDN = true
+	hp.NetworkPolicy, err = r.createNetworkpolicyInstance(r.options)
+	require.NoError(t, err)
+
+	// 1.1.1.1 is a Cloudflare (CDN) address, checked offline
+	for target, wantSkip := range map[string]bool{
+		"one.one.one.one":              false,
+		"https://one.one.one.one/dns":  false,
+		"http://one.one.one.one":       false,
+		"https://one.one.one.one:443":  false,
+		"https://one.one.one.one:8443": true,
+	} {
+		URL, err := r.parseURL(target)
+		require.NoError(t, err)
+		skipped, _ := r.skip(URL, httpx.Target{Host: target, CustomIP: "1.1.1.1"}, target)
+		require.Equal(t, wantSkip, skipped, target)
+	}
+}
+
 // A host with only AAAA records must still be checked against the CDN ranges.
 func TestSkipCDNPortIPv6OnlyHost(t *testing.T) {
 	ip := firstDNSIP(nil, []string{"2606:4700:4700::1111"})
