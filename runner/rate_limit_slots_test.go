@@ -248,7 +248,7 @@ func TestPipelineProbeTakesASlotPerRequest(t *testing.T) {
 	}
 	sent := int(srv.requests.Load())
 	require.Greater(t, sent, 1, "the pipeline probe wrote more than one request")
-	require.GreaterOrEqual(t, limiter.count(), sent, "every request the probe wrote took a slot")
+	require.GreaterOrEqual(t, limiter.count(), sent+1, "the probe's connection and every request it wrote took a slot")
 }
 
 // The virtual-host probe sends the target request and a random-host request.

@@ -96,6 +96,10 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 	if h.Options != nil && h.Options.Timeout > 0 {
 		timeout = h.Options.Timeout
 	}
+	// the connection is a network attempt of its own, before any request is sent
+	if config.beforeSend != nil {
+		config.beforeSend()
+	}
 	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout)
 	if err != nil {
 		return false
