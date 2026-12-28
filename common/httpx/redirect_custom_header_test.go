@@ -134,3 +134,70 @@ func TestCustomHeaderStripKeepsTheDestinationSecret(t *testing.T) {
 			"the destination's own credential was removed with the target's (unsafe=%v)", unsafeMode)
 	}
 }
+
+// redirectWithHeaders serves a redirect to a destination host and returns what
+// the destination received, for the header shapes that need their own input.
+// Go keeps the Host line out of the header map, so the request host is returned
+// with it.
+func redirectWithHeaders(t *testing.T, location func(destinationURL string) string, headers map[string][]string, unsafeMode bool) func() (http.Header, string) {
+	t.Helper()
+
+	var seen http.Header
+	var seenHost string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		seenHost = r.Host
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(destination.Close)
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", location(destination.URL))
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	options := DefaultOptions
+	options.FollowRedirects = true
+	options.MaxRedirects = 5
+	options.Unsafe = unsafeMode
+	options.CustomHeaders = headers
+	h, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	req, err := h.NewRequest(http.MethodGet, origin.URL)
+	require.NoError(t, err)
+	h.SetCustomHeaders(req, h.CustomHeaders)
+	_, err = h.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	return func() (http.Header, string) { return seen, seenHost }
+}
+
+func crossHostLocation(destinationURL string) string {
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(destinationURL, "http://"))
+	if err != nil {
+		return destinationURL
+	}
+	return "http://" + net.JoinHostPort("localhost", port)
+}
+
+// Content-Encoding describes the body a hop replays, so the raw path keeps it:
+// without it the destination cannot decode a body the target's request carried.
+func TestCustomHeaderStripKeepsContentEncodingUnsafe(t *testing.T) {
+	seen := redirectWithHeaders(t, crossHostLocation,
+		map[string][]string{"X-Api-Key": {"SECRET-API-KEY"}, "Content-Encoding": {"gzip"}}, true)
+	headers, _ := seen()
+	require.Equal(t, "gzip", headers.Get("Content-Encoding"), "the body encoding is kept")
+	require.Empty(t, headers.Get("X-Api-Key"), "the credential is not sent on")
+}
+
+// A Host supplied with -H names the target, so the destination is asked for its
+// own host rather than the target's: rawhttp writes no Host line of its own in
+// this run.
+func TestCustomHostDoesNotFollowACrossHostRedirectUnsafe(t *testing.T) {
+	seen := redirectWithHeaders(t, crossHostLocation, map[string][]string{"Host": {"origin.example"}}, true)
+	_, host := seen()
+	require.NotEqual(t, "origin.example", host, "the target's Host reached another host")
+	require.NotEmpty(t, host, "the hop carries a Host line for the destination")
+}
