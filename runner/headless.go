@@ -187,9 +187,10 @@ func bodyLimited(page *rod.Page, limit int) (string, error) {
 		if err == nil {
 			break
 		}
-		// A document that replaced the world is worth another try for as long as
+		// A document that replaced the world, or a navigation that destroyed it
+		// while the evaluation was in flight, is worth another try for as long as
 		// the page is alive; any other failure is reported as it came.
-		if !errors.Is(err, cdp.ErrCtxNotFound) {
+		if !errors.Is(err, cdp.ErrCtxNotFound) && !errors.Is(err, cdp.ErrCtxDestroyed) {
 			return "", err
 		}
 		select {
