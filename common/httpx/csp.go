@@ -104,7 +104,7 @@ func parsePotentialDomains(fqdns, domains map[string]struct{}, data string) {
 }
 
 func isPotentialDomain(s string) bool {
-	return strings.Contains(s, ".") || strings.HasPrefix(s, "http")
+	return strings.Contains(s, ".") || strings.HasPrefix(s, "http") || strings.Contains(s, "[")
 }
 
 func extractDomain(str string) string {
@@ -137,10 +137,16 @@ func removeWildcards(domain string) string {
 	if _, hostport, ok := strings.Cut(domain, "@"); ok {
 		domain = hostport
 	}
-	if !strings.HasPrefix(domain, "[") {
-		if host, _, ok := strings.Cut(domain, ":"); ok {
-			domain = host
+	if strings.HasPrefix(domain, "[") {
+		if end := strings.Index(domain, "]"); end >= 0 {
+			if inner := domain[1:end]; net.ParseIP(inner) != nil {
+				return "[" + inner + "]"
+			}
 		}
+		return ""
+	}
+	if host, _, ok := strings.Cut(domain, ":"); ok {
+		domain = host
 	}
 	parts := []string{}
 	for _, part := range strings.Split(domain, ".") {
@@ -151,7 +157,7 @@ func removeWildcards(domain string) string {
 	return strings.Join(parts, ".")
 }
 
-var urlInvalidCharRegex = regexp.MustCompile(`[^\w-./:~]`)
+var urlInvalidCharRegex = regexp.MustCompile(`[^\w-./:~\[\]]`)
 
 func sanitizeURL(u string) string {
 	// Replace invalid characters with percent-encoded equivalents
