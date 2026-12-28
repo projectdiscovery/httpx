@@ -82,7 +82,6 @@ import (
 	wappalyzer "github.com/projectdiscovery/wappalyzergo"
 )
 
-// Runner is a client for running the enumeration process.
 // probeLimiter is what a scan takes a slot from before it sends anything, the
 // main request and every probe alike. It is an interface so a test can count the
 // slots a scan takes without waiting for them.
@@ -101,6 +100,7 @@ func (r *Runner) takeProbeSlot() {
 	}
 }
 
+// Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
 	// hostErrorsMux guards the read-modify-write of the counts of HostErrorsCache

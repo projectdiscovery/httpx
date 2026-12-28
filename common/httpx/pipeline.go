@@ -84,18 +84,21 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ..
 	// with a short idle timeout can close it between two writes. One reconnect
 	// keeps that from being read as a server that cannot pipeline; the replayed
 	// requests take their slots like any other request.
-	supported, err := h.pipelineAttempt(protocol, method, host, port, config)
-	if err == nil {
+	supported, connected, err := h.pipelineAttempt(protocol, method, host, port, config)
+	// A dial that never connected sent nothing, so a second attempt would only
+	// repeat the same failure with its own slots and its own timeout.
+	if err == nil || !connected {
 		return supported
 	}
-	supported, _ = h.pipelineAttempt(protocol, method, host, port, config)
+	supported, _, _ = h.pipelineAttempt(protocol, method, host, port, config)
 	return supported
 }
 
 // pipelineAttempt sends the pipelined requests over one connection. A
 // transport failure is returned as an error, so the caller can tell a
-// connection that died from a server that answered without pipelining.
-func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config *pipelineOptions) (bool, error) {
+// connection that died from a server that answered without pipelining, and
+// connected reports whether the attempt got a connection at all.
+func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config *pipelineOptions) (bool, bool, error) {
 	protocol = strings.ToLower(protocol)
 	addr := host
 	if port == 0 {
@@ -118,7 +121,7 @@ func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config 
 	}
 	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout, config.beforeSend)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer func() { _ = conn.Close() }()
 	requestTarget := "/"
@@ -140,10 +143,10 @@ func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config 
 		}
 		// the deadline covers this write, not the wait for its slot
 		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-			return false, err
+			return false, true, err
 		}
 		if _, err = conn.Write([]byte(dummyReq)); err != nil {
-			return false, err
+			return false, true, err
 		}
 	}
 	gotReplies := 0
@@ -161,7 +164,7 @@ func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config 
 			break
 		}
 		if err := conn.SetReadDeadline(readBy); err != nil {
-			return false, err
+			return false, true, err
 		}
 		n, err := conn.Read(reply)
 		// Only the bytes of this read are new, the rest of the buffer is stale.
@@ -173,7 +176,7 @@ func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config 
 	}
 
 	// expect at least 2 replies
-	return gotReplies >= pipelineMinReplies, nil
+	return gotReplies >= pipelineMinReplies, true, nil
 }
 
 // pipelineDialInfo records how the pipeline probe reached the target through
