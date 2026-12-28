@@ -2278,29 +2278,39 @@ func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, 
 	}
 }
 
-// probeCSPDomains probes the domains of the CSP of result, for -csp-probe.
-// scanopts is shared by every target, so only the copy given to the probes
-// turns -csp-probe off, which stops them from probing their own CSP domains.
-// The copy is a plain struct copy: ScanOptions.Clone leaves out some fields,
-// such as ExcludeCDN and ProbeAllIPS, which the probes still need.
 // maxCSPProbesPerResponse bounds the probes a single response's CSP can
 // trigger. The policy is target-controlled, so a hostile page must not choose
 // how much work -csp-probe does.
 const maxCSPProbesPerResponse = 100
 
+// probeCSPDomains probes the domains of the CSP of result, for -csp-probe.
+// scanopts is shared by every target, so only the copy given to the probes
+// turns -csp-probe off, which stops them from probing their own CSP domains.
+// The copy is a plain struct copy: ScanOptions.Clone leaves out some fields,
+// such as ExcludeCDN and ProbeAllIPS, which the probes still need.
 func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string, scanopts *ScanOptions, output chan Result) {
 	probeopts := *scanopts
 	probeopts.CSPProbe = false
 	domains := append(slices.Clone(result.CSPData.Domains), result.CSPData.Fqdns...)
 	probed := 0
+	dropped := 0
 	for _, domain := range domains {
-		if r.IsInterrupted() || probed >= maxCSPProbesPerResponse {
+		if r.IsInterrupted() {
 			return
+		}
+		if probed >= maxCSPProbesPerResponse {
+			// The rest of the policy is not probed, and that is worth a word:
+			// the response named more domains than -csp-probe will follow.
+			dropped++
+			continue
 		}
 		if r.testAndSet(domain) {
 			probed++
 			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
+	}
+	if dropped > 0 {
+		gologger.Debug().Msgf("CSP of %s named %d domains; probed the first %d", result.URL, probed+dropped, maxCSPProbesPerResponse)
 	}
 }
 
