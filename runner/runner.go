@@ -695,16 +695,17 @@ func (r *Runner) prepareInput() {
 			if err != nil {
 				gologger.Fatal().Msgf("Could not parse input file '%s': %s\n", r.options.InputFile, err)
 			}
-			numHosts = numTargets
+			numHosts += numTargets
 		} else {
 			finput, err := os.Open(r.options.InputFile)
 			if err != nil {
 				gologger.Fatal().Msgf("Could not read input file '%s': %s\n", r.options.InputFile, err)
 			}
-			numHosts, err = r.loadAndCloseFile(finput)
+			numTargets, err := r.loadAndCloseFile(finput)
 			if err != nil {
 				gologger.Fatal().Msgf("Could not read input file '%s': %s\n", r.options.InputFile, err)
 			}
+			numHosts += numTargets
 		}
 	} else if r.options.InputFile != "" {
 		files, err := fileutilz.ListFilesWithPattern(r.options.InputFile)
