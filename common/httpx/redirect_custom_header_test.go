@@ -104,7 +104,7 @@ func (destinationKeyStrategy) Apply(req *http.Request) {
 }
 
 func (destinationKeyStrategy) ApplyOnRR(req *retryablehttp.Request) {
-	req.Request.Header.Set("X-Api-Key", "destination-key")
+	req.Header.Set("X-Api-Key", "destination-key")
 }
 
 func (destinationKeyStrategy) Remove(req *http.Request) {
@@ -112,7 +112,7 @@ func (destinationKeyStrategy) Remove(req *http.Request) {
 }
 
 func (destinationKeyStrategy) RemoveOnRR(req *retryablehttp.Request) {
-	req.Request.Header.Del("X-Api-Key")
+	req.Header.Del("X-Api-Key")
 }
 
 type destinationKeyProvider struct{ authprovider.AuthProvider }
