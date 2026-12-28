@@ -32,13 +32,13 @@ func TestJarmProbeGoesThroughTheProxy(t *testing.T) {
 		return nil, nil
 	}}
 	target.StartTLS()
-	defer target.Close()
+	defer func() { target.Close() }()
 
 	var proxyMu sync.Mutex
 	connects := 0
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -46,7 +46,7 @@ func TestJarmProbeGoesThroughTheProxy(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				reader := bufio.NewReader(conn)
 				req, err := http.ReadRequest(reader)
 				if err != nil || req.Method != http.MethodConnect {
@@ -59,7 +59,7 @@ func TestJarmProbeGoesThroughTheProxy(t *testing.T) {
 				if err != nil {
 					return
 				}
-				defer upstream.Close()
+				defer func() { _ = upstream.Close() }()
 				_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 				go func() { _, _ = io.Copy(upstream, reader) }()
 				_, _ = io.Copy(conn, upstream)
