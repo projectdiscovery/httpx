@@ -83,6 +83,24 @@ import (
 )
 
 // Runner is a client for running the enumeration process.
+// probeLimiter is what a scan takes a slot from before it sends anything, the
+// main request and every probe alike. It is an interface so a test can count the
+// slots a scan takes without waiting for them.
+type probeLimiter interface {
+	Take()
+	TakeContext(ctx context.Context) error
+	Stop()
+}
+
+// takeProbeSlot takes one slot from the scan's rate limiter. A probe that sends
+// without one sends faster than -rl asked for, and a target sees more traffic
+// than the user allowed for.
+func (r *Runner) takeProbeSlot() {
+	if r.ratelimiter != nil {
+		r.ratelimiter.Take()
+	}
+}
+
 type Runner struct {
 	seenMux sync.Mutex
 	// hostErrorsMux guards the read-modify-write of the counts of HostErrorsCache
@@ -96,7 +114,7 @@ type Runner struct {
 	hm                 *hybrid.HybridMap
 	excludeCdn         bool
 	stats              clistats.StatisticsClient
-	ratelimiter        *ratelimit.Limiter
+	ratelimiter        probeLimiter
 	HostErrorsCache    gcache.Cache[string, int]
 	browser            *Browser
 	ditClassifier *dit.Classifier
@@ -2873,9 +2891,7 @@ retry:
 	// check for virtual host
 	isvhost := false
 	if scanopts.VHost {
-		if r.ratelimiter != nil {
-			r.ratelimiter.Take()
-		}
+		r.takeProbeSlot()
 		isvhost, _ = hp.IsVirtualHost(req, httpx.UnsafeOptions{})
 		if isvhost {
 			builder.WriteString(" [vhost]")
@@ -2896,9 +2912,7 @@ retry:
 				port = p
 			}
 		}
-		if r.ratelimiter != nil {
-			r.ratelimiter.Take()
-		}
+		r.takeProbeSlot()
 		pipeline = hp.SupportPipeline(protocol, method, URL.Host, port)
 		if pipeline {
 			builder.WriteString(" [pipeline]")
@@ -2911,9 +2925,7 @@ retry:
 	var http2 bool
 	// if requested probes for http2
 	if scanopts.HTTP2Probe {
-		if r.ratelimiter != nil {
-			r.ratelimiter.Take()
-		}
+		r.takeProbeSlot()
 		http2 = hp.SupportHTTP2(protocol, method, URL.String())
 		if http2 {
 			builder.WriteString(" [http2]")
@@ -3168,6 +3180,9 @@ retry:
 	}
 	jarmhash := ""
 	if r.options.Jarm {
+		// jarm opens its own connections to the target, so it takes a slot like
+		// any other request
+		r.takeProbeSlot()
 		jarmhash = jarm.Jarm(r.hp.Dialer, fullURL, r.options.Timeout)
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
@@ -3562,6 +3577,8 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		// Host header set by -H or a vhost,ip input still selects the virtual
 		// host of the hostname the request was sent to.
 		clone.Host = faviconRequestHost(explicitHost, requestHostname, resolvedURL)
+		// the icon is a request of its own, so it takes its own slot
+		r.takeProbeSlot()
 		respFav, err := hp.Do(clone, httpx.UnsafeOptions{})
 		if err != nil || len(respFav.Data) == 0 {
 			tries++
@@ -3574,6 +3591,7 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 					continue
 				}
 				clone.SetURL(rootResolvedURL)
+				r.takeProbeSlot()
 				if respFav2, err3 := hp.Do(clone, httpx.UnsafeOptions{}); err3 == nil && len(respFav2.Data) > 0 {
 					respFav = respFav2
 				} else {
