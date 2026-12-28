@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/errors"
 	"github.com/projectdiscovery/fastdialer/fastdialer"
@@ -75,8 +76,13 @@ func (p *pageRequests) start(id proto.NetworkRequestID, req NetworkRequest) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.total++
+	// A redirect reuses the request ID of the request it follows, so an update
+	// for an ID already tracked has to go through even at the limit: the entry
+	// is replaced, not added.
 	if p.limit > 0 && len(p.pending) >= p.limit {
-		return
+		if _, tracked := p.pending[id]; !tracked {
+			return
+		}
 	}
 	p.pending[id] = &req
 }
@@ -143,16 +149,48 @@ func bodyLimited(page *rod.Page, limit int) (string, error) {
 	if limit <= 0 {
 		return page.HTML()
 	}
-	out, err := page.Eval(`(limit) => {
-		const root = document.documentElement;
-		if (!root) { return ""; }
-		const html = root.outerHTML || "";
-		return html.length > limit ? html.slice(0, limit) : html;
-	}`, limit)
+	// The cut runs in an isolated world, so the scripts of the page cannot
+	// replace the built-ins it uses: a page that overrides String.prototype.slice
+	// would otherwise hand back the whole document.
+	world, err := proto.PageCreateIsolatedWorld{
+		FrameID:   page.FrameID,
+		WorldName: "httpx-body",
+	}.Call(page)
 	if err != nil {
 		return "", err
 	}
-	return out.Value.Str(), nil
+	expression := `(() => {
+		const root = document.documentElement;
+		if (!root) { return ""; }
+		const html = root.outerHTML || "";
+		return html.length > ` + strconv.Itoa(limit) + ` ? html.slice(0, ` + strconv.Itoa(limit) + `) : html;
+	})()`
+	res, err := proto.RuntimeEvaluate{
+		Expression:    expression,
+		ContextID:     world.ExecutionContextID,
+		ReturnByValue: true,
+	}.Call(page)
+	if err != nil {
+		return "", err
+	}
+	if res.ExceptionDetails != nil {
+		return "", fmt.Errorf("reading the document: %s", res.ExceptionDetails.Text)
+	}
+	// the page cut counts UTF-16 units, so a document of multibyte runes can
+	// still come back above the byte limit
+	return limitBytes(res.Result.Value.Str(), limit), nil
+}
+
+// limitBytes cuts s to at most limit bytes without splitting a rune.
+func limitBytes(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 type Browser struct {
@@ -341,10 +379,12 @@ func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle tim
 	if router != nil {
 		defer func() { _ = router.Stop() }()
 	}
+	if page != nil {
+		defer b.closePage(page)
+	}
 	if err != nil {
 		return nil, "", networkRequests, total, err
 	}
-	defer b.closePage(page)
 
 	screenshot, body, err := b.takeScreenshotAndGetBody(page, fullPage, bodyLimit)
 	if err != nil {

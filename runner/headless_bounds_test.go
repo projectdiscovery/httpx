@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/projectdiscovery/rod/lib/launcher"
 	"github.com/projectdiscovery/rod/lib/proto"
@@ -91,4 +92,73 @@ for (let i = 0; i < 200; i++) { fetch('/r?' + i).catch(function(){}); }
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(requests), 50, "the kept list is capped")
 	require.Greater(t, total, len(requests), "the count says how many the page made")
+}
+
+// A page that replaces the built-in the cut uses cannot make the scanner hold
+// more than the limit: the cut runs outside the page's own realm.
+func TestScreenshotBoundsTheBodyAgainstAPageThatOverridesSlice(t *testing.T) {
+	if _, ok := launcher.LookPath(); !ok {
+		t.Skip("chrome is not installed")
+	}
+
+	const limit = 4096
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hostile", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprintf(w, `<html><head><script>
+String.prototype.slice = function () { return String(this); };
+</script></head><body><div id="x"></div><script>
+document.getElementById('x').textContent = 'A'.repeat(%d);
+</script></body></html>`, 512*1024)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	browser, err := NewBrowser("", true, nil)
+	require.NoError(t, err)
+	defer browser.Close()
+
+	_, body, _, _, err := browser.ScreenshotWithBody(srv.URL+"/hostile", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(body), limit, "a page that overrides slice still gets cut at the limit")
+}
+
+// The limit is a byte limit: a document of multibyte runes, which the page's
+// own cut counts in UTF-16 units, comes back within it.
+func TestScreenshotBoundsTheBodyInBytes(t *testing.T) {
+	if _, ok := launcher.LookPath(); !ok {
+		t.Skip("chrome is not installed")
+	}
+
+	const limit = 4096
+	mux := http.NewServeMux()
+	mux.HandleFunc("/cjk", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<html><body><div id="x"></div><script>
+document.getElementById('x').textContent = '\u4e2d'.repeat(%d);
+</script></body></html>`, 64*1024)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	browser, err := NewBrowser("", true, nil)
+	require.NoError(t, err)
+	defer browser.Close()
+
+	_, body, _, _, err := browser.ScreenshotWithBody(srv.URL+"/cjk", 45*time.Second, 200*time.Millisecond, nil, false, nil, limit)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(body), limit, "the limit is in bytes, not UTF-16 units")
+	require.True(t, utf8.ValidString(body), "the cut does not split a rune")
+}
+
+// A redirect reuses the request ID of the request it follows, so at the limit
+// its record is updated instead of dropped.
+func TestPageRequestsUpdatesARedirectAtTheLimit(t *testing.T) {
+	requests := newPageRequests(1)
+	requests.start("r1", NetworkRequest{RequestID: "r1", URL: "https://example.com/old", StatusCode: -1})
+	require.Len(t, requests.pending, 1)
+
+	requests.start("r1", NetworkRequest{RequestID: "r1", URL: "https://example.com/new", StatusCode: -1})
+	require.Len(t, requests.pending, 1, "the redirect does not add an entry")
+	require.Equal(t, "https://example.com/new", requests.pending["r1"].URL, "the record follows the redirect")
 }
