@@ -42,6 +42,11 @@ func TestFaviconCredentialsStayOnThePageHost(t *testing.T) {
 		t.Skipf("ipv6 loopback is not available: %v", err)
 	}
 	third := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect.gif" {
+			// a redirect that stays on the icon's own host
+			http.Redirect(w, r, "/redirected.gif", http.StatusFound)
+			return
+		}
 		record(remote, r.URL.Path, r.Header)
 		w.Header().Set("Content-Type", "image/gif")
 		_, _ = w.Write(testFaviconGIF)
@@ -62,6 +67,10 @@ func TestFaviconCredentialsStayOnThePageHost(t *testing.T) {
 	otherPortURL := otherPort.URL
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/redirect-icon", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, fmt.Sprintf(`<html><head><link rel="icon" href="%s/redirect.gif"></head><body>redirect</body></html>`, thirdURL))
+	})
 	mux.HandleFunc("/same-host-icon", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = io.WriteString(w, fmt.Sprintf(`<html><head><link rel="icon" href="%s/icon.gif"></head><body>port</body></html>`, otherPortURL))
@@ -107,6 +116,8 @@ static:
 			Methods:         "GET",
 			InputTargetHost: goflags.StringSlice{target.URL + path},
 			Favicon:         true,
+			FollowRedirects: true,
+			MaxRedirects:    5,
 			SecretFile:      secrets,
 			CustomHeaders: customheader.CustomHeaders{
 				"Cookie: sess=SECRET-H-COOKIE",
@@ -131,6 +142,12 @@ static:
 	require.Empty(t, got.Get("X-Api-Key"), "secret-file header scoped to the page was sent to the icon's host")
 	require.Empty(t, got.Get("Cookie"), "the page's -H cookie was sent to the icon's host")
 	require.Empty(t, got.Get("Authorization"), "the page's -H authorization header was sent to the icon's host")
+
+	scan("/redirect-icon")
+	got = get(remote, "/redirected.gif")
+	require.NotNil(t, got, "the redirecting favicon on the other host was not followed")
+	require.Empty(t, got.Get("Cookie"), "the page's -H cookie was restored on the icon host's own redirect")
+	require.Empty(t, got.Get("Authorization"), "the page's authorization header was restored on the icon host's own redirect")
 
 	scan("/same-host-icon")
 	got = get(remote, "port/icon.gif")

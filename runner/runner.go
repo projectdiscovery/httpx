@@ -3641,6 +3641,9 @@ func (r *Runner) scopeFaviconCredentials(faviconReq *retryablehttp.Request, page
 	}
 	httpx.DeleteUnsafeHeader(faviconReq.Header, "Cookie")
 	httpx.DeleteUnsafeHeader(faviconReq.Header, "Authorization")
+	// a redirect that stays on the icon's host would otherwise have the page's
+	// -H cookies re-applied, since the icon's host is the initial host there
+	httpx.WithoutCustomCookies(faviconReq)
 	if r.authProvider == nil {
 		return
 	}

@@ -1524,6 +1524,28 @@ func deleteUnsafeHeader(headers http.Header, name string) {
 	}
 }
 
+// withoutCustomCookiesKey marks a request whose redirects must not have the -H
+// cookies re-applied.
+type withoutCustomCookiesKey struct{}
+
+// WithoutCustomCookies marks req so the -H cookies are not re-applied to it or
+// to a redirect it follows. A request that leaves the scope those cookies were
+// set for uses it, since the redirect hook would otherwise restore them for a
+// redirect that stays on the request's own host.
+func WithoutCustomCookies(req *retryablehttp.Request) {
+	if req == nil || req.Request == nil {
+		return
+	}
+	req.Request = req.Request.WithContext(context.WithValue(req.Request.Context(), withoutCustomCookiesKey{}, true))
+}
+
+func hasNoCustomCookies(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	return req.Context().Value(withoutCustomCookiesKey{}) != nil
+}
+
 // DeleteUnsafeHeader removes a header in both the canonical key net/http uses
 // and the raw "Name: value" key unsafe mode keeps for -H lines.
 func DeleteUnsafeHeader(headers http.Header, name string) {
@@ -2017,7 +2039,7 @@ func (h *HTTPX) SetCustomHeaders(r *retryablehttp.Request, headers map[string][]
 // setCustomCookies adds the -H cookies to a redirect hop. On a same-host hop
 // net/http has already copied them, so cookies the request has are skipped.
 func (httpx *HTTPX) setCustomCookies(req *http.Request) {
-	if !httpx.Options.hasCustomCookies() {
+	if !httpx.Options.hasCustomCookies() || hasNoCustomCookies(req) {
 		return
 	}
 	present := make(map[string]struct{})
