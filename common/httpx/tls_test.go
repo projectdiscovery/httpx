@@ -78,6 +78,9 @@ func TestTLSGrabIPv6WithoutPort(t *testing.T) {
 	if got.Host != "::1" || got.Port != "443" {
 		t.Fatalf("TLSGrab got Host=%q Port=%q, want Host=%q Port=%q", got.Host, got.Port, "::1", "443")
 	}
+	if got.MisMatched {
+		t.Fatalf("TLSGrab got MisMatched=true for IPv6 cert SAN ::1, want false")
+	}
 }
 
 func TestZTLSGrabClosesConnection(t *testing.T) {

@@ -90,6 +90,10 @@ func (h *HTTPX) ZTLSGrab(r *http.Response) *clients.Response {
 }
 
 func convertCertificateToResponse(hostname string, cert *x509.Certificate) *clients.CertificateResponse {
+	altNames := make([]string, 0, len(cert.IPAddresses)+len(cert.DNSNames)+1)
+	altNames = append(altNames, clients.IPAddressesToStrings(cert.IPAddresses)...)
+	altNames = append(altNames, cert.DNSNames...)
+	altNames = append(altNames, cert.Subject.CommonName)
 	response := &clients.CertificateResponse{
 		SubjectAN:    cert.DNSNames,
 		Emails:       cert.EmailAddresses,
@@ -97,7 +101,7 @@ func convertCertificateToResponse(hostname string, cert *x509.Certificate) *clie
 		NotAfter:     cert.NotAfter,
 		Expired:      clients.IsExpired(cert.NotAfter),
 		SelfSigned:   clients.IsSelfSigned(cert.AuthorityKeyId, cert.SubjectKeyId, cert.DNSNames),
-		MisMatched:   clients.IsMisMatchedCert(hostname, append(cert.DNSNames, cert.Subject.CommonName)),
+		MisMatched:   clients.IsMisMatchedCert(hostname, altNames),
 		WildCardCert: clients.IsWildCardCert(append(cert.DNSNames, cert.Subject.CommonName)),
 		IssuerCN:     cert.Issuer.CommonName,
 		IssuerOrg:    cert.Issuer.Organization,
