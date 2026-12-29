@@ -203,6 +203,7 @@ func TestAppliedAuthDoesNotFollowAChainedDowngrade(t *testing.T) {
 			"Cookie": {"session=SECRET-COOKIE"},
 		}, 1)
 		headers := seen()
+		require.NotNil(t, headers, "the chain was never followed, so the empty header proves nothing (unsafe=%v)", unsafeMode)
 		require.Empty(t, headers.Get("X-Api-Key"), "the client applied a credential on the second plain hop (unsafe=%v)", unsafeMode)
 		require.Empty(t, headers.Get("Cookie"), "the cookie came back on the second plain hop (unsafe=%v)", unsafeMode)
 	}
