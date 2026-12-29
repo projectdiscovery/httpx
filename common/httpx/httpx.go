@@ -179,6 +179,11 @@ func New(options *Options) (*HTTPX, error) {
 			sameScope := isSameHostOrSubdomain(newHost, initialHost)
 			if !sameScope {
 				redirectedRequest.Header.Del("Cookie")
+				// The headers the user supplied with -H belong to the target, and
+				// they go before the destination's own secrets are applied: a
+				// credential the destination is entitled to is not removed with
+				// the target's when the two share a name.
+				httpx.stripCustomHeadersForRedirect(redirectedRequest)
 			}
 
 			applyAuthForRedirect(redirectedRequest, previousRequests)
@@ -1487,6 +1492,17 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 	if !sameScope {
 		deleteUnsafeHeader(nextHeaders, "Cookie")
 		deleteUnsafeHeader(nextHeaders, "Authorization")
+		// The headers the user supplied with -H belong to the target, and they
+		// go before the destination's own secrets are applied, so a credential
+		// the destination is entitled to is not removed with the target's.
+		h.stripCustomHeadersFromUnsafeHop(nextHeaders)
+		// A Host the user supplied is gone with them, and rawhttp writes no Host
+		// line of its own in this run, so the hop names the destination itself.
+		if h.suppliedHostHeader() {
+			// parsed.Host keeps the port and the brackets of an IPv6 literal,
+			// which a bare hostname would drop from the Host line.
+			nextHeaders.Set("Host", parsed.Host)
+		}
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
@@ -1513,6 +1529,42 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 		nextURL = redirectReq.URL.String()
 	}
 	return nextHeaders, nextURL
+}
+
+// markedCustomHeaderNames returns the names supplied with -H that carry a
+// credential, normalized and without the ones a hop may keep.
+func (h *HTTPX) markedCustomHeaderNames() map[string]struct{} {
+	marked := make(map[string]struct{}, len(h.CustomHeaders))
+	for name := range h.CustomHeaders {
+		// -unsafe keeps a header line as it was given, name and value in one key
+		if before, _, ok := strings.Cut(name, ":"); ok {
+			name = before
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
+		}
+		if _, keep := nonCredentialCustomHeaders[name]; keep {
+			continue
+		}
+		marked[name] = struct{}{}
+	}
+	return marked
+}
+
+// suppliedHostHeader reports whether the user supplied a Host header with -H.
+func (h *HTTPX) suppliedHostHeader() bool {
+	_, ok := h.markedCustomHeaderNames()["host"]
+	return ok
+}
+
+// stripCustomHeadersFromUnsafeHop removes the headers supplied with -H from a
+// raw hop that leaves the target's host, keeping the ones that carry no
+// credential.
+func (h *HTTPX) stripCustomHeadersFromUnsafeHop(headers http.Header) {
+	for name := range h.markedCustomHeaderNames() {
+		deleteUnsafeHeader(headers, name)
+	}
 }
 
 // deleteUnsafeHeader removes name in any case, including the raw "Name: value"
@@ -2003,6 +2055,40 @@ func (h *HTTPX) NewRequestWithContext(ctx context.Context, method, targetURL str
 }
 
 // SetCustomHeaders on the provided request
+// nonCredentialCustomHeaders are the headers supplied with -H that carry no
+// credential and stay on a redirect that leaves the target's host.
+var nonCredentialCustomHeaders = map[string]struct{}{
+	"accept":           {},
+	"accept-charset":   {},
+	"accept-encoding":  {},
+	"accept-language":  {},
+	"cache-control":    {},
+	"content-encoding": {},
+	"content-type":     {},
+	"user-agent":       {},
+}
+
+// stripCustomHeadersForRedirect removes the headers the user supplied with -H
+// from a redirect that leaves the target's host, so a credential given for one
+// target is not sent to another.
+func (h *HTTPX) stripCustomHeadersForRedirect(req *http.Request) {
+	marked := h.markedCustomHeaderNames()
+	// The keys are matched as they are stored: a -H line can keep its value in
+	// the key, so deleting the bare name would leave the line in place.
+	for key := range req.Header {
+		name, _, _ := strings.Cut(key, ":")
+		if _, ok := marked[strings.ToLower(strings.TrimSpace(name))]; !ok {
+			continue
+		}
+		delete(req.Header, key)
+	}
+	if _, ok := marked["host"]; ok {
+		// The Host a -H line sets is also in Request.Host, which Go writes the
+		// Host line from even when the header map has no entry.
+		req.Host = ""
+	}
+}
+
 func (h *HTTPX) SetCustomHeaders(r *retryablehttp.Request, headers map[string][]string) {
 	// Coalesce values by canonical header key first. net/http canonicalizes keys
 	// on Del/Add, so case-variant duplicates (e.g. "X-Test" and "x-test") would
