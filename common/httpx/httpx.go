@@ -1552,8 +1552,8 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 		}
 		// A Location can carry credentials as userinfo, and rawhttp writes the
 		// userinfo of the URL it is given, so it is cleared with the headers.
-		parsed.URL.User = nil
-		nextURL = parsed.URL.String()
+		parsed.User = nil
+		nextURL = parsed.String()
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
