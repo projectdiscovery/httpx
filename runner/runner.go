@@ -3642,6 +3642,12 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 	}
 
 	if baseNet == nil && faviconMMH3 == "" && baseErr != nil {
+		// *url.Error quotes the whole request URL, which holds the query auth
+		// secrets, so only the parse failure itself is returned
+		var urlErr *url.Error
+		if errors.As(baseErr, &urlErr) {
+			baseErr = urlErr.Err
+		}
 		return "", "", "", nil, "", baseErr
 	}
 

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/projectdiscovery/httpx/common/authprovider/authx"
 	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/projectdiscovery/httpx/common/stringz"
@@ -274,4 +275,35 @@ func TestHandleFaviconHashInvalidUnsafeURLDoesNotPanic(t *testing.T) {
 		require.Equal(t, testFaviconGIF, data)
 		require.Empty(t, favURL)
 	})
+}
+
+// The parse error of an unsafe request URL must not carry the query auth
+// secret attached to that URL, since the caller logs it as is.
+func TestHandleFaviconHashInvalidUnsafeURLErrorHidesQueryAuth(t *testing.T) {
+	u, err := urlutil.ParseURL("https://example.com/100%", true)
+	require.NoError(t, err)
+	req, err := retryablehttp.NewRequestFromURLWithContext(context.Background(), http.MethodGet, u, nil)
+	require.NoError(t, err)
+	secret := &authx.Secret{Params: []authx.KV{{Key: "api_key", Value: "SECRET123"}}}
+	authx.NewQueryAuthStrategy(secret).ApplyOnRR(req)
+	require.Contains(t, req.String(), "SECRET123")
+
+	r := &Runner{options: &Options{Unsafe: true}}
+	_, _, _, _, _, err = r.HandleFaviconHash(&httpx.HTTPX{}, req, []byte("<html></html>"), "", true)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "SECRET123")
+}
+
+// A valid redirect target replaces the unparseable unsafe request URL as the
+// base, so its parse error is not returned.
+func TestHandleFaviconHashInvalidUnsafeURLUsesValidFinalURL(t *testing.T) {
+	u, err := urlutil.ParseURL("https://example.com/%invalid", true)
+	require.NoError(t, err)
+	req, err := retryablehttp.NewRequestFromURLWithContext(context.Background(), http.MethodGet, u, nil)
+	require.NoError(t, err)
+
+	r := &Runner{options: &Options{Unsafe: true}}
+	body := []byte(`<html><head><base href="/sub/"></head></html>`)
+	_, _, _, _, _, err = r.HandleFaviconHash(&httpx.HTTPX{}, req, body, "https://example.com/page", false)
+	require.NoError(t, err)
 }
