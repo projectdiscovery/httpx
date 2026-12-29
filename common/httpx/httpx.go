@@ -129,7 +129,7 @@ func New(options *Options) (*HTTPX, error) {
 		}
 	}
 
-	applyAuthForRedirect := func(redirectedRequest *http.Request, previousRequests []*http.Request) {
+	applyAuthForRedirect := func(redirectedRequest *http.Request, previousRequests []*http.Request, apply bool) {
 		// -secret-file headers are applied for each redirect host according to their own domain rules
 		if httpx.Options.AuthProvider == nil {
 			return
@@ -142,6 +142,13 @@ func New(options *Options) (*HTTPX, error) {
 			for _, strategy := range prevStrategies {
 				strategy.Remove(redirectedRequest)
 			}
+		}
+
+		// A hop that leaves TLS carries none of them: the bytes would travel in
+		// clear, and a credential the destination is entitled to is still a
+		// credential.
+		if !apply {
+			return
 		}
 
 		// Apply only strategies that match the destination
@@ -177,15 +184,22 @@ func New(options *Options) (*HTTPX, error) {
 
 			// Custom cookies are kept only for the same host (or its subdomains)
 			sameScope := isSameHostOrSubdomain(newHost, initialHost)
+			// A hop from https to plain http keeps the host and loses the
+			// protection, so it is a trust boundary of its own: every credential
+			// the request carries would travel in clear after it.
+			downgrade := isSchemeDowngrade(lastPreviousURL(previousRequests), redirectedRequest.URL)
 			if !sameScope {
 				redirectedRequest.Header.Del("Cookie")
 			}
+			if downgrade {
+				httpx.stripCredentialsForDowngrade(redirectedRequest)
+			}
 
-			applyAuthForRedirect(redirectedRequest, previousRequests)
+			applyAuthForRedirect(redirectedRequest, previousRequests, !downgrade)
 
 			// After the secret cleanup, which removes cookies by name, so a -H
 			// cookie that shares a name with a removed secret cookie comes back
-			if sameScope {
+			if sameScope && !downgrade {
 				httpx.setCustomCookies(redirectedRequest)
 			}
 
@@ -232,11 +246,20 @@ func New(options *Options) (*HTTPX, error) {
 				return http.ErrUseLastResponse
 			}
 
-			applyAuthForRedirect(redirectedRequest, previousRequests)
+			// A hop from https to plain http keeps the host and loses the
+			// protection, so no credential follows it.
+			downgrade := isSchemeDowngrade(lastPreviousURL(previousRequests), redirectedRequest.URL)
+			if downgrade {
+				httpx.stripCredentialsForDowngrade(redirectedRequest)
+			}
+
+			applyAuthForRedirect(redirectedRequest, previousRequests, !downgrade)
 
 			// After the secret cleanup, which removes cookies by name, so a -H
 			// cookie that shares a name with a removed secret cookie comes back
-			httpx.setCustomCookies(redirectedRequest)
+			if !downgrade {
+				httpx.setCustomCookies(redirectedRequest)
+			}
 
 			if options.RespectHSTS {
 				handleHSTS(redirectedRequest)
@@ -1484,9 +1507,20 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 		nextHost = parsed.Host
 	}
 	sameScope := isSameHostOrSubdomain(nextHost, initialHost)
+	// The host is the same on a downgrade, the connection is not protected any
+	// more, so the hop carries no credential.
+	downgrade := isSchemeDowngrade(lastVisitedURL(previousURLs), parsed.URL)
 	if !sameScope {
 		deleteUnsafeHeader(nextHeaders, "Cookie")
 		deleteUnsafeHeader(nextHeaders, "Authorization")
+	}
+	if downgrade {
+		for key := range nextHeaders {
+			name, _, _ := strings.Cut(key, ":")
+			if isCredentialHeaderName(name) {
+				delete(nextHeaders, key)
+			}
+		}
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
@@ -1503,11 +1537,15 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 		}
 		for _, strategy := range h.Options.AuthProvider.LookupURL(parsed.URL) {
 			strategy.Remove(redirectReq)
-			strategy.Apply(redirectReq)
+			// A hop that leaves TLS carries no credential, not even the
+			// destination's own.
+			if !downgrade {
+				strategy.Apply(redirectReq)
+			}
 		}
 		dropRawHeaderDuplicates(redirectReq.Header, "Authorization")
 		dropRawHeaderDuplicates(redirectReq.Header, "Cookie")
-		if sameScope {
+		if sameScope && !downgrade {
 			h.setCustomCookies(redirectReq)
 		}
 		nextURL = redirectReq.URL.String()
@@ -2003,6 +2041,96 @@ func (h *HTTPX) NewRequestWithContext(ctx context.Context, method, targetURL str
 }
 
 // SetCustomHeaders on the provided request
+// stripCredentialsForDowngrade removes every credential a hop that leaves TLS
+// must not carry: an authorization header, a cookie, a secret-file value, and
+// any header whose name says it carries a credential. A header that carries
+// none stays, and so does a Host line, which names the target rather than
+// authenticating to it.
+func (h *HTTPX) stripCredentialsForDowngrade(req *http.Request) {
+	for key := range req.Header {
+		// a -H line given in unsafe mode keeps its value in the key
+		name, _, _ := strings.Cut(key, ":")
+		if !isCredentialHeaderName(name) {
+			continue
+		}
+		delete(req.Header, key)
+	}
+}
+
+// lastVisitedURL returns the URL of the hop a raw redirect came from.
+func lastVisitedURL(previous []*url.URL) *url.URL {
+	if len(previous) == 0 {
+		return nil
+	}
+	return previous[len(previous)-1]
+}
+
+// lastPreviousURL returns the URL of the hop a redirect came from.
+func lastPreviousURL(previous []*http.Request) *url.URL {
+	if len(previous) == 0 || previous[len(previous)-1] == nil {
+		return nil
+	}
+	return previous[len(previous)-1].URL
+}
+
+// isSchemeDowngrade reports whether a hop moves from https to plain http. The
+// host can be the same; what changes is that the request line and every header
+// after it travel in clear.
+func isSchemeDowngrade(previous, next *url.URL) bool {
+	if previous == nil || next == nil {
+		return false
+	}
+	return strings.EqualFold(previous.Scheme, "https") && strings.EqualFold(next.Scheme, "http")
+}
+
+// credentialHeaderNames are the header names that carry a credential whatever
+// the target is.
+var credentialHeaderNames = map[string]struct{}{
+	"authorization":        {},
+	"proxy-authorization":  {},
+	"cookie":               {},
+	"cookie2":              {},
+	"x-api-key":            {},
+	"api-key":              {},
+	"apikey":               {},
+	"x-auth-token":         {},
+	"x-access-token":       {},
+	"private-token":        {},
+	"x-gitlab-token":       {},
+	"x-amz-security-token": {},
+	"x-goog-api-key":       {},
+	"x-session-token":      {},
+	"x-csrf-token":         {},
+	"x-xsrf-token":         {},
+}
+
+// credentialHeaderNameMarkers are the parts of a header name that make it a
+// credential even when the exact name is not listed above. A header wrongly
+// dropped from a hop in clear costs a request; a credential wrongly sent costs
+// the credential.
+var credentialHeaderNameMarkers = []string{
+	"token", "secret", "password", "passwd", "credential", "session",
+	"api-key", "apikey", "auth", "cookie",
+}
+
+// isCredentialHeaderName reports whether a header name carries a credential.
+func isCredentialHeaderName(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	if _, ok := credentialHeaderNames[name]; ok {
+		return true
+	}
+	for _, marker := range credentialHeaderNameMarkers {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	// X-Api-Key, X-Client-Key and the like.
+	return strings.HasSuffix(name, "key")
+}
+
 func (h *HTTPX) SetCustomHeaders(r *retryablehttp.Request, headers map[string][]string) {
 	// Coalesce values by canonical header key first. net/http canonicalizes keys
 	// on Del/Add, so case-variant duplicates (e.g. "X-Test" and "x-test") would

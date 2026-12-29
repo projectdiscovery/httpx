@@ -1,0 +1,161 @@
+package httpx
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+
+	"github.com/projectdiscovery/httpx/common/authprovider"
+	"github.com/projectdiscovery/httpx/common/authprovider/authx"
+	"github.com/projectdiscovery/retryablehttp-go"
+	"github.com/stretchr/testify/require"
+)
+
+// downgradeFixture serves a redirect from a TLS origin to a plain http
+// destination on the same host, and records what the destination received.
+// The host is the same, so nothing but the scheme tells the two hops apart.
+func downgradeFixture(t *testing.T, unsafeMode bool, provider authprovider.AuthProvider, headers map[string][]string) func() http.Header {
+	t.Helper()
+
+	var seen http.Header
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(destination.Close)
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	options := DefaultOptions
+	options.FollowRedirects = true
+	options.MaxRedirects = 5
+	options.Unsafe = unsafeMode
+	options.AuthProvider = provider
+	options.CustomHeaders = headers
+	h, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	req, err := h.NewRequest(http.MethodGet, origin.URL)
+	require.NoError(t, err)
+	h.SetCustomHeaders(req, h.CustomHeaders)
+	_, err = h.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	return func() http.Header { return seen }
+}
+
+// tlsRedirectFixture is the control: the redirect stays on TLS, so the same
+// headers must still arrive.
+func tlsRedirectFixture(t *testing.T, unsafeMode bool) func() http.Header {
+	t.Helper()
+
+	var seen http.Header
+	destination := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(destination.Close)
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	options := DefaultOptions
+	options.FollowRedirects = true
+	options.MaxRedirects = 5
+	options.Unsafe = unsafeMode
+	options.CustomHeaders = map[string][]string{
+		"X-Api-Key":  {"SECRET-API-KEY"},
+		"X-Trace-Id": {"trace-1"},
+	}
+	h, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	req, err := h.NewRequest(http.MethodGet, origin.URL)
+	require.NoError(t, err)
+	h.SetCustomHeaders(req, h.CustomHeaders)
+	_, err = h.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	return func() http.Header { return seen }
+}
+
+// A hop that leaves TLS keeps the host and loses the protection, so the
+// credential given for the target does not travel in clear after it, and a
+// header that carries none does.
+func TestCredentialDoesNotFollowASchemeDowngrade(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		seen := downgradeFixture(t, unsafeMode, nil, map[string][]string{
+			"X-Api-Key":  {"SECRET-API-KEY"},
+			"X-Trace-Id": {"trace-1"},
+			"Accept":     {"application/json"},
+		})
+		headers := seen()
+		require.Empty(t, headers.Get("X-Api-Key"), "the credential was sent in clear after the downgrade (unsafe=%v)", unsafeMode)
+		require.Equal(t, "trace-1", headers.Get("X-Trace-Id"), "a header that carries no credential stays (unsafe=%v)", unsafeMode)
+		require.Equal(t, "application/json", headers.Get("Accept"), "a plain header stays (unsafe=%v)", unsafeMode)
+	}
+}
+
+// A cookie and an authorization header the client copied from the previous hop
+// are credentials too.
+func TestCopiedCredentialsDoNotFollowASchemeDowngrade(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		seen := downgradeFixture(t, unsafeMode, nil, map[string][]string{
+			"Cookie":        {"session=SECRET-COOKIE"},
+			"Authorization": {"Bearer SECRET-TOKEN"},
+			"X-Trace-Id":    {"trace-1"},
+		})
+		headers := seen()
+		require.Empty(t, headers.Get("Cookie"), "the cookie was sent in clear after the downgrade (unsafe=%v)", unsafeMode)
+		require.Empty(t, headers.Get("Authorization"), "the authorization header was sent in clear after the downgrade (unsafe=%v)", unsafeMode)
+		require.Equal(t, "trace-1", headers.Get("X-Trace-Id"), "a plain header stays (unsafe=%v)", unsafeMode)
+	}
+}
+
+// appliedKeyStrategy is a secrets-file entry that applies a credential.
+type appliedKeyStrategy struct{}
+
+func (appliedKeyStrategy) Apply(req *http.Request)  { req.Header.Set("X-Api-Key", "destination-key") }
+func (appliedKeyStrategy) Remove(req *http.Request) { req.Header.Del("X-Api-Key") }
+
+func (appliedKeyStrategy) ApplyOnRR(req *retryablehttp.Request) {
+	req.Header.Set("X-Api-Key", "destination-key")
+}
+
+func (appliedKeyStrategy) RemoveOnRR(req *retryablehttp.Request) { req.Header.Del("X-Api-Key") }
+
+// secretFileProvider is a secrets file that applies a credential to every host.
+type secretFileProvider struct{ authprovider.AuthProvider }
+
+func (secretFileProvider) LookupURL(*url.URL) []authx.AuthStrategy {
+	return []authx.AuthStrategy{appliedKeyStrategy{}}
+}
+
+// The auth the client applies for the destination is a credential like any
+// other: a hop that leaves TLS carries none of it.
+func TestAppliedAuthDoesNotFollowASchemeDowngrade(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		seen := downgradeFixture(t, unsafeMode, secretFileProvider{}, nil)
+		headers := seen()
+		require.Empty(t, headers.Get("X-Api-Key"), "the client applied a credential to a hop in clear (unsafe=%v)", unsafeMode)
+	}
+}
+
+// The control: while the hop stays on TLS the same headers arrive, so the rule
+// above is about the downgrade and not about redirects in general.
+func TestCredentialFollowsARedirectThatStaysOnTLS(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		seen := tlsRedirectFixture(t, unsafeMode)
+		headers := seen()
+		require.Equal(t, "SECRET-API-KEY", headers.Get("X-Api-Key"), "the credential was dropped on a hop that stayed on TLS (unsafe=%v)", unsafeMode)
+		require.Equal(t, "trace-1", headers.Get("X-Trace-Id"), "a plain header stays (unsafe=%v)", unsafeMode)
+	}
+}
