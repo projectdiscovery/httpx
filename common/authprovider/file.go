@@ -41,18 +41,39 @@ func NewFileAuthProvider(path string) (AuthProvider, error) {
 	return f, nil
 }
 
+// defaultPortHost splits addr and reports its host when it carries a default
+// HTTP/HTTPS port.
+func defaultPortHost(addr string) (string, bool) {
+	if !strings.Contains(addr, ":") {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || (port != "80" && port != "443") {
+		return "", false
+	}
+	return host, true
+}
+
+// stripDefaultPort removes a default HTTP/HTTPS port, keeping IPv6 brackets
+// intact so regex rules match the same host form with or without the port.
+func stripDefaultPort(addr string) string {
+	host, ok := defaultPortHost(addr)
+	if !ok {
+		return addr
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
 // normalizeDomainAddr trims whitespace, strips default HTTP/HTTPS ports, and
 // unwraps bracketed bare IPv6 literals for consistent exact domain matching.
 func normalizeDomainAddr(addr string) string {
 	addr = strings.TrimSpace(addr)
-	if strings.Contains(addr, ":") {
-		// strip default ports (80/443) for consistent domain matching
-		if host, port, err := net.SplitHostPort(addr); err == nil && (port == "80" || port == "443") {
-			return host
-		}
-		if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
-			return addr[1 : len(addr)-1]
-		}
+	addr = stripDefaultPort(addr)
+	if strings.Contains(addr, ":") && strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		return addr[1 : len(addr)-1]
 	}
 	return addr
 }
@@ -102,14 +123,13 @@ func (f *FileAuthProvider) LookupAddr(addr string) []authx.AuthStrategy {
 			strategies = append(strategies, strategy...)
 		}
 	}
-	regexAddr := addr
-	if strings.Contains(regexAddr, ":") {
-		if host, port, err := net.SplitHostPort(regexAddr); err == nil && (port == "80" || port == "443") {
-			regexAddr = host
-		}
+	regexAddr := stripDefaultPort(addr)
+	regexBareAddr := ""
+	if host, ok := defaultPortHost(addr); ok && host != regexAddr {
+		regexBareAddr = host
 	}
 	for compiled, strategy := range f.compiled {
-		if compiled.MatchString(regexAddr) {
+		if compiled.MatchString(regexAddr) || (regexBareAddr != "" && compiled.MatchString(regexBareAddr)) {
 			strategies = append(strategies, strategy...)
 		}
 	}
