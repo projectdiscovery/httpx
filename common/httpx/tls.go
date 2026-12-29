@@ -102,7 +102,7 @@ func convertCertificateToResponse(hostname string, cert *x509.Certificate) *clie
 		Expired:      clients.IsExpired(cert.NotAfter),
 		SelfSigned:   clients.IsSelfSigned(cert.AuthorityKeyId, cert.SubjectKeyId, cert.DNSNames),
 		MisMatched:   clients.IsMisMatchedCert(hostname, altNames),
-		WildCardCert: clients.IsWildCardCert(append(cert.DNSNames, cert.Subject.CommonName)),
+		WildCardCert: clients.IsWildCardCert(altNames),
 		IssuerCN:     cert.Issuer.CommonName,
 		IssuerOrg:    cert.Issuer.Organization,
 		SubjectCN:    cert.Subject.CommonName,

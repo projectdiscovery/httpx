@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"math/big"
 	"net"
 	"net/http"
@@ -80,6 +81,65 @@ func TestTLSGrabIPv6WithoutPort(t *testing.T) {
 	}
 	if got.MisMatched {
 		t.Fatalf("TLSGrab got MisMatched=true for IPv6 cert SAN ::1, want false")
+	}
+
+	otherReq, err := http.NewRequest(http.MethodGet, "https://[::2]/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	other := h.TLSGrab(&http.Response{
+		Request: otherReq,
+		TLS: &tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			CipherSuite:      tls.TLS_AES_128_GCM_SHA256,
+			PeerCertificates: []*x509.Certificate{cert},
+		},
+	})
+	if other == nil || !other.MisMatched {
+		t.Fatalf("TLSGrab got MisMatched=false for host ::2 against cert SAN ::1, want true")
+	}
+}
+
+func TestConvertCertificateToResponseDoesNotMutateDNSNames(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		Subject:      pkix.Name{CommonName: "*.cn.example"},
+		DNSNames:     []string{"a.example", "b.example", "c.example"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	if cap(cert.DNSNames) == len(cert.DNSNames) {
+		t.Skip("parsed DNSNames has no spare capacity")
+	}
+	spare := cert.DNSNames[:cap(cert.DNSNames)]
+	spare[len(cert.DNSNames)] = "untouched"
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp := convertCertificateToResponse("a.example", cert)
+			if !resp.WildCardCert {
+				t.Errorf("WildCardCert=false for CN *.cn.example, want true")
+			}
+		}()
+	}
+	wg.Wait()
+	if spare[len(cert.DNSNames)] != "untouched" {
+		t.Fatalf("convertCertificateToResponse wrote %q into cert.DNSNames backing array", spare[len(cert.DNSNames)])
 	}
 }
 
