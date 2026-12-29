@@ -204,3 +204,57 @@ func TestAppliedAuthDoesNotFollowAChainedDowngrade(t *testing.T) {
 		require.Empty(t, headers.Get("Cookie"), "the cookie came back on the second plain hop (unsafe=%v)", unsafeMode)
 	}
 }
+
+// The rule holds after the chain returns to TLS: a plaintext response chose
+// where the chain went, so it can point at another TLS endpoint on the same
+// hostname that it controls, and the credentials stay off.
+func TestCredentialDoesNotComeBackWhenTheChainReturnsToTLS(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		seen := tlsTailChainFixture(t, unsafeMode)
+		headers := seen()
+		require.Empty(t, headers.Get("X-Api-Key"), "the credential came back on the TLS hop after a plaintext one (unsafe=%v)", unsafeMode)
+		require.Equal(t, "trace-1", headers.Get("X-Trace-Id"), "a header that carries no credential stays (unsafe=%v)", unsafeMode)
+	}
+}
+
+// tlsTailChainFixture serves https -> http -> https on one host and records what
+// the last hop received.
+func tlsTailChainFixture(t *testing.T, unsafeMode bool) func() http.Header {
+	t.Helper()
+
+	var seen http.Header
+	destination := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(destination.Close)
+
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL, http.StatusFound)
+	}))
+	t.Cleanup(plain.Close)
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL, http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	options := DefaultOptions
+	options.FollowRedirects = true
+	options.MaxRedirects = 5
+	options.Unsafe = unsafeMode
+	options.CustomHeaders = map[string][]string{
+		"X-Api-Key":  {"SECRET-API-KEY"},
+		"X-Trace-Id": {"trace-1"},
+	}
+	h, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	req, err := h.NewRequest(http.MethodGet, origin.URL)
+	require.NoError(t, err)
+	h.SetCustomHeaders(req, h.CustomHeaders)
+	_, err = h.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	return func() http.Header { return seen }
+}

@@ -187,7 +187,7 @@ func New(options *Options) (*HTTPX, error) {
 			// A hop from https to plain http keeps the host and loses the
 			// protection, so it is a trust boundary of its own: every credential
 			// the request carries would travel in clear after it.
-			downgrade := isPlainHTTP(redirectedRequest.URL) && requestsLeftTLS(previousRequests)
+			downgrade := requestsLeftTLS(redirectedRequest.URL, previousRequests)
 			if !sameScope {
 				redirectedRequest.Header.Del("Cookie")
 			}
@@ -248,7 +248,7 @@ func New(options *Options) (*HTTPX, error) {
 
 			// A hop from https to plain http keeps the host and loses the
 			// protection, so no credential follows it.
-			downgrade := isPlainHTTP(redirectedRequest.URL) && requestsLeftTLS(previousRequests)
+			downgrade := requestsLeftTLS(redirectedRequest.URL, previousRequests)
 			if downgrade {
 				httpx.stripCredentialsForDowngrade(redirectedRequest)
 			}
@@ -1509,7 +1509,7 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 	sameScope := isSameHostOrSubdomain(nextHost, initialHost)
 	// The host is the same on a downgrade, the connection is not protected any
 	// more, so the hop carries no credential.
-	downgrade := isPlainHTTP(parsed.URL) && chainLeftTLS(previousURLs)
+	downgrade := chainLeftTLS(parsed.URL, previousURLs)
 	if !sameScope {
 		deleteUnsafeHeader(nextHeaders, "Cookie")
 		deleteUnsafeHeader(nextHeaders, "Authorization")
@@ -2057,30 +2057,42 @@ func (h *HTTPX) stripCredentialsForDowngrade(req *http.Request) {
 	}
 }
 
-// isPlainHTTP reports whether a URL is plain http, the scheme no credential
-// travels under.
-func isPlainHTTP(u *url.URL) bool {
-	return u != nil && strings.EqualFold(u.Scheme, "http")
-}
-
-// chainLeftTLS reports whether any hop of a raw chain was on https.
-func chainLeftTLS(previous []*url.URL) bool {
+// chainLeftTLS reports whether a raw chain has been through a plaintext hop
+// after an https one, counting the hop being prepared.
+func chainLeftTLS(next *url.URL, previous []*url.URL) bool {
+	sawTLS := false
 	for _, hop := range previous {
-		if hop != nil && strings.EqualFold(hop.Scheme, "https") {
+		if hop == nil {
+			continue
+		}
+		if strings.EqualFold(hop.Scheme, "https") {
+			sawTLS = true
+			continue
+		}
+		if sawTLS && strings.EqualFold(hop.Scheme, "http") {
 			return true
 		}
 	}
-	return false
+	return sawTLS && next != nil && strings.EqualFold(next.Scheme, "http")
 }
 
-// requestsLeftTLS reports whether any request of a chain was on https.
-func requestsLeftTLS(previous []*http.Request) bool {
+// requestsLeftTLS reports whether a chain has been through a plaintext hop after
+// an https one, counting the hop being prepared.
+func requestsLeftTLS(next *url.URL, previous []*http.Request) bool {
+	sawTLS := false
 	for _, hop := range previous {
-		if hop != nil && hop.URL != nil && strings.EqualFold(hop.URL.Scheme, "https") {
+		if hop == nil || hop.URL == nil {
+			continue
+		}
+		if strings.EqualFold(hop.URL.Scheme, "https") {
+			sawTLS = true
+			continue
+		}
+		if sawTLS && strings.EqualFold(hop.URL.Scheme, "http") {
 			return true
 		}
 	}
-	return false
+	return sawTLS && next != nil && strings.EqualFold(next.Scheme, "http")
 }
 
 // credentialHeaderNames are the header names that carry a credential whatever
