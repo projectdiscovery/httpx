@@ -41,7 +41,8 @@ func NewFileAuthProvider(path string) (AuthProvider, error) {
 	return f, nil
 }
 
-// init initializes the file auth provider
+// normalizeDomainAddr trims whitespace, strips default HTTP/HTTPS ports, and
+// unwraps bracketed bare IPv6 literals for consistent exact domain matching.
 func normalizeDomainAddr(addr string) string {
 	addr = strings.TrimSpace(addr)
 	if strings.Contains(addr, ":") {
@@ -56,6 +57,7 @@ func normalizeDomainAddr(addr string) string {
 	return addr
 }
 
+// init initializes the file auth provider
 func (f *FileAuthProvider) init() {
 	for _, _secret := range f.store.Secrets {
 		secret := _secret // capture loop variable for use in GetStrategy()
@@ -94,14 +96,20 @@ func (f *FileAuthProvider) init() {
 func (f *FileAuthProvider) LookupAddr(addr string) []authx.AuthStrategy {
 	var strategies []authx.AuthStrategy
 
-	addr = normalizeDomainAddr(addr)
+	domainAddr := normalizeDomainAddr(addr)
 	for domain, strategy := range f.domains {
-		if strings.EqualFold(domain, addr) {
+		if strings.EqualFold(domain, domainAddr) {
 			strategies = append(strategies, strategy...)
 		}
 	}
+	regexAddr := addr
+	if strings.Contains(regexAddr, ":") {
+		if host, port, err := net.SplitHostPort(regexAddr); err == nil && (port == "80" || port == "443") {
+			regexAddr = host
+		}
+	}
 	for compiled, strategy := range f.compiled {
-		if compiled.MatchString(addr) {
+		if compiled.MatchString(regexAddr) {
 			strategies = append(strategies, strategy...)
 		}
 	}

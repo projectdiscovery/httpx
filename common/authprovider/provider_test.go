@@ -149,6 +149,38 @@ static:
 	}
 }
 
+func TestFileAuthProviderDomainsRegexPreservesBareIPv6Brackets(t *testing.T) {
+	content := `id: test
+info:
+  name: test
+static:
+  - type: BasicAuth
+    domains-regex:
+      - "^\\[2001:db8::"
+    username: user
+    password: pass
+`
+	filePath := createTestSecretsFile(t, content)
+	provider, err := NewFileAuthProvider(filePath)
+	if err != nil {
+		t.Fatalf("NewFileAuthProvider() error = %v", err)
+	}
+
+	if got := len(provider.LookupAddr("[2001:db8::1]")); got != 1 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 1", "[2001:db8::1]", got)
+	}
+	if got := len(provider.LookupAddr("2001:db8::1")); got != 0 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 0", "2001:db8::1", got)
+	}
+	u, err := url.Parse("https://[2001:db8::1]/")
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	if got := len(provider.LookupURL(u)); got != 1 {
+		t.Errorf("LookupURL(%q) returned %d strategies, want 1", u.String(), got)
+	}
+}
+
 func TestFileAuthProviderLookupURL(t *testing.T) {
 	content := `id: test
 info:
