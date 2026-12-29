@@ -106,6 +106,49 @@ static:
 	}
 }
 
+func TestFileAuthProviderLookupAddrIPv6(t *testing.T) {
+	content := `id: test
+info:
+  name: test
+static:
+  - type: BasicAuth
+    domains:
+      - "[::1]:443"
+      - "2001:db8::1"
+    username: user
+    password: pass
+`
+	filePath := createTestSecretsFile(t, content)
+	provider, err := NewFileAuthProvider(filePath)
+	if err != nil {
+		t.Fatalf("NewFileAuthProvider() error = %v", err)
+	}
+
+	tests := []struct {
+		addr      string
+		wantCount int
+	}{
+		{"[::1]", 1},
+		{"::1", 1},
+		{"[::1]:80", 1},
+		{"[::1]:443", 1},
+		{"[::1]:8080", 0},
+		{"[2001:db8::1]", 1},
+		{"[2001:db8::1]:443", 1},
+		{"2001:db8::1", 1},
+		{"[2001:db8::1]:8443", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			strategies := provider.LookupAddr(tt.addr)
+			if len(strategies) != tt.wantCount {
+				t.Errorf("LookupAddr(%q) returned %d strategies, want %d", tt.addr, len(strategies), tt.wantCount)
+			}
+		})
+	}
+}
+
 func TestFileAuthProviderLookupURL(t *testing.T) {
 	content := `id: test
 info:

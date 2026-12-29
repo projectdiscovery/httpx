@@ -42,6 +42,20 @@ func NewFileAuthProvider(path string) (AuthProvider, error) {
 }
 
 // init initializes the file auth provider
+func normalizeDomainAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if strings.Contains(addr, ":") {
+		// strip default ports (80/443) for consistent domain matching
+		if host, port, err := net.SplitHostPort(addr); err == nil && (port == "80" || port == "443") {
+			return host
+		}
+		if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+			return addr[1 : len(addr)-1]
+		}
+	}
+	return addr
+}
+
 func (f *FileAuthProvider) init() {
 	for _, _secret := range f.store.Secrets {
 		secret := _secret // capture loop variable for use in GetStrategy()
@@ -66,9 +80,7 @@ func (f *FileAuthProvider) init() {
 			if f.domains == nil {
 				f.domains = make(map[string][]authx.AuthStrategy)
 			}
-			domain = strings.TrimSpace(domain)
-			domain = strings.TrimSuffix(domain, ":80")
-			domain = strings.TrimSuffix(domain, ":443")
+			domain = normalizeDomainAddr(domain)
 			if ss, ok := f.domains[domain]; ok {
 				f.domains[domain] = append(ss, secret.GetStrategy())
 			} else {
@@ -82,13 +94,7 @@ func (f *FileAuthProvider) init() {
 func (f *FileAuthProvider) LookupAddr(addr string) []authx.AuthStrategy {
 	var strategies []authx.AuthStrategy
 
-	if strings.Contains(addr, ":") {
-		// strip default ports (80/443) for consistent domain matching
-		host, port, err := net.SplitHostPort(addr)
-		if err == nil && (port == "80" || port == "443") {
-			addr = host
-		}
-	}
+	addr = normalizeDomainAddr(addr)
 	for domain, strategy := range f.domains {
 		if strings.EqualFold(domain, addr) {
 			strategies = append(strategies, strategy...)
