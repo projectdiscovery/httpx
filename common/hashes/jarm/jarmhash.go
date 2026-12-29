@@ -68,21 +68,24 @@ func fingerprint(dialer *fastdialer.Dialer, t target, duration int) string {
 	return jarm.RawHashToFuzzyHash(strings.Join(results, ","))
 }
 
-func Jarm(dialer *fastdialer.Dialer, host string, duration int) string {
-	t := target{}
-	if u, err := url.Parse(host); err == nil {
-		if u.Scheme == "http" {
-			return ""
-		}
-		t.Host = u.Hostname()
-		if portStr := u.Port(); portStr != "" {
-			if p, err := strconv.Atoi(portStr); err == nil {
-				t.Port = p
-			}
+func parseTarget(host string) (target, bool) {
+	u, err := url.Parse(host)
+	if err != nil || u.Hostname() == "" || strings.EqualFold(u.Scheme, "http") {
+		return target{}, false
+	}
+	t := target{Host: u.Hostname(), Port: defaultPort}
+	if portStr := u.Port(); portStr != "" {
+		if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
+			t.Port = p
 		}
 	}
-	if t.Port == 0 {
-		t.Port = defaultPort
+	return t, true
+}
+
+func Jarm(dialer *fastdialer.Dialer, host string, duration int) string {
+	t, ok := parseTarget(host)
+	if !ok {
+		return ""
 	}
 	return fingerprint(dialer, t, duration)
 }
