@@ -160,6 +160,9 @@ func TestClient2SpeaksHTTP2Only(t *testing.T) {
 	require.True(t, transport.Protocols.HTTP2())
 	require.True(t, transport.Protocols.UnencryptedHTTP2())
 	require.False(t, transport.Protocols.HTTP1())
+	// the probe has its own client, so it carries the header bound on its own
+	// transport: a bound set only on the main client would leave this one open
+	require.EqualValues(t, maxResponseHeaderBytes, transport.MaxResponseHeaderBytes)
 }
 
 func TestHTTP2ProbeUsesProxy(t *testing.T) {
