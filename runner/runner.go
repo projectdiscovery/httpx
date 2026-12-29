@@ -2281,6 +2281,11 @@ func (r *Runner) probeTLSNames(result Result, hp *httpx.HTTPX, protocol string, 
 	}
 }
 
+// maxCSPProbesPerResponse bounds the probes a single response's CSP can
+// trigger. The policy is target-controlled, so a hostile page must not choose
+// how much work -csp-probe does.
+const maxCSPProbesPerResponse = 100
+
 // probeCSPDomains probes the domains of the CSP of result, for -csp-probe.
 // scanopts is shared by every target, so only the copy given to the probes
 // turns -csp-probe off, which stops them from probing their own CSP domains.
@@ -2290,14 +2295,42 @@ func (r *Runner) probeCSPDomains(result Result, hp *httpx.HTTPX, protocol string
 	probeopts := *scanopts
 	probeopts.CSPProbe = false
 	domains := append(slices.Clone(result.CSPData.Domains), result.CSPData.Fqdns...)
+	probed := 0
+	// The policy and the cap are counted in distinct domains: a policy that
+	// repeats a host names one domain, and the cap keeps that one out once.
+	named := make(map[string]struct{}, len(domains))
+	dropped := make(map[string]struct{})
 	for _, domain := range domains {
 		if r.IsInterrupted() {
 			return
 		}
-		domain = cspProbeTarget(domain)
+		// One form of the name for the seen set, the probe and both counts, so
+		// they cannot disagree about which domain they are looking at.
+		domain = cspProbeTarget(strings.TrimSpace(domain))
+		if domain == "" {
+			continue
+		}
+		named[domain] = struct{}{}
+		if probed >= maxCSPProbesPerResponse {
+			// The rest of the policy is not probed, and that is worth a word:
+			// the response named more domains than -csp-probe will follow. A
+			// domain that was already probed is not one of them: the cap did
+			// not take it away.
+			if !r.seen(domain) {
+				dropped[domain] = struct{}{}
+			}
+			continue
+		}
 		if r.testAndSet(domain) {
+			probed++
 			r.processWith(targetLine{Target: domain}, inline, hp, protocol, &probeopts, output, nil)
 		}
+	}
+	if len(dropped) > 0 {
+		// named counts the distinct domains the policy has: probed and dropped
+		// count only the entries this response got to, and a domain already
+		// seen is neither.
+		gologger.Debug().Msgf("CSP of %s named %d domains; probed %d, dropped %d past the cap of %d", result.URL, len(named), probed, len(dropped), maxCSPProbesPerResponse)
 	}
 }
 
