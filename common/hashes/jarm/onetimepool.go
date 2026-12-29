@@ -18,9 +18,9 @@ type oneTimePool struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	FastDialer      *fastdialer.Dialer
-	// BeforeDial runs before every connection the pool opens, so a caller can
-	// admit each attempt rather than the whole fingerprint
-	BeforeDial func()
+	// maxConns stops Run after this many connections were opened, so the pool
+	// does not dial ahead of the probes; 0 means no limit
+	maxConns int
 	// dialFn dials the pool address; overridable in tests
 	dialFn func(ctx context.Context) (net.Conn, error)
 }
@@ -70,19 +70,8 @@ func (p *oneTimePool) Acquire(c context.Context) (net.Conn, error) {
 }
 
 func (p *oneTimePool) Run() error {
+	opened := 0
 	for {
-		select {
-		case <-p.ctx.Done():
-			return p.ctx.Err()
-		default:
-		}
-		if p.BeforeDial != nil {
-			p.BeforeDial()
-		}
-		// the wait for admission may outlast the fingerprint
-		if p.ctx.Err() != nil {
-			return p.ctx.Err()
-		}
 		conn, err := p.dialFn(p.ctx)
 		if err != nil {
 			// a target that refuses connections fails instantly; wait
@@ -101,6 +90,10 @@ func (p *oneTimePool) Run() error {
 			_ = conn.Close()
 			return p.ctx.Err()
 		case p.idleConnections <- conn:
+		}
+		opened++
+		if p.maxConns > 0 && opened >= p.maxConns {
+			return nil
 		}
 	}
 }

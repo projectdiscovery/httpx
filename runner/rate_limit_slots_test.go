@@ -288,3 +288,42 @@ func TestVirtualHostProbeTakesASlotPerRequest(t *testing.T) {
 	require.Greater(t, sent, 1, "the virtual-host probe sent more than one request")
 	require.GreaterOrEqual(t, limiter.count(), sent, "every request the probe sent took a slot")
 }
+
+type slowLimiter struct{ delay time.Duration }
+
+func (l *slowLimiter) Take()                             { time.Sleep(l.delay) }
+func (l *slowLimiter) TakeContext(context.Context) error { l.Take(); return nil }
+func (l *slowLimiter) Stop()                             {}
+
+// A low limit whose wait is longer than the time jarm has for a fingerprint
+// still gives the hash: the slots are taken before jarm starts its clock.
+func TestJarmHashSurvivesASlowLimiter(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	hash := func(limiter probeLimiter) string {
+		options := &Options{
+			Threads: 1, RateLimit: 1, Timeout: 1, Delay: -1, Methods: http.MethodGet,
+			NoFallbackScheme: true, DisableStdout: true, Jarm: true,
+			InputTargetHost:           []string{srv.URL},
+			MaxResponseBodySizeToRead: 1 << 20,
+			MaxResponseBodySizeToSave: 1 << 20,
+		}
+		var got string
+		options.OnResult = func(res Result) { got = res.JarmHash }
+		require.NoError(t, options.ValidateOptions())
+		r, err := New(options)
+		require.NoError(t, err)
+		defer r.Close()
+		r.ratelimiter = limiter
+		r.RunEnumeration()
+		return got
+	}
+
+	want := hash(&countingLimiter{})
+	require.NotEmpty(t, want)
+	// 11 slots at 400ms is 4.4s, longer than 3 times the 1s timeout
+	require.Equal(t, want, hash(&slowLimiter{delay: 400 * time.Millisecond}))
+}

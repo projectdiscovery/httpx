@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -84,39 +83,37 @@ func TestRunStopsOnCancel(t *testing.T) {
 	}
 }
 
-// The fingerprint's deadline covers the work it does, not the time it waits to
-// be admitted: a scan that allows one request a minute must not lose its whole
-// budget to the first wait and report nothing.
-func TestJarmAdmissionWaitIsOutsideTheDeadline(t *testing.T) {
-	var accepted atomic.Int64
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+// The pool stops after maxConns connections, so it never dials ahead of the
+// probes that need them.
+func TestRunStopsAfterMaxConns(t *testing.T) {
+	var dials atomic.Int64
+	pool, err := newOneTimePool(context.Background(), "127.0.0.1:1", 3)
 	require.NoError(t, err)
-	defer func() { _ = ln.Close() }()
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			accepted.Add(1)
-			_ = conn.Close()
-		}
-	}()
-
-	var once sync.Once
-	// a wait longer than the whole fingerprint budget
-	slow := func() { once.Do(func() { time.Sleep(4 * time.Second) }) }
-
-	done := make(chan struct{})
-	go func() {
-		Jarm(nil, "https://"+ln.Addr().String(), 1, WithBeforeDial(slow))
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(20 * time.Second):
-		t.Fatal("the fingerprint did not finish")
+	defer func() { _ = pool.Close() }()
+	pool.maxConns = 5
+	pool.dialFn = func(ctx context.Context) (net.Conn, error) {
+		dials.Add(1)
+		c, s := net.Pipe()
+		_ = s.Close()
+		return c, nil
 	}
+	done := make(chan error, 1)
+	go func() { done <- pool.Run() }()
+	for i := 0; i < 5; i++ {
+		conn, err := pool.Acquire(context.Background())
+		require.NoError(t, err)
+		_ = conn.Close()
+	}
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run kept dialing after maxConns connections")
+	}
+	require.EqualValues(t, 5, dials.Load())
+}
 
-	require.Positive(t, accepted.Load(), "the fingerprint opened its connection after waiting for admission")
+func TestProbes(t *testing.T) {
+	require.Equal(t, 0, Probes("http://example.com"))
+	require.Equal(t, 10, Probes("https://example.com"))
 }

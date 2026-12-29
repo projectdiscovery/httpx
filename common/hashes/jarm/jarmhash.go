@@ -23,55 +23,23 @@ type target struct {
 	Port int
 }
 
-// options customise how a fingerprint opens its connections.
-type options struct {
-	beforeDial func()
-}
-
-// Option customises a fingerprint.
-type Option func(*options)
-
-// WithBeforeDial runs fn before every connection the fingerprint opens,
-// including the pool's prefetches and the dials it retries after a failure. A
-// caller that has to account for each network attempt passes its admission
-// check here, so the whole fingerprint is admitted connection by connection
-// rather than once for the operation.
-func WithBeforeDial(fn func()) Option {
-	return func(o *options) {
-		if fn != nil {
-			o.beforeDial = fn
-		}
-	}
-}
-
 // fingerprint probes a single host/port
-func fingerprint(dialer *fastdialer.Dialer, t target, duration int, beforeDial func()) string {
+func fingerprint(dialer *fastdialer.Dialer, t target, duration int) string {
 	results := []string{}
 	addr := net.JoinHostPort(t.Host, fmt.Sprintf("%d", t.Port))
 	timeout := time.Duration(duration) * time.Second
 
-	// The fingerprint's budget is time spent working, not time spent waiting for
-	// admission: a scan that is told to make one request a minute would
-	// otherwise spend its whole deadline in the first wait and report nothing.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), (time.Duration(duration*poolCount) * time.Second))
 	defer cancel()
-	watchdog := time.AfterFunc(time.Duration(duration*poolCount)*time.Second, cancel)
-	defer watchdog.Stop()
-	if beforeDial != nil {
-		admitted := beforeDial
-		beforeDial = func() {
-			watchdog.Stop()
-			admitted()
-			watchdog.Reset(time.Duration(duration*poolCount) * time.Second)
-		}
-	}
 
 	pool, err := newOneTimePool(ctx, addr, poolCount)
 	if err != nil {
 		return ""
 	}
 	pool.FastDialer = dialer
-	pool.BeforeDial = beforeDial
+	// one connection per probe, so a caller that took a slot per probe is
+	// charged for every connection the pool opens
+	pool.maxConns = len(jarm.GetProbes(t.Host, t.Port))
 
 	defer pool.Close() //nolint
 	go pool.Run()      //nolint
@@ -103,11 +71,7 @@ func fingerprint(dialer *fastdialer.Dialer, t target, duration int, beforeDial f
 	return jarm.RawHashToFuzzyHash(strings.Join(results, ","))
 }
 
-func Jarm(dialer *fastdialer.Dialer, host string, duration int, opts ...Option) string {
-	config := &options{}
-	for _, opt := range opts {
-		opt(config)
-	}
+func Jarm(dialer *fastdialer.Dialer, host string, duration int) string {
 	t := target{}
 	if u, err := url.Parse(host); err == nil {
 		if u.Scheme == "http" {
@@ -123,5 +87,15 @@ func Jarm(dialer *fastdialer.Dialer, host string, duration int, opts ...Option) 
 	if t.Port == 0 {
 		t.Port = defaultPort
 	}
-	return fingerprint(dialer, t, duration, config.beforeDial)
+	return fingerprint(dialer, t, duration)
+}
+
+// Probes is the number of connections Jarm opens to host: none for an http
+// target, one per probe otherwise. A caller that rate limits takes this many
+// slots before it calls Jarm.
+func Probes(host string) int {
+	if u, err := url.Parse(host); err == nil && u.Scheme == "http" {
+		return 0
+	}
+	return len(jarm.GetProbes("", 0))
 }

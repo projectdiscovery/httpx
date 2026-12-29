@@ -3210,9 +3210,13 @@ retry:
 			jarmDialer = nil
 		}
 		if jarmDialer != nil {
-			// jarm opens a connection per probe, so each connection takes a slot
-			// rather than the fingerprint taking one for all of them
-			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout, jarm.WithBeforeDial(r.takeProbeSlot))
+			// jarm opens a connection per probe, so each takes a slot. The slots
+			// are taken before jarm starts its clock, so a low limit does not use
+			// up the time it has for the fingerprint.
+			for i := 0; i < jarm.Probes(fullURL); i++ {
+				r.takeProbeSlot()
+			}
+			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout)
 		}
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
