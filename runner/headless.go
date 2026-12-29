@@ -10,13 +10,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/errors"
 	"github.com/projectdiscovery/fastdialer/fastdialer"
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/networkpolicy"
 	"github.com/projectdiscovery/rod"
+	"github.com/projectdiscovery/rod/lib/cdp"
 	"github.com/projectdiscovery/rod/lib/launcher"
 	"github.com/projectdiscovery/rod/lib/launcher/flags"
 	"github.com/projectdiscovery/rod/lib/proto"
@@ -24,9 +27,7 @@ import (
 	"github.com/projectdiscovery/utils/chromeshell"
 	fileutil "github.com/projectdiscovery/utils/file"
 	iputil "github.com/projectdiscovery/utils/ip"
-	mapsutil "github.com/projectdiscovery/utils/maps"
 	osutils "github.com/projectdiscovery/utils/os"
-	sliceutil "github.com/projectdiscovery/utils/slice"
 	stringsutil "github.com/projectdiscovery/utils/strings"
 )
 
@@ -43,6 +44,182 @@ func MustDisableSandbox() bool {
 	// linux with root user needs "--no-sandbox" option
 	// https://github.com/chromium/chromium/blob/c4d3c31083a2e1481253ff2d24298a1dfe19c754/chrome/test/chromedriver/client/chromedriver.py#L209
 	return osutils.IsLinux() && os.Geteuid() == 0
+}
+
+// maxHeadlessNetworkRequests bounds the requests a page can make the scanner
+// keep. A page decides how many requests it sends, so the list has to be capped;
+// the number it made is still reported, so the cap is visible.
+// It is a variable so a test can lower it instead of making a page send a
+// thousand requests.
+var maxHeadlessNetworkRequests = 1000
+
+// pageRequests collects the requests of one page up to a limit. Every request is
+// counted, and only the first limit of them are kept, so neither the in-flight
+// map nor the returned list can be grown without bound by the page.
+type pageRequests struct {
+	mu       sync.Mutex
+	limit    int
+	total    int
+	dropped  int
+	pending  map[proto.NetworkRequestID]*NetworkRequest
+	finished []NetworkRequest
+}
+
+func newPageRequests(limit int) *pageRequests {
+	return &pageRequests{
+		limit:   limit,
+		pending: make(map[proto.NetworkRequestID]*NetworkRequest),
+	}
+}
+
+// start records an outbound request. Past the limit the request is counted and
+// dropped, so a page cannot grow the map it is tracked in.
+func (p *pageRequests) start(id proto.NetworkRequestID, req NetworkRequest) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.total++
+	// A redirect reuses the request ID of the request it follows, so an update
+	// for an ID already tracked has to go through even at the limit: the entry
+	// is replaced, not added.
+	if p.limit > 0 && len(p.pending) >= p.limit {
+		if _, tracked := p.pending[id]; !tracked {
+			// Counted as dropped, not as kept: the warning in the runner is
+			// about what the cap took away, not about the page's traffic.
+			p.dropped++
+			return
+		}
+	}
+	p.pending[id] = &req
+}
+
+// respond records the status of a response for a request that is tracked.
+func (p *pageRequests) respond(id proto.NetworkRequestID, status int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if req, ok := p.pending[id]; ok {
+		req.StatusCode = status
+	}
+}
+
+// finish moves a finished request to the kept list.
+func (p *pageRequests) finish(id proto.NetworkRequestID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	req, ok := p.pending[id]
+	if !ok {
+		return
+	}
+	delete(p.pending, id)
+	if req.StatusCode > 0 {
+		req.ErrorType = ""
+	}
+	p.keep(*req)
+}
+
+// fail moves a failed request to the kept list with the reason it failed.
+func (p *pageRequests) fail(id proto.NetworkRequestID, errorType string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	req, ok := p.pending[id]
+	if !ok {
+		return
+	}
+	delete(p.pending, id)
+	req.StatusCode = 0
+	req.ErrorType = errorType
+	p.keep(*req)
+}
+
+func (p *pageRequests) keep(req NetworkRequest) {
+	if p.limit > 0 && len(p.finished) >= p.limit {
+		p.dropped++
+		return
+	}
+	p.finished = append(p.finished, req)
+}
+
+// snapshot returns the kept requests, how many the page made in total, and how
+// many the cap dropped.
+func (p *pageRequests) snapshot() ([]NetworkRequest, int, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]NetworkRequest, len(p.finished))
+	copy(out, p.finished)
+	return out, p.total, p.dropped
+}
+
+// bodyLimited returns the serialized document cut at limit bytes. The cut
+// happens in the page, so a document larger than the limit never crosses the
+// CDP boundary: the scanner only ever holds what it asked for. A limit of zero
+// or less reads the whole document, as before.
+func bodyLimited(page *rod.Page, limit int) (string, error) {
+	if limit <= 0 {
+		return page.HTML()
+	}
+	// The cut runs in an isolated world, so the scripts of the page cannot
+	// replace the built-ins it uses: a page that overrides String.prototype.slice
+	// would otherwise hand back the whole document.
+	expression := `(() => {
+		const root = document.documentElement;
+		if (!root) { return ""; }
+		const html = root.outerHTML || "";
+		return html.length > ` + strconv.Itoa(limit) + ` ? html.slice(0, ` + strconv.Itoa(limit) + `) : html;
+	})()`
+	// A document that is replaced between creating the world and evaluating in
+	// it invalidates the context. The world is recreated until the page's context
+	// ends, and the cut never falls back to the page's own realm, where it can be
+	// undone.
+	var res *proto.RuntimeEvaluateResult
+	backoff := 5 * time.Millisecond
+	for {
+		world, err := proto.PageCreateIsolatedWorld{
+			FrameID:   page.FrameID,
+			WorldName: "httpx-body",
+		}.Call(page)
+		if err != nil {
+			return "", err
+		}
+		res, err = proto.RuntimeEvaluate{
+			Expression:    expression,
+			ContextID:     world.ExecutionContextID,
+			ReturnByValue: true,
+		}.Call(page)
+		if err == nil {
+			break
+		}
+		// A document that replaced the world, or a navigation that destroyed it
+		// while the evaluation was in flight, is worth another try for as long as
+		// the page is alive; any other failure is reported as it came.
+		if !errors.Is(err, cdp.ErrCtxNotFound) && !errors.Is(err, cdp.ErrCtxDestroyed) {
+			return "", err
+		}
+		select {
+		case <-page.GetContext().Done():
+			return "", err
+		case <-time.After(backoff):
+		}
+		if backoff < 200*time.Millisecond {
+			backoff *= 2
+		}
+	}
+	if res.ExceptionDetails != nil {
+		return "", fmt.Errorf("reading the document: %s", res.ExceptionDetails.Text)
+	}
+	// the page cut counts UTF-16 units, so a document of multibyte runes can
+	// still come back above the byte limit
+	return limitBytes(res.Result.Value.Str(), limit), nil
+}
+
+// limitBytes cuts s to at most limit bytes without splitting a rune.
+func limitBytes(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 type Browser struct {
@@ -226,22 +403,36 @@ func (b *Browser) SetNetworkPolicy(np *networkpolicy.NetworkPolicy, dialer *fast
 	b.dialer = dialer
 }
 
-func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle time.Duration, headers []string, fullPage bool, jsCodes []string) ([]byte, string, []NetworkRequest, error) {
-	page, router, networkRequests, err := b.setupPageAndNavigate(url, timeout, idle, headers, jsCodes)
+func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle time.Duration, headers []string, fullPage bool, jsCodes []string, bodyLimit int) ([]byte, string, []NetworkRequest, int, int, error) {
+	page, router, requests, err := b.setupPageAndNavigate(url, timeout, idle, headers, jsCodes)
 	if router != nil {
 		defer func() { _ = router.Stop() }()
 	}
-	if err != nil {
-		return nil, "", []NetworkRequest{}, err
+	if page != nil {
+		defer b.closePage(page)
 	}
-	defer b.closePage(page)
-
-	screenshot, body, err := b.takeScreenshotAndGetBody(page, fullPage)
+	// The total is read after the capture, so a request the page starts while
+	// the screenshot or the body is taken is counted too.
+	snapshot := func() ([]NetworkRequest, int, int) {
+		if requests == nil {
+			return nil, 0, 0
+		}
+		return requests.snapshot()
+	}
 	if err != nil {
-		return nil, "", networkRequests, err
+		collected, total, dropped := snapshot()
+		return nil, "", collected, total, dropped, err
 	}
 
-	return screenshot, body, networkRequests, nil
+	screenshot, body, err := b.takeScreenshotAndGetBody(page, fullPage, bodyLimit)
+	collected, total, dropped := snapshot()
+	if err != nil {
+		// The screenshot is taken before the body is read, so it is kept even
+		// when reading the body failed.
+		return screenshot, "", collected, total, dropped, err
+	}
+
+	return screenshot, body, collected, total, dropped, nil
 }
 
 // NavigateForRuntime loads url the same way a screenshot does, so the network
@@ -267,63 +458,43 @@ func (b *Browser) NavigateForRuntime(url string, timeout, idle time.Duration, he
 }
 
 // setupPageAndNavigate opens a page, performs all adaptive actions including JS injection
-func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle time.Duration, headers []string, jsCodes []string) (*rod.Page, *rod.HijackRouter, []NetworkRequest, error) {
+func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle time.Duration, headers []string, jsCodes []string) (*rod.Page, *rod.HijackRouter, *pageRequests, error) {
 	page, err := b.engine.Page(proto.TargetCreateTarget{})
 	if err != nil {
-		return nil, nil, []NetworkRequest{}, err
+		return nil, nil, nil, err
 	}
 
 	// Enable network
 	page.EnableDomain(proto.NetworkEnable{})
 
-	networkRequests := sliceutil.NewSyncSlice[NetworkRequest]()
-	requestsMap := mapsutil.NewSyncLockMap[string, *NetworkRequest]()
+	requests := newPageRequests(maxHeadlessNetworkRequests)
 
-	// Track requests from outbound to finished or failed. The handlers share
-	// the *NetworkRequest values, so they are registered in one EachEvent,
-	// which calls them one at a time from a single goroutine.
+	// Track requests from outbound to finished or failed.
 	go page.EachEvent(
 		// Intercept outbound requests
 		func(e *proto.NetworkRequestWillBeSent) {
 			if !stringsutil.HasPrefixAnyI(e.Request.URL, "http://", "https://") {
 				return
 			}
-			req := &NetworkRequest{
+			requests.start(e.RequestID, NetworkRequest{
 				RequestID:  string(e.RequestID),
 				URL:        e.Request.URL,
 				Method:     e.Request.Method,
 				StatusCode: -1,
 				ErrorType:  "QUIT_BEFORE_RESOURCE_LOADING_END",
-			}
-			_ = requestsMap.Set(string(e.RequestID), req)
+			})
 		},
 		// Intercept inbound responses
 		func(e *proto.NetworkResponseReceived) {
-			if requestsMap.Has(string(e.RequestID)) {
-				req, _ := requestsMap.Get(string(e.RequestID))
-				req.StatusCode = e.Response.Status
-			}
+			requests.respond(e.RequestID, e.Response.Status)
 		},
 		// Intercept network end requests
 		func(e *proto.NetworkLoadingFinished) {
-			if requestsMap.Has(string(e.RequestID)) {
-				req, _ := requestsMap.Get(string(e.RequestID))
-				if req.StatusCode > 0 {
-					req.ErrorType = ""
-				}
-				networkRequests.Append(*req)
-			}
+			requests.finish(e.RequestID)
 		},
 		// Intercept failed request
 		func(e *proto.NetworkLoadingFailed) {
-			if requestsMap.Has(string(e.RequestID)) {
-				req, _ := requestsMap.Get(string(e.RequestID))
-				req.StatusCode = 0 // mark to zero
-				req.ErrorType = getSimpleErrorType(e.ErrorText, string(e.Type), string(e.BlockedReason))
-				if stringsutil.HasPrefixAnyI(req.URL, "http://", "https://") {
-					networkRequests.Append(*req)
-				}
-			}
+			requests.fail(e.RequestID, getSimpleErrorType(e.ErrorText, string(e.Type), string(e.BlockedReason)))
 		},
 	)()
 
@@ -340,7 +511,7 @@ func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle t
 	// Page-wide SetExtraHeaders would send them to every origin.
 	router, err := b.hijackRequests(page, url, parseHeaders(headers))
 	if err != nil {
-		return page, nil, snapshot(networkRequests), err
+		return page, nil, requests, err
 	}
 
 	page = page.Timeout(timeout)
@@ -357,19 +528,19 @@ func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle t
 	}
 
 	if err := page.Navigate(url); err != nil {
-		return page, router, snapshot(networkRequests), err
+		return page, router, requests, err
 	}
 
 	if len(jsCodes) > 0 {
 		_, err := b.ExecuteJavascriptCodesWithPage(page, jsCodes)
 		if err != nil {
-			return page, router, snapshot(networkRequests), err
+			return page, router, requests, err
 		}
 	}
 
 	b.waitPageReady(page.Context(readyCtx), idle, waitReqIdle)
 
-	return page, router, snapshot(networkRequests), nil
+	return page, router, requests, nil
 }
 
 // hijackRequests intercepts the page requests. WebSocket connections are not
@@ -609,7 +780,7 @@ func ensureChromeShell(proxy string) (string, error) {
 }
 
 // takeScreenshotAndGetBody performs the screenshot actions
-func (b *Browser) takeScreenshotAndGetBody(page *rod.Page, fullPage bool) ([]byte, string, error) {
+func (b *Browser) takeScreenshotAndGetBody(page *rod.Page, fullPage bool, bodyLimit int) ([]byte, string, error) {
 	_ = page.WaitRepaint()
 
 	screenshot, err := page.Screenshot(fullPage, &proto.PageCaptureScreenshot{
@@ -619,7 +790,7 @@ func (b *Browser) takeScreenshotAndGetBody(page *rod.Page, fullPage bool) ([]byt
 		return nil, "", err
 	}
 
-	body, err := page.HTML()
+	body, err := bodyLimited(page, bodyLimit)
 	if err != nil {
 		return screenshot, "", err
 	}
@@ -701,15 +872,4 @@ func (b *Browser) ExecuteJavascriptCodesWithPage(page *rod.Page, jsc []string) (
 		outputs = append(outputs, output)
 	}
 	return outputs, nil
-}
-
-// snapshot copies the requests collected so far. The event handlers keep
-// appending while the page loads, so the slice must not be read directly.
-func snapshot(requests *sliceutil.SyncSlice[NetworkRequest]) []NetworkRequest {
-	out := make([]NetworkRequest, 0, requests.Len())
-	requests.Each(func(_ int, req NetworkRequest) error {
-		out = append(out, req)
-		return nil
-	})
-	return out
 }
