@@ -182,6 +182,12 @@ func New(options *Options) (*HTTPX, error) {
 				newHost = redirectedRequest.Host
 			}
 
+			// HSTS runs first: a Location that comes back as https is not a
+			// downgrade, and the credentials that were safe to send stay.
+			if options.RespectHSTS {
+				handleHSTS(redirectedRequest)
+			}
+
 			// Custom cookies are kept only for the same host (or its subdomains)
 			sameScope := isSameHostOrSubdomain(newHost, initialHost)
 			// A hop from https to plain http keeps the host and loses the
@@ -213,10 +219,6 @@ func New(options *Options) (*HTTPX, error) {
 			// cookie that shares a name with a removed secret cookie comes back
 			if sameScope && !downgrade {
 				httpx.setCustomCookies(redirectedRequest)
-			}
-
-			if options.RespectHSTS {
-				handleHSTS(redirectedRequest)
 			}
 
 			extendRedirectDeadline(redirectedRequest)
@@ -258,6 +260,12 @@ func New(options *Options) (*HTTPX, error) {
 				return http.ErrUseLastResponse
 			}
 
+			// HSTS runs first: a Location that comes back as https is not a
+			// downgrade.
+			if options.RespectHSTS {
+				handleHSTS(redirectedRequest)
+			}
+
 			// A hop from https to plain http keeps the host and loses the
 			// protection, so no credential follows it.
 			downgrade := requestsLeftTLS(redirectedRequest.URL, previousRequests)
@@ -283,10 +291,6 @@ func New(options *Options) (*HTTPX, error) {
 			// cookie that shares a name with a removed secret cookie comes back
 			if !downgrade {
 				httpx.setCustomCookies(redirectedRequest)
-			}
-
-			if options.RespectHSTS {
-				handleHSTS(redirectedRequest)
 			}
 
 			extendRedirectDeadline(redirectedRequest)
@@ -1551,9 +1555,11 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 			}
 		}
 		// A Location can carry credentials as userinfo, and rawhttp writes the
-		// userinfo of the URL it is given, so it is cleared with the headers.
+		// userinfo of the URL it is given, so it is cleared with the headers. The
+		// text is cut rather than re-serialized, so this does not decode the path
+		// a second time on its way to rawhttp.
 		parsed.User = nil
-		nextURL = parsed.String()
+		nextURL = stripURLUserinfo(nextURL)
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
@@ -2090,6 +2096,27 @@ func (h *HTTPX) stripCredentialsForDowngrade(req *http.Request) {
 	}
 }
 
+// stripURLUserinfo removes the user:password@ part of a URL's authority and
+// leaves the rest of the text as it was, so an escaped path stays escaped.
+func stripURLUserinfo(rawURL string) string {
+	schemeEnd := strings.Index(rawURL, "://")
+	if schemeEnd < 0 {
+		return rawURL
+	}
+	rest := rawURL[schemeEnd+3:]
+	authorityEnd := strings.IndexAny(rest, "/?#")
+	authority := rest
+	tail := ""
+	if authorityEnd >= 0 {
+		authority, tail = rest[:authorityEnd], rest[authorityEnd:]
+	}
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return rawURL
+	}
+	return rawURL[:schemeEnd+3] + authority[at+1:] + tail
+}
+
 // hasRequestBody reports whether a hop still carries a request body. net/http
 // keeps the method and the body across a 307 or a 308, so such a hop would
 // replay the body in clear.
@@ -2097,7 +2124,12 @@ func hasRequestBody(req *http.Request) bool {
 	if req == nil {
 		return false
 	}
-	return (req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0) || req.ContentLength > 0
+	// A nil ContentLength on a non-nil body means unknown, not empty, and
+	// net/http replays such a body across a 307 or a 308 when it has a GetBody.
+	if req.Body != nil && req.Body != http.NoBody {
+		return true
+	}
+	return req.ContentLength > 0
 }
 
 // unsafeDowngradedHop reports whether a raw hop leaves TLS after a chain that

@@ -165,6 +165,7 @@ func TestAppliedAuthDoesNotFollowASchemeDowngrade(t *testing.T) {
 	for _, unsafeMode := range []bool{false, true} {
 		seen := downgradeFixture(t, unsafeMode, secretFileProvider{}, nil)
 		headers := seen()
+		require.NotNil(t, headers, "the hop was never sent, so the empty header proves nothing (unsafe=%v)", unsafeMode)
 		require.Empty(t, headers.Get("X-Api-Key"), "the client applied a credential to a hop in clear (unsafe=%v)", unsafeMode)
 	}
 }
@@ -292,6 +293,11 @@ func downgradeRun(t *testing.T, unsafeMode bool, originFor func(destURL string) 
 	if body != "" {
 		req.Body = io.NopCloser(strings.NewReader(body))
 		req.ContentLength = int64(len(body))
+		// Without GetBody, net/http refuses a 307 or a 308 itself and the
+		// downgrade guard would never be the thing that stopped the replay.
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(body)), nil
+		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 	resp, err := h.Do(req, UnsafeOptions{})
@@ -332,4 +338,79 @@ func TestDowngradedBodyIsNotReplayed(t *testing.T) {
 			require.Equal(t, code, status, "the redirecting response is what gets reported (unsafe=%v, code=%d)", unsafeMode, code)
 		}
 	}
+}
+
+// A body of unknown length is still a body: net/http replays it across a 307 or
+// a 308 when it has a GetBody, so the downgraded hop is refused for it too.
+func TestDowngradedBodyOfUnknownLengthIsNotReplayed(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		var hit bool
+		destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit = true
+		}))
+		t.Cleanup(destination.Close)
+		origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, destination.URL+"/landing", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(origin.Close)
+
+		options := DefaultOptions
+		options.FollowRedirects = true
+		options.MaxRedirects = 5
+		options.Unsafe = unsafeMode
+		h, err := New(&options)
+		require.NoError(t, err)
+		t.Cleanup(h.Close)
+
+		req, err := h.NewRequest(http.MethodPost, origin.URL+"/start")
+		require.NoError(t, err)
+		const body = "user=a&password=hunter2"
+		req.Body = io.NopCloser(strings.NewReader(body))
+		// unknown length, as a streamed body has: net/http replays it on a 307
+		req.ContentLength = 0
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(body)), nil
+		}
+		resp, err := h.Do(req, UnsafeOptions{})
+		require.NoError(t, err)
+
+		require.False(t, hit, "the body was replayed in clear (unsafe=%v)", unsafeMode)
+		require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode, "the redirecting response is what gets reported (unsafe=%v)", unsafeMode)
+	}
+}
+
+// With RespectHSTS the redirecting response can upgrade the Location back to
+// https, and then nothing travels in clear: the credentials stay.
+func TestHSTSUpgradeKeepsTheCredentials(t *testing.T) {
+	var seen http.Header
+	destination := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Header.Clone()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(destination.Close)
+
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// HSTS makes the plain Location a TLS hop again.
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		w.Header().Set("Location", "http://"+strings.TrimPrefix(destination.URL, "https://")+"/landing")
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	options := DefaultOptions
+	options.FollowRedirects = true
+	options.MaxRedirects = 5
+	options.RespectHSTS = true
+	options.CustomHeaders = map[string][]string{"X-Api-Key": {"SECRET-API-KEY"}}
+	h, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	req, err := h.NewRequest(http.MethodGet, origin.URL+"/start")
+	require.NoError(t, err)
+	h.SetCustomHeaders(req, h.CustomHeaders)
+	_, err = h.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+
+	require.Equal(t, "SECRET-API-KEY", seen.Get("X-Api-Key"), "an HSTS upgrade is not a downgrade, so the credential stays")
 }
