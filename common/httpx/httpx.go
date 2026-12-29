@@ -192,7 +192,19 @@ func New(options *Options) (*HTTPX, error) {
 				redirectedRequest.Header.Del("Cookie")
 			}
 			if downgrade {
+				// A hop that still carries a body would replay it in clear: net/http
+				// keeps the method and the body across a 307 or a 308, so the redirect
+				// is refused rather than sent.
+				if hasRequestBody(redirectedRequest) {
+					return http.ErrUseLastResponse
+				}
 				httpx.stripCredentialsForDowngrade(redirectedRequest)
+				// A Location can carry credentials as userinfo, and net/http turns
+				// them into an Authorization header of its own before the transport
+				// runs, so stripping the header alone would not stop them.
+				if redirectedRequest.URL != nil {
+					redirectedRequest.URL.User = nil
+				}
 			}
 
 			applyAuthForRedirect(redirectedRequest, previousRequests, !downgrade)
@@ -250,7 +262,19 @@ func New(options *Options) (*HTTPX, error) {
 			// protection, so no credential follows it.
 			downgrade := requestsLeftTLS(redirectedRequest.URL, previousRequests)
 			if downgrade {
+				// A hop that still carries a body would replay it in clear: net/http
+				// keeps the method and the body across a 307 or a 308, so the redirect
+				// is refused rather than sent.
+				if hasRequestBody(redirectedRequest) {
+					return http.ErrUseLastResponse
+				}
 				httpx.stripCredentialsForDowngrade(redirectedRequest)
+				// A Location can carry credentials as userinfo, and net/http turns
+				// them into an Authorization header of its own before the transport
+				// runs, so stripping the header alone would not stop them.
+				if redirectedRequest.URL != nil {
+					redirectedRequest.URL.User = nil
+				}
 			}
 
 			applyAuthForRedirect(redirectedRequest, previousRequests, !downgrade)
@@ -1447,6 +1471,11 @@ func (h *HTTPX) doUnsafeWithOptions(req *retryablehttp.Request, unsafeOptions Un
 		if err != nil {
 			return resp, requestURLs, nil
 		}
+		if body != nil && unsafeDowngradedHop(currentURL, nextURL, previousURLs) {
+			// The hop would replay the body in clear, so the redirect is refused
+			// and the redirecting response is what gets reported.
+			return resp, requestURLs, nil
+		}
 		if !isHTTPSchemeURL(nextURL) {
 			return resp, requestURLs, nil
 		}
@@ -1521,6 +1550,10 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 				delete(nextHeaders, key)
 			}
 		}
+		// A Location can carry credentials as userinfo, and rawhttp writes the
+		// userinfo of the URL it is given, so it is cleared with the headers.
+		parsed.URL.User = nil
+		nextURL = parsed.URL.String()
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
@@ -2055,6 +2088,31 @@ func (h *HTTPX) stripCredentialsForDowngrade(req *http.Request) {
 		}
 		delete(req.Header, key)
 	}
+}
+
+// hasRequestBody reports whether a hop still carries a request body. net/http
+// keeps the method and the body across a 307 or a 308, so such a hop would
+// replay the body in clear.
+func hasRequestBody(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	return (req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0) || req.ContentLength > 0
+}
+
+// unsafeDowngradedHop reports whether a raw hop leaves TLS after a chain that
+// was on https. currentURL is the hop the redirect came from, which the chain
+// the caller holds does not include yet.
+func unsafeDowngradedHop(currentURL, nextURL string, previous []*url.URL) bool {
+	next, err := urlutil.ParseURL(nextURL, true)
+	if err != nil {
+		return false
+	}
+	chain := previous
+	if current, err := urlutil.ParseURL(currentURL, true); err == nil {
+		chain = append(append([]*url.URL{}, previous...), current.URL)
+	}
+	return chainLeftTLS(next.URL, chain)
 }
 
 // chainLeftTLS reports whether a raw chain has been through a plaintext hop

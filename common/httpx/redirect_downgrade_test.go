@@ -1,9 +1,11 @@
 package httpx
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/projectdiscovery/httpx/common/authprovider"
@@ -257,4 +259,77 @@ func tlsTailChainFixture(t *testing.T, unsafeMode bool) func() http.Header {
 	_, err = h.Do(req, UnsafeOptions{})
 	require.NoError(t, err)
 	return func() http.Header { return seen }
+}
+
+// downgradeRun serves a TLS origin that redirects to a plain destination on the
+// same host, sends one request, and returns the status that came back, what the
+// plain hop received, and whether it was reached at all.
+func downgradeRun(t *testing.T, unsafeMode bool, originFor func(destURL string) http.HandlerFunc, method, body string) (int, http.Header, bool) {
+	t.Helper()
+
+	var seen http.Header
+	var hit bool
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		seen = r.Header.Clone()
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(destination.Close)
+
+	origin := httptest.NewTLSServer(originFor(destination.URL))
+	t.Cleanup(origin.Close)
+
+	options := DefaultOptions
+	options.FollowRedirects = true
+	options.MaxRedirects = 5
+	options.Unsafe = unsafeMode
+	h, err := New(&options)
+	require.NoError(t, err)
+	t.Cleanup(h.Close)
+
+	req, err := h.NewRequest(method, origin.URL+"/start")
+	require.NoError(t, err)
+	if body != "" {
+		req.Body = io.NopCloser(strings.NewReader(body))
+		req.ContentLength = int64(len(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	resp, err := h.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	return resp.StatusCode, seen, hit
+}
+
+// A Location can carry credentials as userinfo, and net/http turns them into an
+// Authorization header of its own before the transport runs, so the header strip
+// has to clear them as well.
+func TestLocationUserinfoDoesNotFollowADowngrade(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		_, seen, hit := downgradeRun(t, unsafeMode, func(destURL string) http.HandlerFunc {
+			u, err := url.Parse(destURL)
+			require.NoError(t, err)
+			u.User = url.UserPassword("locuser", "locpass")
+			return func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, u.String(), http.StatusFound)
+			}
+		}, http.MethodGet, "")
+		require.True(t, hit, "the hop is still followed (unsafe=%v)", unsafeMode)
+		require.Empty(t, seen.Get("Authorization"), "Location userinfo became an Authorization header in clear (unsafe=%v)", unsafeMode)
+	}
+}
+
+// net/http keeps the method and the body across a 307 or a 308, so a downgraded
+// hop would replay the body in clear. The redirect is refused instead, and the
+// redirecting response is what comes back.
+func TestDowngradedBodyIsNotReplayed(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			status, _, hit := downgradeRun(t, unsafeMode, func(destURL string) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, destURL+"/landing", code)
+				}
+			}, http.MethodPost, "user=a&password=hunter2")
+			require.False(t, hit, "the body was replayed in clear (unsafe=%v, code=%d)", unsafeMode, code)
+			require.Equal(t, code, status, "the redirecting response is what gets reported (unsafe=%v, code=%d)", unsafeMode, code)
+		}
+	}
 }
