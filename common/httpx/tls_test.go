@@ -1,7 +1,12 @@
 package httpx
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +14,71 @@ import (
 	"testing"
 	"time"
 )
+
+func TestTLSHostPortStripsIPv6BracketsWithoutPort(t *testing.T) {
+	tests := []struct {
+		rawURL   string
+		wantHost string
+		wantPort string
+	}{
+		{rawURL: "https://[::1]/", wantHost: "::1", wantPort: "443"},
+		{rawURL: "https://[::1]:8443/", wantHost: "::1", wantPort: "8443"},
+		{rawURL: "https://example.com/", wantHost: "example.com", wantPort: "443"},
+		{rawURL: "https://example.com:8443/", wantHost: "example.com", wantPort: "8443"},
+	}
+
+	for _, tc := range tests {
+		req, err := http.NewRequest(http.MethodGet, tc.rawURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", tc.rawURL, err)
+		}
+		gotHost, gotPort := tlsHostPort(req.URL)
+		if gotHost != tc.wantHost || gotPort != tc.wantPort {
+			t.Errorf("tlsHostPort(%q) = (%q, %q), want (%q, %q)", tc.rawURL, gotHost, gotPort, tc.wantHost, tc.wantPort)
+		}
+	}
+}
+
+func TestTLSGrabIPv6WithoutPort(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("::1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://[::1]/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	h := &HTTPX{}
+	got := h.TLSGrab(&http.Response{
+		Request: req,
+		TLS: &tls.ConnectionState{
+			Version:          tls.VersionTLS13,
+			CipherSuite:      tls.TLS_AES_128_GCM_SHA256,
+			PeerCertificates: []*x509.Certificate{cert},
+		},
+	})
+	if got == nil {
+		t.Fatal("TLSGrab returned nil")
+	}
+	if got.Host != "::1" || got.Port != "443" {
+		t.Fatalf("TLSGrab got Host=%q Port=%q, want Host=%q Port=%q", got.Host, got.Port, "::1", "443")
+	}
+}
 
 func TestZTLSGrabClosesConnection(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
