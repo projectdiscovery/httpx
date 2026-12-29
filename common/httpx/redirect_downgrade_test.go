@@ -16,6 +16,13 @@ import (
 // destination on the same host, and records what the destination received.
 // The host is the same, so nothing but the scheme tells the two hops apart.
 func downgradeFixture(t *testing.T, unsafeMode bool, provider authprovider.AuthProvider, headers map[string][]string) func() http.Header {
+	return downgradeChainFixture(t, unsafeMode, provider, headers, 0)
+}
+
+// downgradeChainFixture is downgradeFixture with plain hops in between: with one
+// plain hop the chain is https -> http -> http, so the second hop comes from a
+// plain connection and the credentials must stay off it.
+func downgradeChainFixture(t *testing.T, unsafeMode bool, provider authprovider.AuthProvider, headers map[string][]string, plainHops int) func() http.Header {
 	t.Helper()
 
 	var seen http.Header
@@ -25,8 +32,19 @@ func downgradeFixture(t *testing.T, unsafeMode bool, provider authprovider.AuthP
 	}))
 	t.Cleanup(destination.Close)
 
+	next := destination.URL
+	for i := 0; i < plainHops; i++ {
+		target := next
+		middle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", target)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(middle.Close)
+		next = middle.URL
+	}
+
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", destination.URL)
+		w.Header().Set("Location", next)
 		w.WriteHeader(http.StatusFound)
 	}))
 	t.Cleanup(origin.Close)
@@ -157,5 +175,32 @@ func TestCredentialFollowsARedirectThatStaysOnTLS(t *testing.T) {
 		headers := seen()
 		require.Equal(t, "SECRET-API-KEY", headers.Get("X-Api-Key"), "the credential was dropped on a hop that stayed on TLS (unsafe=%v)", unsafeMode)
 		require.Equal(t, "trace-1", headers.Get("X-Trace-Id"), "a plain header stays (unsafe=%v)", unsafeMode)
+	}
+}
+
+// The downgrade holds for the rest of the chain: a second hop that comes from a
+// plain connection does not make the credentials safe to send again.
+func TestCredentialDoesNotFollowAChainedDowngrade(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		seen := downgradeChainFixture(t, unsafeMode, nil, map[string][]string{
+			"X-Api-Key":  {"SECRET-API-KEY"},
+			"X-Trace-Id": {"trace-1"},
+		}, 1)
+		headers := seen()
+		require.Empty(t, headers.Get("X-Api-Key"), "the credential came back on the second plain hop (unsafe=%v)", unsafeMode)
+		require.Equal(t, "trace-1", headers.Get("X-Trace-Id"), "a header that carries no credential stays (unsafe=%v)", unsafeMode)
+	}
+}
+
+// The client-applied secret and the -H cookies stay off the second plain hop
+// too: they are what the strategies re-attach after a hop.
+func TestAppliedAuthDoesNotFollowAChainedDowngrade(t *testing.T) {
+	for _, unsafeMode := range []bool{false, true} {
+		seen := downgradeChainFixture(t, unsafeMode, secretFileProvider{}, map[string][]string{
+			"Cookie": {"session=SECRET-COOKIE"},
+		}, 1)
+		headers := seen()
+		require.Empty(t, headers.Get("X-Api-Key"), "the client applied a credential on the second plain hop (unsafe=%v)", unsafeMode)
+		require.Empty(t, headers.Get("Cookie"), "the cookie came back on the second plain hop (unsafe=%v)", unsafeMode)
 	}
 }

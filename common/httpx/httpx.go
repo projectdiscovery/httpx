@@ -187,7 +187,7 @@ func New(options *Options) (*HTTPX, error) {
 			// A hop from https to plain http keeps the host and loses the
 			// protection, so it is a trust boundary of its own: every credential
 			// the request carries would travel in clear after it.
-			downgrade := isSchemeDowngrade(lastPreviousURL(previousRequests), redirectedRequest.URL)
+			downgrade := isPlainHTTP(redirectedRequest.URL) && requestsLeftTLS(previousRequests)
 			if !sameScope {
 				redirectedRequest.Header.Del("Cookie")
 			}
@@ -248,7 +248,7 @@ func New(options *Options) (*HTTPX, error) {
 
 			// A hop from https to plain http keeps the host and loses the
 			// protection, so no credential follows it.
-			downgrade := isSchemeDowngrade(lastPreviousURL(previousRequests), redirectedRequest.URL)
+			downgrade := isPlainHTTP(redirectedRequest.URL) && requestsLeftTLS(previousRequests)
 			if downgrade {
 				httpx.stripCredentialsForDowngrade(redirectedRequest)
 			}
@@ -1509,7 +1509,7 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 	sameScope := isSameHostOrSubdomain(nextHost, initialHost)
 	// The host is the same on a downgrade, the connection is not protected any
 	// more, so the hop carries no credential.
-	downgrade := isSchemeDowngrade(lastVisitedURL(previousURLs), parsed.URL)
+	downgrade := isPlainHTTP(parsed.URL) && chainLeftTLS(previousURLs)
 	if !sameScope {
 		deleteUnsafeHeader(nextHeaders, "Cookie")
 		deleteUnsafeHeader(nextHeaders, "Authorization")
@@ -2057,30 +2057,30 @@ func (h *HTTPX) stripCredentialsForDowngrade(req *http.Request) {
 	}
 }
 
-// lastVisitedURL returns the URL of the hop a raw redirect came from.
-func lastVisitedURL(previous []*url.URL) *url.URL {
-	if len(previous) == 0 {
-		return nil
-	}
-	return previous[len(previous)-1]
+// isPlainHTTP reports whether a URL is plain http, the scheme no credential
+// travels under.
+func isPlainHTTP(u *url.URL) bool {
+	return u != nil && strings.EqualFold(u.Scheme, "http")
 }
 
-// lastPreviousURL returns the URL of the hop a redirect came from.
-func lastPreviousURL(previous []*http.Request) *url.URL {
-	if len(previous) == 0 || previous[len(previous)-1] == nil {
-		return nil
+// chainLeftTLS reports whether any hop of a raw chain was on https.
+func chainLeftTLS(previous []*url.URL) bool {
+	for _, hop := range previous {
+		if hop != nil && strings.EqualFold(hop.Scheme, "https") {
+			return true
+		}
 	}
-	return previous[len(previous)-1].URL
+	return false
 }
 
-// isSchemeDowngrade reports whether a hop moves from https to plain http. The
-// host can be the same; what changes is that the request line and every header
-// after it travel in clear.
-func isSchemeDowngrade(previous, next *url.URL) bool {
-	if previous == nil || next == nil {
-		return false
+// requestsLeftTLS reports whether any request of a chain was on https.
+func requestsLeftTLS(previous []*http.Request) bool {
+	for _, hop := range previous {
+		if hop != nil && hop.URL != nil && strings.EqualFold(hop.URL.Scheme, "https") {
+			return true
+		}
 	}
-	return strings.EqualFold(previous.Scheme, "https") && strings.EqualFold(next.Scheme, "http")
+	return false
 }
 
 // credentialHeaderNames are the header names that carry a credential whatever
