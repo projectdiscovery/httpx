@@ -105,6 +105,41 @@ func refusePinned(proxy func(*http.Request) (*url.URL, error)) func(*http.Reques
 // dialFunc dials addr, as net.Dialer.DialContext does.
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
+// dialCancelKey is the context key of the request context whose cancellation
+// also cancels a dial. net/http dials on a context detached from the request
+// context, which keeps values but drops cancellation, so a request cancelled
+// while its connection is being dialed or handshaken would otherwise leave the
+// dial running until the dialer timeout.
+type dialCancelKey struct{}
+
+// WithDialCancel returns a copy of ctx whose dials are cancelled when ctx is.
+func WithDialCancel(ctx context.Context) context.Context {
+	if ctx.Done() == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, dialCancelKey{}, ctx)
+}
+
+// withDialCancel makes a dial follow the cancellation of the request context
+// stored by WithDialCancel, even when net/http passes a detached dial context.
+func withDialCancel(dial dialFunc) dialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if reqCtx, ok := ctx.Value(dialCancelKey{}).(context.Context); ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			stop := context.AfterFunc(reqCtx, cancel)
+			if reqCtx.Err() != nil {
+				cancel()
+			}
+			defer func() {
+				stop()
+				cancel()
+			}()
+		}
+		return dial(ctx, network, addr)
+	}
+}
+
 // recordDialedIP wraps dial to record the ip of a connection to the host of a
 // WithHost context. A connection to another host, such as a proxy, is not
 // recorded.

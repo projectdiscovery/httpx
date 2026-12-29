@@ -496,6 +496,34 @@ func TestDo_FollowRedirectsToUnreachableTarget(t *testing.T) {
 	}
 }
 
+// A redirect target that stays silent until the probe deadline runs out must not
+// cost the answer already in hand: the host did answer, with a redirect.
+func TestDo_FollowRedirectsKeepsTheAnswerWhenTheProbeDeadlineExpires(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/hang", http.StatusFound)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+
+	options := DefaultOptions
+	options.CdnCheck = "false"
+	options.Timeout = 300 * time.Millisecond
+	options.RetryMax = 0
+	options.FollowRedirects = true
+	options.MaxRedirects = 10
+	ht, err := New(&options)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, ts.URL+"/start", nil)
+	require.NoError(t, err)
+	resp, err := ht.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode)
+}
+
 func TestDoUnsafe_bodyFramedAcrossRedirect(t *testing.T) {
 	const body = "test-body-marker"
 	cases := map[string]func() io.ReadCloser{

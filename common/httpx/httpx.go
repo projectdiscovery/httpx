@@ -267,7 +267,7 @@ func New(options *Options) (*HTTPX, error) {
 		gologger.Warning().Msg("HTTP/3 is experimental and currently falls back to default TLS negotiation")
 	}
 	transport := &http.Transport{
-		DialContext:         recordDialedIP(httpx.Dialer.Dial),
+		DialContext:         recordDialedIP(withDialCancel(httpx.Dialer.Dial)),
 		MaxIdleConnsPerHost: -1,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
@@ -279,7 +279,7 @@ func New(options *Options) (*HTTPX, error) {
 	// Clone before protocol-specific ALPN is applied. Impersonation keeps the
 	// previous base config; utls does not take NextProtos from it.
 	impersonateTLS := transport.TLSClientConfig.Clone()
-	transport.DialTLSContext = recordDialedIP(httpx.buildTLSDialer(options, impersonateTLS))
+	transport.DialTLSContext = recordDialedIP(withDialCancel(httpx.buildTLSDialer(options, impersonateTLS)))
 
 	switch httpx.Options.Protocol {
 	case HTTP11:
@@ -353,7 +353,7 @@ func New(options *Options) (*HTTPX, error) {
 	client2Opts := *options
 	client2Opts.Protocol = HTTP2
 	transport2 := &http.Transport{
-		DialContext: httpx.Dialer.Dial,
+		DialContext: withDialCancel(httpx.Dialer.Dial),
 		// The client only probes a target once, an idle connection kept open
 		// for it would hold a file descriptor for the rest of the scan.
 		DisableKeepAlives: true,
@@ -365,7 +365,7 @@ func New(options *Options) (*HTTPX, error) {
 	}
 	transport2.TLSClientConfig.Certificates = options.ClientCertificates
 	transport2.Proxy = transport.Proxy
-	transport2.DialTLSContext = httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone())
+	transport2.DialTLSContext = withDialCancel(httpx.buildTLSDialer(&client2Opts, transport2.TLSClientConfig.Clone()))
 	transport2.TLSClientConfig.NextProtos = []string{"h2"}
 	if httpx.Options.SniName != "" {
 		transport2.TLSClientConfig.ServerName = httpx.Options.SniName
@@ -410,7 +410,22 @@ func New(options *Options) (*HTTPX, error) {
 		}
 	}
 
+	// A proxied request finishes its dial once the CONNECT tunnel is up, so the
+	// TLS handshake that follows runs with nothing bounding it.
+	transport.TLSHandshakeTimeout = tlsHandshakeBound(httpx.Options)
+	transport2.TLSHandshakeTimeout = tlsHandshakeBound(httpx.Options)
+
 	return httpx, nil
+}
+
+// tlsHandshakeBound is how long a TLS handshake may take when no dial covers
+// it, such as one after a proxied CONNECT: the timeout the probe was given, and
+// net/http's own default when the scan set none.
+func tlsHandshakeBound(options *Options) time.Duration {
+	if options != nil && options.Timeout > 0 {
+		return options.Timeout
+	}
+	return 10 * time.Second
 }
 
 // explicitALPN is set only for -pr http11 and -pr http2. The default dial
@@ -1683,19 +1698,26 @@ func NetworkPolicyHasFilters(np *networkpolicy.NetworkPolicy) bool {
 // rawURL. Only the scheme is checked: host, address and port rules are left
 // to the dialer, which applies them to the resolved address.
 func schemeAllowed(np *networkpolicy.NetworkPolicy, rawURL string) bool {
-	if np == nil || (len(np.DenySchemeList) == 0 && len(np.AllowSchemeList) == 0) {
-		return true
-	}
 	scheme := "http"
 	if idx := strings.Index(rawURL, "://"); idx > 0 && !strings.ContainsAny(rawURL[:idx], "/?#") {
 		// rawhttp sends a reference without a scheme, such as
 		// localhost:8080/path?u=http://example.com, over plain HTTP.
 		scheme = strings.ToLower(rawURL[:idx])
 	}
+	return SchemeAllowed(np, scheme)
+}
+
+// SchemeAllowed reports whether the scheme lists of np allow scheme. A scheme
+// other than http or https is denied: rawhttp sends any URL without an https://
+// prefix as plain HTTP, so a scheme such as ftp:// would reach the target over a
+// transport the scheme lists never saw. Only the scheme is checked; host,
+// address and port rules belong to the caller that knows the endpoint.
+func SchemeAllowed(np *networkpolicy.NetworkPolicy, scheme string) bool {
+	if np == nil || (len(np.DenySchemeList) == 0 && len(np.AllowSchemeList) == 0) {
+		return true
+	}
+	scheme = strings.ToLower(scheme)
 	if scheme != "http" && scheme != "https" {
-		// rawhttp sends any URL without an https:// prefix as plain HTTP,
-		// so a scheme such as ftp:// would reach the target over a
-		// transport the scheme lists never saw. Reject it.
 		return false
 	}
 	if _, denied := np.DenySchemeList[scheme]; denied {
