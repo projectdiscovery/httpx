@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -8,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/levels"
+	"github.com/projectdiscovery/gologger/writer"
 	customport "github.com/projectdiscovery/httpx/common/customports"
 	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/stretchr/testify/require"
@@ -139,4 +143,65 @@ func TestCSPProbeIsBoundedPerResponse(t *testing.T) {
 	}
 	require.LessOrEqual(t, probed, 100, "a single CSP made httpx probe %d domains", probed)
 	require.Positive(t, probed, "no CSP domain was probed at all")
+}
+
+// captureWriter keeps the debug lines a scan writes, so a test can read what the
+// cap reported.
+type captureWriter struct{ buf *bytes.Buffer }
+
+func (w captureWriter) Write(data []byte, _ levels.Level) { w.buf.Write(data) }
+
+// The debug line counts distinct domains: a policy that repeats a host past the
+// cap loses that host once, not once per repeat, and the number it says the
+// policy named is the number of names rather than the number of lines.
+func TestCSPProbeReportsDistinctDroppedDomains(t *testing.T) {
+	const distinct = 100
+	sources := make([]string, 0, distinct+11)
+	for i := 0; i < distinct; i++ {
+		sources = append(sources, "csp-report-"+strconv.Itoa(i)+".invalid")
+	}
+	// past the cap: five repeats of a host the policy already named, and three
+	// hosts it did not
+	for i := 0; i < 5; i++ {
+		sources = append(sources, "csp-report-0.invalid")
+	}
+	for i := distinct; i < distinct+3; i++ {
+		sources = append(sources, "csp-report-"+strconv.Itoa(i)+".invalid")
+	}
+	// and three repeats of a host past the cap that was never probed: it is one
+	// domain the cap kept out, not four
+	for i := 0; i < 3; i++ {
+		sources = append(sources, "csp-report-"+strconv.Itoa(distinct)+".invalid")
+	}
+
+	// The debug line is what the cap reports to the user, so the test reads it.
+	// The logger has no getters, so what it starts with is restored by hand.
+	buf := &bytes.Buffer{}
+	gologger.DefaultLogger.SetWriter(captureWriter{buf: buf})
+	gologger.DefaultLogger.SetMaxLevel(levels.LevelDebug)
+	defer func() {
+		gologger.DefaultLogger.SetWriter(writer.NewCLI())
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+	}()
+
+	r, err := New(&Options{
+		Threads:   5,
+		RateLimit: 1000,
+		Timeout:   1,
+		Methods:   http.MethodGet,
+		Delay:     -1,
+		CSPProbe:  true,
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	// The extractor hands the probe distinct names, but the probe is what has to
+	// count them: a policy that repeats a host must not read as more domains
+	// lost than the cap actually took away.
+	result := Result{URL: "https://target.example/", CSPData: &httpx.CSPData{Domains: sources}}
+	output := make(chan Result, len(sources)*4)
+	r.probeCSPDomains(result, r.hp, "http", &r.scanopts, output)
+
+	require.Contains(t, buf.String(), "named 103 domains; probed 100, dropped 3 past the cap of 100",
+		"the cap reported something other than the distinct domains it kept out")
 }
