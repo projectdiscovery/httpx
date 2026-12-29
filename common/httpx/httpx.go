@@ -1667,19 +1667,26 @@ func NetworkPolicyHasFilters(np *networkpolicy.NetworkPolicy) bool {
 // rawURL. Only the scheme is checked: host, address and port rules are left
 // to the dialer, which applies them to the resolved address.
 func schemeAllowed(np *networkpolicy.NetworkPolicy, rawURL string) bool {
-	if np == nil || (len(np.DenySchemeList) == 0 && len(np.AllowSchemeList) == 0) {
-		return true
-	}
 	scheme := "http"
 	if idx := strings.Index(rawURL, "://"); idx > 0 && !strings.ContainsAny(rawURL[:idx], "/?#") {
 		// rawhttp sends a reference without a scheme, such as
 		// localhost:8080/path?u=http://example.com, over plain HTTP.
 		scheme = strings.ToLower(rawURL[:idx])
 	}
+	return SchemeAllowed(np, scheme)
+}
+
+// SchemeAllowed reports whether the scheme lists of np allow scheme. A scheme
+// other than http or https is denied: rawhttp sends any URL without an https://
+// prefix as plain HTTP, so a scheme such as ftp:// would reach the target over a
+// transport the scheme lists never saw. Only the scheme is checked; host,
+// address and port rules belong to the caller that knows the endpoint.
+func SchemeAllowed(np *networkpolicy.NetworkPolicy, scheme string) bool {
+	if np == nil || (len(np.DenySchemeList) == 0 && len(np.AllowSchemeList) == 0) {
+		return true
+	}
+	scheme = strings.ToLower(scheme)
 	if scheme != "http" && scheme != "https" {
-		// rawhttp sends any URL without an https:// prefix as plain HTTP,
-		// so a scheme such as ftp:// would reach the target over a
-		// transport the scheme lists never saw. Reject it.
 		return false
 	}
 	if _, denied := np.DenySchemeList[scheme]; denied {

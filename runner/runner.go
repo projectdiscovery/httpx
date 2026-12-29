@@ -2427,20 +2427,13 @@ func (r *Runner) alternateAllowed(input, other *urlutil.URL) bool {
 // policySchemeAllowed reports whether the policy's scheme lists allow scheme.
 // Validate takes a host, so a policy that carries scheme lists never sees a
 // scheme through it: the scheme has to be asked about on its own, the same way
-// the port a portless input reaches is.
+// the port a portless input reaches is. The rule itself lives in httpx, which
+// applies it to the unsafe requests and the pipeline probe.
 func (r *Runner) policySchemeAllowed(scheme string) bool {
-	if r.hp == nil || r.hp.NetworkPolicy == nil || scheme == "" {
+	if r.hp == nil || scheme == "" {
 		return true
 	}
-	scheme = strings.ToLower(scheme)
-	if _, denied := r.hp.NetworkPolicy.DenySchemeList[scheme]; denied {
-		return false
-	}
-	if len(r.hp.NetworkPolicy.AllowSchemeList) > 0 {
-		_, allowed := r.hp.NetworkPolicy.AllowSchemeList[scheme]
-		return allowed
-	}
-	return true
+	return httpx.SchemeAllowed(r.hp.NetworkPolicy, scheme)
 }
 
 // endpointAllowed reports whether the policy allows the endpoint a request to u
