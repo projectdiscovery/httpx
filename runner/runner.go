@@ -3516,11 +3516,15 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 	}
 
 	// Determine base URL: prefer finalURL (redirect target) then apply <base href>
-	baseNet, _ := url.Parse(req.String())
+	baseNet, baseErr := url.Parse(req.String())
 	if finalURL != "" {
 		if u, err := url.Parse(finalURL); err == nil {
 			baseNet = u
+			baseErr = nil
 		}
+	}
+	if baseNet == nil {
+		return "", "", "", nil, "", baseErr
 	}
 	if baseHref != "" {
 		if bu, err := url.Parse(baseHref); err == nil {

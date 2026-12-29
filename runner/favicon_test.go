@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/projectdiscovery/httpx/common/customheader"
+	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/projectdiscovery/httpx/common/stringz"
+	retryablehttp "github.com/projectdiscovery/retryablehttp-go"
 	urlutil "github.com/projectdiscovery/utils/url"
 	"github.com/stretchr/testify/require"
 )
@@ -230,4 +233,29 @@ func TestFilterFaviconComparesWholeHash(t *testing.T) {
 	require.Equal(t, hash, results[0].FavIconMMH3)
 
 	require.Empty(t, run(hash), "-ffc %s must filter favicon %s", hash, hash)
+}
+
+// In -unsafe mode, req.String() may contain invalid percent escapes that
+// url.Parse rejects with (nil, err). HandleFaviconHash must return that error
+// instead of panicking on a nil baseNet pointer.
+func TestHandleFaviconHashInvalidUnsafeURLDoesNotPanic(t *testing.T) {
+	u, err := urlutil.ParseURL("https://example.com/%invalid", true)
+	require.NoError(t, err)
+	req, err := retryablehttp.NewRequestFromURLWithContext(context.Background(), http.MethodGet, u, nil)
+	require.NoError(t, err)
+
+	r := &Runner{options: &Options{}}
+	hp := &httpx.HTTPX{}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"default probe", "<html></html>"},
+		{"base href", `<html><head><base href="/sub/"></head></html>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, err := r.HandleFaviconHash(hp, req, []byte(tc.body), "", true)
+			require.Error(t, err)
+		})
+	}
 }
