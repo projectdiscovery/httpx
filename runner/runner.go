@@ -100,6 +100,15 @@ func (r *Runner) takeProbeSlot() {
 	}
 }
 
+// takeProbeSlotContext takes one slot from the scan's rate limiter, ending the
+// wait when ctx ends so a probe that no longer needs the slot never takes it.
+func (r *Runner) takeProbeSlotContext(ctx context.Context) error {
+	if r.ratelimiter == nil {
+		return nil
+	}
+	return r.ratelimiter.TakeContext(ctx)
+}
+
 // Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
@@ -3216,7 +3225,7 @@ retry:
 			for i := 0; i < jarm.Probes(fullURL); i++ {
 				r.takeProbeSlot()
 			}
-			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout)
+			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout, jarm.WithBeforeRedial(r.takeProbeSlotContext))
 		}
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {

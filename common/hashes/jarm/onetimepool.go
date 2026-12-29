@@ -21,6 +21,9 @@ type oneTimePool struct {
 	// maxConns stops Run after this many connections were opened, so the pool
 	// does not dial ahead of the probes; 0 means no limit
 	maxConns int
+	// beforeRedial runs before a connection is dialed again after a failed
+	// attempt, so the caller can take a slot for that redial
+	beforeRedial func(context.Context) error
 	// dialFn dials the pool address; overridable in tests
 	dialFn func(ctx context.Context) (net.Conn, error)
 }
@@ -80,6 +83,19 @@ func (p *oneTimePool) Run() error {
 			case <-p.ctx.Done():
 				return p.ctx.Err()
 			case <-time.After(dialRetryDelay):
+			}
+			if p.ctx.Err() != nil {
+				return p.ctx.Err()
+			}
+			// a redial after a failure is another connection attempt, so it
+			// takes its own slot before it goes out
+			if p.beforeRedial != nil {
+				if err := p.beforeRedial(p.ctx); err != nil {
+					return err
+				}
+			}
+			if p.ctx.Err() != nil {
+				return p.ctx.Err()
 			}
 			continue
 		}
