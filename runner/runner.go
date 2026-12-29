@@ -3523,10 +3523,7 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 			baseErr = nil
 		}
 	}
-	if baseNet == nil {
-		return "", "", "", nil, "", baseErr
-	}
-	if baseHref != "" {
+	if baseNet != nil && baseHref != "" {
 		if bu, err := url.Parse(baseHref); err == nil {
 			baseNet = baseNet.ResolveReference(bu)
 		}
@@ -3580,6 +3577,9 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		}
 
 		// Resolve relative/absolute href
+		if baseNet == nil {
+			continue
+		}
 		parsedHref, err := url.Parse(raw)
 		if err != nil {
 			continue
@@ -3639,6 +3639,10 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		faviconData = respFav.Data
 		gologger.Debug().Msgf("favicon resolved url=%s raw_href=%s size=%d bytes", faviconURL, faviconPath, len(faviconData))
 		break
+	}
+
+	if baseNet == nil && faviconMMH3 == "" && baseErr != nil {
+		return "", "", "", nil, "", baseErr
 	}
 
 	return faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, nil

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -258,4 +259,19 @@ func TestHandleFaviconHashInvalidUnsafeURLDoesNotPanic(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+
+	t.Run("inline data favicon still succeeds", func(t *testing.T) {
+		dataURL := "data:image/gif;base64," + base64.StdEncoding.EncodeToString(testFaviconGIF)
+		body := fmt.Sprintf(`<html><head><link rel="icon" href="%s"></head></html>`, dataURL)
+		wantMMH3, wantMD5, err := stringz.FaviconHash(testFaviconGIF)
+		require.NoError(t, err)
+
+		mmh3, md5h, path, data, favURL, err := r.HandleFaviconHash(hp, req, []byte(body), "", true)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("%d", wantMMH3), mmh3)
+		require.Equal(t, wantMD5, md5h)
+		require.Equal(t, "data:", path)
+		require.Equal(t, testFaviconGIF, data)
+		require.Empty(t, favURL)
+	})
 }
