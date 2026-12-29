@@ -23,6 +23,24 @@ import (
 // and reading back responses expecting at least 2 with HTTP/1.1 or HTTP/1.0
 const pipelineMinReplies = 2
 
+// ProbeOption customises a probe that sends requests of its own.
+type ProbeOption func(*pipelineOptions)
+
+type pipelineOptions struct {
+	beforeSend func()
+}
+
+// WithBeforeSend runs fn before each request the probe writes. A caller that
+// accounts for every request passes its admission check here, so the probe's
+// ten pipelined requests are admitted one by one rather than all at once.
+func WithBeforeSend(fn func()) ProbeOption {
+	return func(o *pipelineOptions) {
+		if fn != nil {
+			o.beforeSend = fn
+		}
+	}
+}
+
 // pipelineMaxBytes caps what the probe reads, so a server that keeps sending
 // without ever completing a reply cannot hold it.
 const pipelineMaxBytes = 64 * 1024
@@ -57,7 +75,30 @@ func countFramedResponses(data []byte, method string) int {
 	return count
 }
 
-func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
+func (h *HTTPX) SupportPipeline(protocol, method, host string, port int, opts ...ProbeOption) bool {
+	config := &pipelineOptions{}
+	for _, opt := range opts {
+		opt(config)
+	}
+	// The connection is held while each request waits for its slot, so a server
+	// with a short idle timeout can close it between two writes. One reconnect
+	// keeps that from being read as a server that cannot pipeline; the replayed
+	// requests take their slots like any other request.
+	supported, connected, err := h.pipelineAttempt(protocol, method, host, port, config)
+	// A dial that never connected sent nothing, so a second attempt would only
+	// repeat the same failure with its own slots and its own timeout.
+	if err == nil || !connected {
+		return supported
+	}
+	supported, _, _ = h.pipelineAttempt(protocol, method, host, port, config)
+	return supported
+}
+
+// pipelineAttempt sends the pipelined requests over one connection. A
+// transport failure is returned as an error, so the caller can tell a
+// connection that died from a server that answered without pipelining, and
+// connected reports whether the attempt got a connection at all.
+func (h *HTTPX) pipelineAttempt(protocol, method, host string, port int, config *pipelineOptions) (bool, bool, error) {
 	protocol = strings.ToLower(protocol)
 	addr := host
 	if port == 0 {
@@ -74,9 +115,13 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	if h.Options != nil && h.Options.Timeout > 0 {
 		timeout = h.Options.Timeout
 	}
-	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout)
+	// the connection is a network attempt of its own, before any request is sent
+	if config.beforeSend != nil {
+		config.beforeSend()
+	}
+	conn, dialInfo, err := h.pipelineDial(protocol, addr, timeout, config.beforeSend)
 	if err != nil {
-		return false
+		return false, false, err
 	}
 	defer func() { _ = conn.Close() }()
 	requestTarget := "/"
@@ -90,14 +135,18 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 		}
 	}
 	dummyReq := fmt.Sprintf("%s %s HTTP/1.1\nHost: %s\n%s\n", method, requestTarget, addr, proxyHeader)
-	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-		return false
-	}
 	// send some probes
 	nprobes := 10
 	for i := 0; i < nprobes; i++ {
+		if config.beforeSend != nil {
+			config.beforeSend()
+		}
+		// the deadline covers this write, not the wait for its slot
+		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return false, true, err
+		}
 		if _, err = conn.Write([]byte(dummyReq)); err != nil {
-			return false
+			return false, true, err
 		}
 	}
 	gotReplies := 0
@@ -115,7 +164,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 			break
 		}
 		if err := conn.SetReadDeadline(readBy); err != nil {
-			return false
+			return false, true, err
 		}
 		n, err := conn.Read(reply)
 		// Only the bytes of this read are new, the rest of the buffer is stale.
@@ -127,7 +176,7 @@ func (h *HTTPX) SupportPipeline(protocol, method, host string, port int) bool {
 	}
 
 	// expect at least 2 replies
-	return gotReplies >= pipelineMinReplies
+	return gotReplies >= pipelineMinReplies, true, nil
 }
 
 // pipelineDialInfo records how the pipeline probe reached the target through
@@ -137,7 +186,7 @@ type pipelineDialInfo struct {
 	proxyURL     *url.URL
 }
 
-func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.Conn, pipelineDialInfo, error) {
+func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration, beforeSend func()) (net.Conn, pipelineDialInfo, error) {
 	var info pipelineDialInfo
 	protocol = strings.ToLower(protocol)
 	if protocol != "http" && protocol != "https" {
@@ -196,7 +245,11 @@ func (h *HTTPX) pipelineDial(protocol, addr string, timeout time.Duration) (net.
 			conn, err = hd.DialContext(ctx, "tcp", addr)
 			if err != nil && protocol == "http" && isCONNECTRejected(err) {
 				// Forward-only proxies reject CONNECT on plain HTTP ports.
-				// Fall back to an absolute-form request through the proxy.
+				// Fall back to an absolute-form request through the proxy, which
+				// is another connection attempt and takes its own slot.
+				if beforeSend != nil {
+					beforeSend()
+				}
 				conn, err = hd.dialProxy(ctx)
 				if err == nil {
 					_ = conn.SetDeadline(time.Time{})

@@ -7,6 +7,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/projectdiscovery/fastdialer/fastdialer"
+	"github.com/stretchr/testify/require"
 )
 
 // TestRunBacksOffOnDialFailure: a target that refuses every connection must
@@ -79,4 +82,113 @@ func TestRunStopsOnCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run is stuck on a full pool after cancel: goroutine leaked")
 	}
+}
+
+// The pool stops after maxConns connections, so it never dials ahead of the
+// probes that need them.
+func TestRunStopsAfterMaxConns(t *testing.T) {
+	var dials atomic.Int64
+	pool, err := newOneTimePool(context.Background(), "127.0.0.1:1", 3)
+	require.NoError(t, err)
+	defer func() { _ = pool.Close() }()
+	pool.maxConns = 5
+	pool.dialFn = func(ctx context.Context) (net.Conn, error) {
+		dials.Add(1)
+		c, s := net.Pipe()
+		_ = s.Close()
+		return c, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- pool.Run() }()
+	for i := 0; i < 5; i++ {
+		conn, err := pool.Acquire(context.Background())
+		require.NoError(t, err)
+		_ = conn.Close()
+	}
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run kept dialing after maxConns connections")
+	}
+	require.EqualValues(t, 5, dials.Load())
+}
+
+func TestProbes(t *testing.T) {
+	require.Equal(t, 0, Probes("http://example.com"))
+	require.Equal(t, 10, Probes("https://example.com"))
+}
+
+type countingSlotLimiter struct {
+	slots atomic.Int64
+}
+
+func (l *countingSlotLimiter) take(context.Context) error {
+	l.slots.Add(1)
+	return nil
+}
+
+type blockingSlotLimiter struct {
+	calls atomic.Int64
+}
+
+func (l *blockingSlotLimiter) take(ctx context.Context) error {
+	l.calls.Add(1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func refusedTarget(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return "https://" + addr
+}
+
+// A redial after a refused connection is another connection attempt, so it
+// takes one more slot before it goes out, and the dials never outnumber the
+// slots taken.
+func TestJarmRedialTakesASlot(t *testing.T) {
+	host := refusedTarget(t)
+
+	var dials atomic.Int64
+	dialerOptions := fastdialer.DefaultOptions
+	dialerOptions.DialerTimeout = time.Second
+	dialerOptions.OnDialResult = func(context.Context, string, string, error) {
+		dials.Add(1)
+	}
+	dialer, err := fastdialer.NewDialer(dialerOptions)
+	require.NoError(t, err)
+	defer dialer.Close()
+
+	limiter := &countingSlotLimiter{}
+	for i := 0; i < Probes(host); i++ {
+		require.NoError(t, limiter.take(context.Background()))
+	}
+
+	start := time.Now()
+	got := Jarm(dialer, host, 1, WithBeforeRedial(limiter.take))
+	elapsed := time.Since(start)
+
+	require.Empty(t, got)
+	require.Less(t, elapsed, 4*time.Second, "the fingerprint did not return by its deadline")
+	require.Greater(t, dials.Load(), int64(Probes(host)), "the refused target was redialed")
+	require.LessOrEqual(t, dials.Load(), limiter.slots.Load(), "a redial went out without a slot")
+}
+
+// A redial slot wait that blocks until the fingerprint ends must end with the
+// pool's context, so the call still returns by its deadline.
+func TestJarmRedialSlotWaitEndsWithDeadline(t *testing.T) {
+	host := refusedTarget(t)
+	limiter := &blockingSlotLimiter{}
+
+	start := time.Now()
+	got := Jarm(nil, host, 1, WithBeforeRedial(limiter.take))
+	elapsed := time.Since(start)
+
+	require.Empty(t, got)
+	require.Positive(t, limiter.calls.Load(), "the redial did not wait for a slot")
+	require.Less(t, elapsed, 4*time.Second, "a blocked redial slot outlived the fingerprint deadline")
 }

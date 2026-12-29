@@ -82,6 +82,33 @@ import (
 	wappalyzer "github.com/projectdiscovery/wappalyzergo"
 )
 
+// probeLimiter is what a scan takes a slot from before it sends anything, the
+// main request and every probe alike. It is an interface so a test can count the
+// slots a scan takes without waiting for them.
+type probeLimiter interface {
+	Take()
+	TakeContext(ctx context.Context) error
+	Stop()
+}
+
+// takeProbeSlot takes one slot from the scan's rate limiter. A probe that sends
+// without one sends faster than -rl asked for, and a target sees more traffic
+// than the user allowed for.
+func (r *Runner) takeProbeSlot() {
+	if r.ratelimiter != nil {
+		r.ratelimiter.Take()
+	}
+}
+
+// takeProbeSlotContext takes one slot from the scan's rate limiter, ending the
+// wait when ctx ends so a probe that no longer needs the slot never takes it.
+func (r *Runner) takeProbeSlotContext(ctx context.Context) error {
+	if r.ratelimiter == nil {
+		return nil
+	}
+	return r.ratelimiter.TakeContext(ctx)
+}
+
 // Runner is a client for running the enumeration process.
 type Runner struct {
 	seenMux sync.Mutex
@@ -96,7 +123,7 @@ type Runner struct {
 	hm                 *hybrid.HybridMap
 	excludeCdn         bool
 	stats              clistats.StatisticsClient
-	ratelimiter        *ratelimit.Limiter
+	ratelimiter        probeLimiter
 	HostErrorsCache    gcache.Cache[string, int]
 	browser            *Browser
 	ditClassifier *dit.Classifier
@@ -2919,10 +2946,8 @@ retry:
 	// check for virtual host
 	isvhost := false
 	if scanopts.VHost {
-		if r.ratelimiter != nil {
-			r.ratelimiter.Take()
-		}
-		isvhost, _ = hp.IsVirtualHost(req, httpx.UnsafeOptions{})
+		// the probe sends the target request and a random-host request
+		isvhost, _ = hp.IsVirtualHost(req, httpx.UnsafeOptions{}, httpx.WithBeforeSend(r.takeProbeSlot))
 		if isvhost {
 			builder.WriteString(" [vhost]")
 		}
@@ -2942,10 +2967,8 @@ retry:
 				port = p
 			}
 		}
-		if r.ratelimiter != nil {
-			r.ratelimiter.Take()
-		}
-		pipeline = hp.SupportPipeline(protocol, method, URL.Host, port)
+		// the probe writes ten requests, so each one takes a slot
+		pipeline = hp.SupportPipeline(protocol, method, URL.Host, port, httpx.WithBeforeSend(r.takeProbeSlot))
 		if pipeline {
 			builder.WriteString(" [pipeline]")
 		}
@@ -2957,9 +2980,7 @@ retry:
 	var http2 bool
 	// if requested probes for http2
 	if scanopts.HTTP2Probe {
-		if r.ratelimiter != nil {
-			r.ratelimiter.Take()
-		}
+		r.takeProbeSlot()
 		http2 = hp.SupportHTTP2(protocol, method, URL.String())
 		if http2 {
 			builder.WriteString(" [http2]")
@@ -3231,7 +3252,13 @@ retry:
 			jarmDialer = nil
 		}
 		if jarmDialer != nil {
-			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout)
+			// jarm opens a connection per probe, so each takes a slot. The slots
+			// are taken before jarm starts its clock, so a low limit does not use
+			// up the time it has for the fingerprint.
+			for i := 0; i < jarm.Probes(fullURL); i++ {
+				r.takeProbeSlot()
+			}
+			jarmhash = jarm.Jarm(jarmDialer, fullURL, r.options.Timeout, jarm.WithBeforeRedial(r.takeProbeSlotContext))
 		}
 		builder.WriteString(" [")
 		if !scanopts.OutputWithNoColor {
@@ -3630,6 +3657,8 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		// An icon on another host is another origin, so it does not carry the
 		// page's credentials.
 		r.scopeFaviconCredentials(clone, req.URL, resolvedURL)
+		// the icon is a request of its own, so it takes its own slot
+		r.takeProbeSlot()
 		respFav, err := hp.Do(clone, httpx.UnsafeOptions{})
 		if err != nil || len(respFav.Data) == 0 {
 			tries++
@@ -3645,6 +3674,7 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 				rootClone.SetURL(rootResolvedURL)
 				rootClone.Host = faviconRequestHost(explicitHost, requestHostname, rootResolvedURL)
 				r.scopeFaviconCredentials(rootClone, req.URL, rootResolvedURL)
+				r.takeProbeSlot()
 				if respFav2, err3 := hp.Do(rootClone, httpx.UnsafeOptions{}); err3 == nil && len(respFav2.Data) > 0 {
 					respFav = respFav2
 					clone = rootClone
