@@ -9,7 +9,7 @@ require (
 	github.com/go-faker/faker/v4 v4.13.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/go-viper/mapstructure/v2 v2.6.0
-	github.com/gocarina/gocsv v0.0.0-20240520201108-78e41c74b4b1
+	github.com/gocarina/gocsv v1.0.1
 	github.com/happyhackingspace/dit v0.0.36
 	github.com/hbakhtiyor/strsim v0.0.0-20190107154042-4d2bbb273edf
 	github.com/julienschmidt/httprouter v1.3.0
