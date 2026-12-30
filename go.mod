@@ -21,28 +21,28 @@ require (
 	github.com/projectdiscovery/asnmap v1.2.0
 	github.com/projectdiscovery/awesome-search-queries v0.0.0-20260104120501-961ef30f7193
 	github.com/projectdiscovery/cdncheck v1.4.0
-	github.com/projectdiscovery/clistats v0.1.13
-	github.com/projectdiscovery/dsl v0.10.0
-	github.com/projectdiscovery/fastdialer v0.6.8
+	github.com/projectdiscovery/clistats v0.1.14
+	github.com/projectdiscovery/dsl v0.11.0
+	github.com/projectdiscovery/fastdialer v0.6.9
 	github.com/projectdiscovery/fdmax v0.0.9
 	github.com/projectdiscovery/gcache v0.0.0-20241015120333-12546c6e3f4c
-	github.com/projectdiscovery/goconfig v0.0.5
+	github.com/projectdiscovery/goconfig v0.0.6
 	github.com/projectdiscovery/goflags v0.2.5
 	github.com/projectdiscovery/goja v0.0.0-20261209214201-1bd432ee394c
-	github.com/projectdiscovery/gologger v1.1.80
+	github.com/projectdiscovery/gologger v1.1.81
 	github.com/projectdiscovery/govaluate v0.0.0-20261208164851-3660bd5ec956
-	github.com/projectdiscovery/hmap v0.0.110
+	github.com/projectdiscovery/hmap v0.0.111
 	github.com/projectdiscovery/jarm-go v0.0.0-20261024230946-287503242a0b
 	github.com/projectdiscovery/mapcidr v1.1.97
-	github.com/projectdiscovery/networkpolicy v0.1.63
-	github.com/projectdiscovery/ratelimit v0.1.4
-	github.com/projectdiscovery/rawhttp v0.3.6
-	github.com/projectdiscovery/retryablehttp-go v1.3.40
+	github.com/projectdiscovery/networkpolicy v0.1.64
+	github.com/projectdiscovery/ratelimit v0.1.5
+	github.com/projectdiscovery/rawhttp v0.3.7
+	github.com/projectdiscovery/retryablehttp-go v1.3.41
 	github.com/projectdiscovery/rod v0.117.0
 	github.com/projectdiscovery/tlsx v1.5.4
 	github.com/projectdiscovery/useragent v0.0.110
-	github.com/projectdiscovery/utils v0.12.2
-	github.com/projectdiscovery/wappalyzergo v0.3.15
+	github.com/projectdiscovery/utils v0.12.3
+	github.com/projectdiscovery/wappalyzergo v0.3.16
 	github.com/rs/xid v1.6.0
 	github.com/seh-msft/burpxml v1.0.1
 	github.com/spaolacci/murmur3 v1.1.0
@@ -66,6 +66,8 @@ require (
 	github.com/alecthomas/chroma/v2 v2.14.0 // indirect
 	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/andybalholm/cascadia v1.3.5 // indirect
+	github.com/antchfx/htmlquery v1.4.0 // indirect
+	github.com/antchfx/xpath v1.4.1 // indirect
 	github.com/anthropics/anthropic-sdk-go/v2 v2.15.0 // indirect
 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 // indirect
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
@@ -78,6 +80,7 @@ require (
 	github.com/charmbracelet/lipgloss v0.13.0 // indirect
 	github.com/charmbracelet/x/ansi v0.3.2 // indirect
 	github.com/cheggaaa/pb/v3 v3.1.6 // indirect
+	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/cloudflare/cfssl v1.7.1 // indirect
 	github.com/cloudflare/circl v1.6.4 // indirect
 	github.com/cnf/structhash v0.0.0-20250313080605-df4c6cc74a9a // indirect
@@ -89,11 +92,12 @@ require (
 	github.com/ebitengine/purego v0.10.0 // indirect
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/felixge/fgprof v0.9.5 // indirect
-	github.com/gaissmai/bart v0.30.0 // indirect
+	github.com/gaissmai/bart v0.31.2 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-ole/go-ole v1.2.6 // indirect
 	github.com/go-sourcemap/sourcemap v2.1.3+incompatible // indirect
+	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/golang/snappy v0.0.4 // indirect
 	github.com/google/certificate-transparency-go v1.4.0 // indirect
 	github.com/google/go-github/v92 v92.0.0 // indirect
@@ -107,6 +111,8 @@ require (
 	github.com/hashicorp/go-version v1.9.0 // indirect
 	github.com/iangcarroll/cookiemonster v1.6.0 // indirect
 	github.com/invopop/jsonschema v0.14.0 // indirect
+	github.com/itchyny/gojq v0.12.21 // indirect
+	github.com/itchyny/timefmt-go v0.1.9 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/kataras/jwt v0.1.10 // indirect
 	github.com/klauspost/compress v1.20.2 // indirect
@@ -114,8 +120,8 @@ require (
 	github.com/lucasb-eyer/go-colorful v1.3.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
-	github.com/mattn/go-isatty v0.0.20 // indirect
-	github.com/mattn/go-runewidth v0.0.16 // indirect
+	github.com/mattn/go-isatty v0.0.24 // indirect
+	github.com/mattn/go-runewidth v0.0.31 // indirect
 	github.com/miekg/dns v1.1.73 // indirect
 	github.com/minio/selfupdate v0.6.1-0.20230907112617-f11e74f84ca7 // indirect
 	github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd // indirect
@@ -130,7 +136,7 @@ require (
 	github.com/projectdiscovery/freeport v0.0.8 // indirect
 	github.com/projectdiscovery/gostruct v0.0.2 // indirect
 	github.com/projectdiscovery/machineid v0.0.0-20250715113114-c77eb3567582 // indirect
-	github.com/projectdiscovery/retryabledns v1.1.0 // indirect
+	github.com/projectdiscovery/retryabledns v1.1.1 // indirect
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d // indirect
