@@ -115,6 +115,12 @@ func newBrowser(proxy, downloadProxy string, useLocal bool, optionalArgs map[str
 	if err != nil {
 		return nil, errors.Wrap(err, "could not create temporary directory")
 	}
+	cleanupTemp := true
+	defer func() {
+		if cleanupTemp {
+			_ = os.RemoveAll(dataStore)
+		}
+	}()
 
 	chromeLauncher := launcher.New().
 		Leakless(true).
@@ -208,9 +214,11 @@ func newBrowser(proxy, downloadProxy string, useLocal bool, optionalArgs map[str
 
 	browser := rod.New().ControlURL(launcherURL)
 	if browserErr := browser.Connect(); browserErr != nil {
+		chromeLauncher.Kill()
 		return nil, browserErr
 	}
 
+	cleanupTemp = false
 	engine := &Browser{
 		tempDir: dataStore,
 		engine:  browser,
@@ -231,10 +239,12 @@ func (b *Browser) ScreenshotWithBody(url string, timeout time.Duration, idle tim
 	if router != nil {
 		defer func() { _ = router.Stop() }()
 	}
+	if page != nil {
+		defer b.closePage(page)
+	}
 	if err != nil {
 		return nil, "", []NetworkRequest{}, err
 	}
-	defer b.closePage(page)
 
 	screenshot, body, err := b.takeScreenshotAndGetBody(page, fullPage)
 	if err != nil {
@@ -353,7 +363,9 @@ func (b *Browser) setupPageAndNavigate(url string, timeout time.Duration, idle t
 		// Register before Navigate so the first SPA XHRs are tracked by the
 		// request-idle waiter. Zero/negative idle skips this (the idle waiter
 		// and WaitDOMStable reject non-positive durations).
-		waitReqIdle = waitRequestIdle(page, idle)
+		var cancelReqIdle context.CancelFunc
+		waitReqIdle, cancelReqIdle = waitRequestIdle(page, idle)
+		defer cancelReqIdle()
 	}
 
 	if err := page.Navigate(url); err != nil {
@@ -555,7 +567,7 @@ var idleIgnoredTypes = []proto.NetworkResourceType{
 // on the page session with an empty loader id, but reports its end on the
 // worker target, which is not attached. rod would wait for that request
 // until the page timeout.
-func waitRequestIdle(page *rod.Page, d time.Duration) func(context.Context) {
+func waitRequestIdle(page *rod.Page, d time.Duration) (func(context.Context), context.CancelFunc) {
 	page, cancel := page.WithCancel()
 	pending := map[proto.NetworkRequestID]struct{}{}
 	idle := rodutils.NewIdleCounter(d)
@@ -585,7 +597,7 @@ func waitRequestIdle(page *rod.Page, d time.Duration) func(context.Context) {
 			cancel()
 		}()
 		wait()
-	}
+	}, cancel
 }
 
 // defaultBrowserLauncher returns a new launcher with the flags of configured,

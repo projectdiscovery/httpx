@@ -448,3 +448,44 @@ func TestScreenshotUsesProxy(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, body, "VIA-PROXY")
 }
+
+func TestNewBrowserRemovesTempDirOnError(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TEMP", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("PATH", t.TempDir())
+
+	browser, err := NewBrowser("", true, nil)
+	require.Error(t, err)
+	require.Nil(t, browser)
+
+	entries, readErr := os.ReadDir(tmp)
+	require.NoError(t, readErr)
+	require.Empty(t, entries, "failed NewBrowser must not leak its user data directory")
+}
+
+func TestScreenshotWithBodyClosesPageOnError(t *testing.T) {
+	if _, ok := launcher.LookPath(); !ok {
+		t.Skip("chrome is not installed")
+	}
+	browser, err := NewBrowser("", true, nil)
+	require.NoError(t, err)
+	defer browser.Close()
+
+	before, err := browser.engine.Pages()
+	require.NoError(t, err)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, "<html><body>ok</body></html>")
+	}))
+	defer srv.Close()
+
+	_, _, _, err = browser.ScreenshotWithBody(srv.URL, 5*time.Second, 0, nil, false, []string{"throw new Error('boom')"})
+	require.Error(t, err)
+
+	after, err := browser.engine.Pages()
+	require.NoError(t, err)
+	require.Len(t, after, len(before), "failed ScreenshotWithBody must close the page it opened")
+}
