@@ -19,6 +19,8 @@ func TestParseTargetRejectsInvalidEmptyAndHTTP(t *testing.T) {
 		"example.com",
 		"http://example.com",
 		"HTTP://example.com:80",
+		"https://example.com:0",
+		"https://example.com:99999",
 	} {
 		t.Run(input, func(t *testing.T) {
 			_, ok := parseTarget(input)

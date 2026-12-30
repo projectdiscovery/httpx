@@ -75,9 +75,11 @@ func parseTarget(host string) (target, bool) {
 	}
 	t := target{Host: u.Hostname(), Port: defaultPort}
 	if portStr := u.Port(); portStr != "" {
-		if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
-			t.Port = p
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return target{}, false
 		}
+		t.Port = p
 	}
 	return t, true
 }
