@@ -496,10 +496,15 @@ func rejectedALPN(err error) bool {
 }
 
 // clientCertTLSConfig returns a copy of fastdialer's default TLS config that
-// presents certs.
+// presents certs. mTLS configs do not share fastdialer's process-wide session
+// cache, because a resumed ticket would let an unauthenticated or differently
+// certified client reuse another client's authenticated TLS session.
 func clientCertTLSConfig(certs []tls.Certificate) *tls.Config {
 	cfg := fastdialer.DefaultTLSConfig.Clone()
 	cfg.Certificates = certs
+	if len(certs) > 0 {
+		cfg.ClientSessionCache = nil
+	}
 	return cfg
 }
 
