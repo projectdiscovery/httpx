@@ -125,6 +125,72 @@ func TestPrepareUnsafeRedirect_HTTPSDowngrade_StripsCredentials(t *testing.T) {
 	require.Empty(t, outHeaders.Get("Authorization"))
 	require.Empty(t, outHeaders.Get("Proxy-Authorization"))
 	require.Empty(t, outHeaders.Get("Cookie"))
-	require.Empty(t, outHeaders.Get("X-API-Key"))
+	require.Empty(t, outHeaders["X-API-Key"])
 	require.Equal(t, "keep", outHeaders.Get("X-Trace"))
+}
+
+func TestRedirect_RespectHSTS_KeepsCredentials(t *testing.T) {
+	var gotAuth, gotCookie, gotAPIKey string
+	httpsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCookie = r.Header.Get("Cookie")
+		gotAPIKey = r.Header.Get("X-API-Key")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpsTarget.Close()
+
+	targetURL, err := url.Parse(httpsTarget.URL)
+	require.NoError(t, err)
+	httpLocation := "http://" + targetURL.Host + "/upgraded"
+
+	httpsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		http.Redirect(w, r, httpLocation, http.StatusFound)
+	}))
+	defer httpsOrigin.Close()
+
+	originURL, err := url.Parse(httpsOrigin.URL)
+	require.NoError(t, err)
+
+	auth := &mockAuthProvider{
+		strategies: map[string][]authx.AuthStrategy{
+			originURL.Hostname(): {
+				authx.NewBearerTokenAuthStrategy(&authx.Secret{Token: "topsecret"}),
+				authx.NewHeadersAuthStrategy(&authx.Secret{
+					Headers: []authx.KV{{Key: "X-API-Key", Value: "key123"}},
+				}),
+				authx.NewCookiesAuthStrategy(&authx.Secret{
+					Cookies: []authx.Cookie{{Key: "auth", Value: "val123"}},
+				}),
+			},
+		},
+	}
+
+	opts := DefaultOptions
+	opts.FollowRedirects = true
+	opts.RespectHSTS = true
+	opts.Timeout = 5 * time.Second
+	opts.AuthProvider = auth
+	opts.CustomHeaders = map[string][]string{
+		"Cookie": {"session=customsecret"},
+	}
+
+	client, err := New(&opts)
+	require.NoError(t, err)
+
+	req, err := retryablehttp.NewRequest(http.MethodGet, httpsOrigin.URL+"/start", nil)
+	require.NoError(t, err)
+	client.SetCustomHeaders(req, client.CustomHeaders)
+	for _, s := range auth.LookupURL(originURL) {
+		s.ApplyOnRR(req)
+	}
+
+	resp, err := client.Do(req, UnsafeOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	require.Equal(t, "Bearer topsecret", gotAuth)
+	require.Contains(t, gotCookie, "session=customsecret")
+	require.Contains(t, gotCookie, "auth=val123")
+	require.Equal(t, "key123", gotAPIKey)
 }
