@@ -129,7 +129,7 @@ func New(options *Options) (*HTTPX, error) {
 		}
 	}
 
-	applyAuthForRedirect := func(redirectedRequest *http.Request, previousRequests []*http.Request) {
+	applyAuthForRedirect := func(redirectedRequest *http.Request, previousRequests []*http.Request, downgraded bool) {
 		// -secret-file headers are applied for each redirect host according to their own domain rules
 		if httpx.Options.AuthProvider == nil {
 			return
@@ -142,6 +142,14 @@ func New(options *Options) (*HTTPX, error) {
 			for _, strategy := range prevStrategies {
 				strategy.Remove(redirectedRequest)
 			}
+		}
+
+		// Never re-attach credentials over plaintext HTTP after an HTTPS hop.
+		if downgraded {
+			for _, strategy := range newStrategies {
+				strategy.Remove(redirectedRequest)
+			}
+			return
 		}
 
 		// Apply only strategies that match the destination
@@ -175,22 +183,27 @@ func New(options *Options) (*HTTPX, error) {
 				newHost = redirectedRequest.Host
 			}
 
+			if options.RespectHSTS {
+				handleHSTS(redirectedRequest)
+			}
+			downgraded := isHTTPSDowngradeReqs(redirectedRequest.URL, previousRequests)
+
 			// Custom cookies are kept only for the same host (or its subdomains)
 			sameScope := isSameHostOrSubdomain(newHost, initialHost)
-			if !sameScope {
+			if !sameScope || downgraded {
 				redirectedRequest.Header.Del("Cookie")
 			}
+			if downgraded {
+				redirectedRequest.Header.Del("Authorization")
+				redirectedRequest.Header.Del("Proxy-Authorization")
+			}
 
-			applyAuthForRedirect(redirectedRequest, previousRequests)
+			applyAuthForRedirect(redirectedRequest, previousRequests, downgraded)
 
 			// After the secret cleanup, which removes cookies by name, so a -H
 			// cookie that shares a name with a removed secret cookie comes back
-			if sameScope {
+			if sameScope && !downgraded {
 				httpx.setCustomCookies(redirectedRequest)
-			}
-
-			if options.RespectHSTS {
-				handleHSTS(redirectedRequest)
 			}
 
 			extendRedirectDeadline(redirectedRequest)
@@ -232,14 +245,22 @@ func New(options *Options) (*HTTPX, error) {
 				return http.ErrUseLastResponse
 			}
 
-			applyAuthForRedirect(redirectedRequest, previousRequests)
+			if options.RespectHSTS {
+				handleHSTS(redirectedRequest)
+			}
+			downgraded := isHTTPSDowngradeReqs(redirectedRequest.URL, previousRequests)
+			if downgraded {
+				redirectedRequest.Header.Del("Cookie")
+				redirectedRequest.Header.Del("Authorization")
+				redirectedRequest.Header.Del("Proxy-Authorization")
+			}
+
+			applyAuthForRedirect(redirectedRequest, previousRequests, downgraded)
 
 			// After the secret cleanup, which removes cookies by name, so a -H
 			// cookie that shares a name with a removed secret cookie comes back
-			httpx.setCustomCookies(redirectedRequest)
-
-			if options.RespectHSTS {
-				handleHSTS(redirectedRequest)
+			if !downgraded {
+				httpx.setCustomCookies(redirectedRequest)
 			}
 
 			extendRedirectDeadline(redirectedRequest)
@@ -1483,10 +1504,14 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 	if nextHost == "" {
 		nextHost = parsed.Host
 	}
+	downgraded := isHTTPSDowngrade(parsed.URL, previousURLs)
 	sameScope := isSameHostOrSubdomain(nextHost, initialHost)
-	if !sameScope {
+	if !sameScope || downgraded {
 		deleteUnsafeHeader(nextHeaders, "Cookie")
 		deleteUnsafeHeader(nextHeaders, "Authorization")
+	}
+	if downgraded {
+		deleteUnsafeHeader(nextHeaders, "Proxy-Authorization")
 	}
 	if h.Options.AuthProvider != nil {
 		mergeUnsafeCookieHeaders(nextHeaders)
@@ -1503,11 +1528,13 @@ func (h *HTTPX) unsafeRedirectHeaders(ctx context.Context, headers http.Header, 
 		}
 		for _, strategy := range h.Options.AuthProvider.LookupURL(parsed.URL) {
 			strategy.Remove(redirectReq)
-			strategy.Apply(redirectReq)
+			if !downgraded {
+				strategy.Apply(redirectReq)
+			}
 		}
 		dropRawHeaderDuplicates(redirectReq.Header, "Authorization")
 		dropRawHeaderDuplicates(redirectReq.Header, "Cookie")
-		if sameScope {
+		if sameScope && !downgraded {
 			h.setCustomCookies(redirectReq)
 		}
 		nextURL = redirectReq.URL.String()
@@ -2092,4 +2119,28 @@ func (r *readCloser) Close() error {
 	err := r.Closer.Close()
 	r.Closer = nil
 	return err
+}
+
+func isHTTPSDowngrade(nextURL *url.URL, previousURLs []*url.URL) bool {
+	if nextURL == nil || !strings.EqualFold(nextURL.Scheme, "http") {
+		return false
+	}
+	for _, prev := range previousURLs {
+		if prev != nil && strings.EqualFold(prev.Scheme, "https") {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTTPSDowngradeReqs(nextURL *url.URL, previousRequests []*http.Request) bool {
+	if nextURL == nil || !strings.EqualFold(nextURL.Scheme, "http") {
+		return false
+	}
+	for _, prev := range previousRequests {
+		if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
+			return true
+		}
+	}
+	return false
 }
