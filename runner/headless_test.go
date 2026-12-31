@@ -157,8 +157,7 @@ func TestScreenshotNetworkPolicyAndHeaders(t *testing.T) {
 	np, err := networkpolicy.New(networkpolicy.Options{DenyPortList: []int{serverPort(t, internal)}})
 	require.NoError(t, err)
 
-	missingBin := filepath.Join(t.TempDir(), "does-not-exist-chrome")
-	browser, err := NewBrowser("", true, map[string]string{string(flags.Bin): missingBin})
+	browser, err := NewBrowser("", true, nil)
 	require.NoError(t, err)
 	defer browser.Close()
 	browser.SetNetworkPolicy(np, dialer)
@@ -457,7 +456,8 @@ func TestNewBrowserRemovesTempDirOnError(t *testing.T) {
 	t.Setenv("TMP", tmp)
 	t.Setenv("PATH", t.TempDir())
 
-	browser, err := NewBrowser("", true, nil)
+	missingBin := filepath.Join(t.TempDir(), "does-not-exist-chrome")
+	browser, err := NewBrowser("", true, map[string]string{string(flags.Bin): missingBin})
 	require.Error(t, err)
 	require.Nil(t, browser)
 
