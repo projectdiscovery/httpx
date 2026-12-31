@@ -125,7 +125,8 @@ func TestPrepareUnsafeRedirect_HTTPSDowngrade_StripsCredentials(t *testing.T) {
 	require.Empty(t, outHeaders.Get("Authorization"))
 	require.Empty(t, outHeaders.Get("Proxy-Authorization"))
 	require.Empty(t, outHeaders.Get("Cookie"))
-	require.Empty(t, outHeaders["X-API-Key"])
+	// HeadersAuthStrategy writes the raw key without canonicalizing, so inspect the underlying map.
+	require.Empty(t, map[string][]string(outHeaders)["X-API-Key"])
 	require.Equal(t, "keep", outHeaders.Get("X-Trace"))
 }
 
