@@ -27,7 +27,7 @@ func TestSQLWritersStoreContentLengthAsBigint(t *testing.T) {
 		"mysql": {
 			newWriter: func(c *Config, db *sql.DB) Database { return &mysqlDatabase{cfg: c, db: db} },
 			oldType:   "int",
-			widen:     regexp.MustCompile("ALTER TABLE `results` MODIFY COLUMN content_length BIGINT"),
+			widen:     regexp.MustCompile("ALTER TABLE `results` MODIFY COLUMN content_length BIGINT NOT NULL DEFAULT '0'"),
 		},
 	}
 

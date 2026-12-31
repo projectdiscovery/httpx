@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/lib/pq"
+	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/httpx/runner"
 )
 
@@ -221,6 +222,12 @@ func (p *postgresDatabase) widenContentLength(ctx context.Context) error {
 	_, err = p.db.ExecContext(ctx,
 		fmt.Sprintf("ALTER TABLE %s ALTER COLUMN content_length TYPE BIGINT", pq.QuoteIdentifier(p.cfg.TableName)),
 	)
+	if err != nil && ctx.Err() == nil {
+		// A view or rule on the column, or a missing ALTER right, blocks the
+		// change. Keep the old column so results up to 2 GiB are still stored.
+		gologger.Warning().Msgf("Could not widen content_length in table %s, results above 2 GiB will fail to store: %v", p.cfg.TableName, err)
+		return nil
+	}
 	return err
 }
 

@@ -49,6 +49,9 @@ func (s recStmt) Exec(args []driver.Value) (driver.Result, error) {
 // column type lookup with columnType.
 func (s recStmt) Query([]driver.Value) (driver.Rows, error) {
 	q := s.r.queries[len(s.r.queries)-1]
+	if strings.Contains(q, "column_default") {
+		return &oneRow{val: " NOT NULL DEFAULT '0'"}, nil
+	}
 	if s.r.columnType != "" && strings.Contains(q, "data_type") {
 		return &oneRow{val: s.r.columnType}, nil
 	}
