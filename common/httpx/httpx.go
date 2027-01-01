@@ -499,6 +499,9 @@ func rejectedALPN(err error) bool {
 // presents certs.
 func clientCertTLSConfig(certs []tls.Certificate) *tls.Config {
 	cfg := fastdialer.DefaultTLSConfig.Clone()
+	// the clone would otherwise share fastdialer's session cache with
+	// connections that present no client certificate.
+	cfg.ClientSessionCache = nil
 	cfg.Certificates = certs
 	return cfg
 }
