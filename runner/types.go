@@ -137,7 +137,10 @@ func dslVariables() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	vars := []string{"header_md5", "header_mmh3", "header_sha256", "header_simhash", "body_md5", "body_mmh3", "body_sha256", "body_simhash"}
+	vars := []string{
+		"header_md5", "header_mmh3", "header_sha1", "header_sha256", "header_sha512", "header_simhash",
+		"body_md5", "body_mmh3", "body_sha1", "body_sha256", "body_sha512", "body_simhash",
+	}
 	mapsutil.Walk(m, func(k string, v any) {
 		vars = append(vars, k)
 	})
@@ -172,6 +175,11 @@ func resultToMap(resp Result) (map[string]any, error) {
 	err = decoder.Decode(resp)
 	if err != nil {
 		return nil, fmt.Errorf("error decoding: %v", err)
+	}
+	// hashes decode into a nested "hash" map: also expose body_md5, header_md5,
+	// ... at the top level, where -ldv lists them
+	for name, value := range resp.Hashes {
+		m[name] = value
 	}
 	return m, nil
 }
