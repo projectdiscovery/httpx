@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/lib/pq"
+	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/httpx/runner"
 )
 
@@ -69,7 +71,7 @@ func (p *postgresDatabase) EnsureSchema(ctx context.Context) error {
 
 			-- Response data
 			status_code INTEGER,
-			content_length INTEGER,
+			content_length BIGINT,
 			content_type TEXT,
 			title TEXT,
 			generator TEXT,
@@ -192,7 +194,41 @@ func (p *postgresDatabase) EnsureSchema(ctx context.Context) error {
 		return fmt.Errorf("failed to create schema: %w", err)
 	}
 
+	// Tables created before content_length was a BIGINT reject any length
+	// above 2 GiB, and that one row fails the whole batch.
+	if err := p.widenContentLength(ctx); err != nil {
+		return fmt.Errorf("failed to widen content_length column: %w", err)
+	}
+
 	return nil
+}
+
+func (p *postgresDatabase) widenContentLength(ctx context.Context) error {
+	var dataType string
+	err := p.db.QueryRowContext(ctx,
+		`SELECT data_type FROM information_schema.columns
+		 WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'content_length'`,
+		p.cfg.TableName,
+	).Scan(&dataType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if dataType != "integer" {
+		return nil
+	}
+	_, err = p.db.ExecContext(ctx,
+		fmt.Sprintf("ALTER TABLE %s ALTER COLUMN content_length TYPE BIGINT", pq.QuoteIdentifier(p.cfg.TableName)),
+	)
+	if err != nil && ctx.Err() == nil {
+		// A view or rule on the column, or a missing ALTER right, blocks the
+		// change. Keep the old column so results up to 2 GiB are still stored.
+		gologger.Warning().Msgf("Could not widen content_length in table %s, results above 2 GiB will fail to store: %v", p.cfg.TableName, err)
+		return nil
+	}
+	return err
 }
 
 func (p *postgresDatabase) InsertBatch(ctx context.Context, results []runner.Result) error {

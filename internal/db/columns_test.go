@@ -19,6 +19,8 @@ import (
 type recorder struct {
 	queries []string
 	args    int // values passed to the last Exec
+	// columnType answers a query for the type of a column, when set.
+	columnType string
 }
 
 func (r *recorder) Connect(context.Context) (driver.Conn, error) { return &recConn{r}, nil }
@@ -43,15 +45,28 @@ func (s recStmt) Exec(args []driver.Value) (driver.Result, error) {
 	return driver.RowsAffected(1), nil
 }
 
-// Query answers MySQL's information_schema column check with "exists".
-func (recStmt) Query([]driver.Value) (driver.Rows, error) { return &oneRow{}, nil }
+// Query answers MySQL's information_schema column check with "exists", and a
+// column type lookup with columnType.
+func (s recStmt) Query([]driver.Value) (driver.Rows, error) {
+	q := s.r.queries[len(s.r.queries)-1]
+	if strings.Contains(q, "column_default") {
+		return &oneRow{val: " NOT NULL DEFAULT '0'"}, nil
+	}
+	if s.r.columnType != "" && strings.Contains(q, "data_type") {
+		return &oneRow{val: s.r.columnType}, nil
+	}
+	return &oneRow{val: int64(1)}, nil
+}
 
 type recTx struct{}
 
 func (recTx) Commit() error   { return nil }
 func (recTx) Rollback() error { return nil }
 
-type oneRow struct{ done bool }
+type oneRow struct {
+	val  driver.Value
+	done bool
+}
 
 func (*oneRow) Columns() []string { return []string{"count"} }
 func (*oneRow) Close() error      { return nil }
@@ -60,7 +75,7 @@ func (o *oneRow) Next(dest []driver.Value) error {
 		return io.EOF
 	}
 	o.done = true
-	dest[0] = int64(1)
+	dest[0] = o.val
 	return nil
 }
 

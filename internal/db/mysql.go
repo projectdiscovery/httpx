@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/httpx/runner"
 )
 
@@ -68,7 +70,7 @@ func (m *mysqlDatabase) EnsureSchema(ctx context.Context) error {
 
 			-- Response data
 			status_code INT,
-			content_length INT,
+			content_length BIGINT,
 			content_type VARCHAR(255),
 			title TEXT,
 			generator TEXT,
@@ -185,7 +187,52 @@ func (m *mysqlDatabase) EnsureSchema(ctx context.Context) error {
 		return fmt.Errorf("failed to ensure wordpress column: %w", err)
 	}
 
+	// Tables created before content_length was a BIGINT reject any length
+	// above 2 GiB, and that one row fails the whole batch.
+	if err := m.widenContentLength(ctx); err != nil {
+		return fmt.Errorf("failed to widen content_length column: %w", err)
+	}
+
 	return nil
+}
+
+func (m *mysqlDatabase) widenContentLength(ctx context.Context) error {
+	var dataType string
+	err := m.db.QueryRowContext(ctx,
+		`SELECT data_type FROM information_schema.columns
+		 WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'content_length'`,
+		m.cfg.TableName,
+	).Scan(&dataType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(dataType, "int") {
+		return nil
+	}
+	// MODIFY COLUMN resets whatever is not repeated, so keep NOT NULL and DEFAULT.
+	var attrs sql.NullString
+	err = m.db.QueryRowContext(ctx,
+		`SELECT CONCAT(IF(is_nullable = 'NO', ' NOT NULL', ''),
+		        IF(column_default IS NULL, '', CONCAT(' DEFAULT ', QUOTE(column_default))))
+		 FROM information_schema.columns
+		 WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'content_length'`,
+		m.cfg.TableName,
+	).Scan(&attrs)
+	if err != nil {
+		return err
+	}
+	_, err = m.db.ExecContext(ctx,
+		fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN content_length BIGINT%s", quoteIdentifier(m.cfg.TableName), attrs.String),
+	)
+	if err != nil && ctx.Err() == nil {
+		// Without the ALTER right the old column stays, and results up to 2 GiB are still stored.
+		gologger.Warning().Msgf("Could not widen content_length in table %s, results above 2 GiB will fail to store: %v", m.cfg.TableName, err)
+		return nil
+	}
+	return err
 }
 
 func (m *mysqlDatabase) ensureColumn(ctx context.Context, column, definition string) error {
