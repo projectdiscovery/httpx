@@ -106,6 +106,123 @@ static:
 	}
 }
 
+func TestFileAuthProviderLookupAddrIPv6(t *testing.T) {
+	content := `id: test
+info:
+  name: test
+static:
+  - type: BasicAuth
+    domains:
+      - "[::1]:443"
+      - "2001:db8::1"
+      - "[2001:db8::2]"
+    username: user
+    password: pass
+`
+	filePath := createTestSecretsFile(t, content)
+	provider, err := NewFileAuthProvider(filePath)
+	if err != nil {
+		t.Fatalf("NewFileAuthProvider() error = %v", err)
+	}
+
+	tests := []struct {
+		addr      string
+		wantCount int
+	}{
+		{"[::1]", 1},
+		{"::1", 1},
+		{"[::1]:80", 1},
+		{"[::1]:443", 1},
+		{"[::1]:8080", 0},
+		{"[2001:db8::1]", 1},
+		{"[2001:db8::1]:443", 1},
+		{"2001:db8::1", 1},
+		{"[2001:db8::1]:8443", 0},
+		{"[2001:db8::2]", 1},
+		{"2001:db8::2", 1},
+		{"[2001:db8::2]:443", 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			strategies := provider.LookupAddr(tt.addr)
+			if len(strategies) != tt.wantCount {
+				t.Errorf("LookupAddr(%q) returned %d strategies, want %d", tt.addr, len(strategies), tt.wantCount)
+			}
+		})
+	}
+}
+
+func TestFileAuthProviderDomainsRegexPreservesBareIPv6Brackets(t *testing.T) {
+	content := `id: test
+info:
+  name: test
+static:
+  - type: BasicAuth
+    domains-regex:
+      - "^\\[2001:db8::"
+    username: user
+    password: pass
+`
+	filePath := createTestSecretsFile(t, content)
+	provider, err := NewFileAuthProvider(filePath)
+	if err != nil {
+		t.Fatalf("NewFileAuthProvider() error = %v", err)
+	}
+
+	if got := len(provider.LookupAddr("[2001:db8::1]")); got != 1 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 1", "[2001:db8::1]", got)
+	}
+	if got := len(provider.LookupAddr("2001:db8::1")); got != 0 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 0", "2001:db8::1", got)
+	}
+	if got := len(provider.LookupAddr("[2001:db8::1]:443")); got != 1 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 1", "[2001:db8::1]:443", got)
+	}
+	if got := len(provider.LookupAddr("[2001:db8::1]:80")); got != 1 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 1", "[2001:db8::1]:80", got)
+	}
+	u, err := url.Parse("https://[2001:db8::1]/")
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	if got := len(provider.LookupURL(u)); got != 1 {
+		t.Errorf("LookupURL(%q) returned %d strategies, want 1", u.String(), got)
+	}
+	u, err = url.Parse("https://[2001:db8::1]:443/")
+	if err != nil {
+		t.Fatalf("url.Parse() error = %v", err)
+	}
+	if got := len(provider.LookupURL(u)); got != 1 {
+		t.Errorf("LookupURL(%q) returned %d strategies, want 1", u.String(), got)
+	}
+}
+
+func TestFileAuthProviderDomainsRegexDefaultPortBareIPv6Pattern(t *testing.T) {
+	content := `id: test
+info:
+  name: test
+static:
+  - type: BasicAuth
+    domains-regex:
+      - "^2001:db8::"
+    username: user
+    password: pass
+`
+	filePath := createTestSecretsFile(t, content)
+	provider, err := NewFileAuthProvider(filePath)
+	if err != nil {
+		t.Fatalf("NewFileAuthProvider() error = %v", err)
+	}
+
+	if got := len(provider.LookupAddr("[2001:db8::1]:443")); got != 1 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 1", "[2001:db8::1]:443", got)
+	}
+	if got := len(provider.LookupAddr("[2001:db8::1]")); got != 0 {
+		t.Errorf("LookupAddr(%q) returned %d strategies, want 0", "[2001:db8::1]", got)
+	}
+}
+
 func TestFileAuthProviderLookupURL(t *testing.T) {
 	content := `id: test
 info:
