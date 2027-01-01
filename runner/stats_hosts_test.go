@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -184,4 +186,42 @@ func TestHostsTotalCountsResolvedAddressesWithProbeAllIPs(t *testing.T) {
 	total, ok := r.stats.GetStatic("totalHosts")
 	require.True(t, ok)
 	require.EqualValues(t, len(ips), total, "every address -pa probes is one host of the total")
+}
+
+// TestHostsTotalCountsTargetsAndInputFile covers -u together with -l: both are
+// scanned, so the total has to count both, or the scan reads above 100%.
+func TestHostsTotalCountsTargetsAndInputFile(t *testing.T) {
+	burpItem := func(path string) string {
+		return "<item><url>http://127.0.0.1/" + path + `</url><request base64="false"></request><response base64="false"></response></item>`
+	}
+	for _, tc := range []struct {
+		name, mode, content string
+	}{
+		{"list", "", "http://127.0.0.1/c\nhttp://127.0.0.1/d\nhttp://127.0.0.1/e\n"},
+		{"burp", "burp", "<items>" + burpItem("c") + burpItem("d") + burpItem("e") + "</items>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inputFile := filepath.Join(t.TempDir(), "input")
+			require.NoError(t, os.WriteFile(inputFile, []byte(tc.content), 0600))
+
+			r, err := New(&Options{
+				Threads:         1,
+				Timeout:         1,
+				Methods:         http.MethodGet,
+				ShowStatistics:  true,
+				InputTargetHost: []string{"http://127.0.0.1/a", "http://127.0.0.1/b"},
+				InputFile:       inputFile,
+				InputMode:       tc.mode,
+				OnResult:        func(Result) {},
+			})
+			require.NoError(t, err)
+			defer r.Close()
+
+			r.prepareInput()
+
+			total, ok := r.stats.GetStatic("totalHosts")
+			require.True(t, ok)
+			require.EqualValues(t, 5, total, "two -u targets and three lines of the file")
+		})
+	}
 }
