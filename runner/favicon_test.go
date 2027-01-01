@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -8,8 +10,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/projectdiscovery/httpx/common/authprovider/authx"
 	"github.com/projectdiscovery/httpx/common/customheader"
+	"github.com/projectdiscovery/httpx/common/httpx"
 	"github.com/projectdiscovery/httpx/common/stringz"
+	retryablehttp "github.com/projectdiscovery/retryablehttp-go"
 	urlutil "github.com/projectdiscovery/utils/url"
 	"github.com/stretchr/testify/require"
 )
@@ -230,4 +235,75 @@ func TestFilterFaviconComparesWholeHash(t *testing.T) {
 	require.Equal(t, hash, results[0].FavIconMMH3)
 
 	require.Empty(t, run(hash), "-ffc %s must filter favicon %s", hash, hash)
+}
+
+// In -unsafe mode, req.String() may contain invalid percent escapes that
+// url.Parse rejects with (nil, err). HandleFaviconHash must return that error
+// instead of panicking on a nil baseNet pointer.
+func TestHandleFaviconHashInvalidUnsafeURLDoesNotPanic(t *testing.T) {
+	u, err := urlutil.ParseURL("https://example.com/%invalid", true)
+	require.NoError(t, err)
+	req, err := retryablehttp.NewRequestFromURLWithContext(context.Background(), http.MethodGet, u, nil)
+	require.NoError(t, err)
+
+	r := &Runner{options: &Options{}}
+	hp := &httpx.HTTPX{}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"default probe", "<html></html>"},
+		{"base href", `<html><head><base href="/sub/"></head></html>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, err := r.HandleFaviconHash(hp, req, []byte(tc.body), "", true)
+			require.Error(t, err)
+		})
+	}
+
+	t.Run("inline data favicon still succeeds", func(t *testing.T) {
+		dataURL := "data:image/gif;base64," + base64.StdEncoding.EncodeToString(testFaviconGIF)
+		body := fmt.Sprintf(`<html><head><link rel="icon" href="%s"></head></html>`, dataURL)
+		wantMMH3, wantMD5, err := stringz.FaviconHash(testFaviconGIF)
+		require.NoError(t, err)
+
+		mmh3, md5h, path, data, favURL, err := r.HandleFaviconHash(hp, req, []byte(body), "", true)
+		require.NoError(t, err)
+		require.Equal(t, fmt.Sprintf("%d", wantMMH3), mmh3)
+		require.Equal(t, wantMD5, md5h)
+		require.Equal(t, "data:", path)
+		require.Equal(t, testFaviconGIF, data)
+		require.Empty(t, favURL)
+	})
+}
+
+// The parse error of an unsafe request URL must not carry the query auth
+// secret attached to that URL, since the caller logs it as is.
+func TestHandleFaviconHashInvalidUnsafeURLErrorHidesQueryAuth(t *testing.T) {
+	u, err := urlutil.ParseURL("https://example.com/100%", true)
+	require.NoError(t, err)
+	req, err := retryablehttp.NewRequestFromURLWithContext(context.Background(), http.MethodGet, u, nil)
+	require.NoError(t, err)
+	secret := &authx.Secret{Params: []authx.KV{{Key: "api_key", Value: "SECRET123"}}}
+	authx.NewQueryAuthStrategy(secret).ApplyOnRR(req)
+	require.Contains(t, req.String(), "SECRET123")
+
+	r := &Runner{options: &Options{Unsafe: true}}
+	_, _, _, _, _, err = r.HandleFaviconHash(&httpx.HTTPX{}, req, []byte("<html></html>"), "", true)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "SECRET123")
+}
+
+// A valid redirect target replaces the unparseable unsafe request URL as the
+// base, so its parse error is not returned.
+func TestHandleFaviconHashInvalidUnsafeURLUsesValidFinalURL(t *testing.T) {
+	u, err := urlutil.ParseURL("https://example.com/%invalid", true)
+	require.NoError(t, err)
+	req, err := retryablehttp.NewRequestFromURLWithContext(context.Background(), http.MethodGet, u, nil)
+	require.NoError(t, err)
+
+	r := &Runner{options: &Options{Unsafe: true}}
+	body := []byte(`<html><head><base href="/sub/"></head></html>`)
+	_, _, _, _, _, err = r.HandleFaviconHash(&httpx.HTTPX{}, req, body, "https://example.com/page", false)
+	require.NoError(t, err)
 }

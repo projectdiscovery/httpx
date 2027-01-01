@@ -3549,13 +3549,14 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 	}
 
 	// Determine base URL: prefer finalURL (redirect target) then apply <base href>
-	baseNet, _ := url.Parse(req.String())
+	baseNet, baseErr := url.Parse(req.String())
 	if finalURL != "" {
 		if u, err := url.Parse(finalURL); err == nil {
 			baseNet = u
+			baseErr = nil
 		}
 	}
-	if baseHref != "" {
+	if baseNet != nil && baseHref != "" {
 		if bu, err := url.Parse(baseHref); err == nil {
 			baseNet = baseNet.ResolveReference(bu)
 		}
@@ -3609,6 +3610,9 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		}
 
 		// Resolve relative/absolute href
+		if baseNet == nil {
+			continue
+		}
 		parsedHref, err := url.Parse(raw)
 		if err != nil {
 			continue
@@ -3668,6 +3672,16 @@ func (r *Runner) HandleFaviconHash(hp *httpx.HTTPX, req *retryablehttp.Request, 
 		faviconData = respFav.Data
 		gologger.Debug().Msgf("favicon resolved url=%s raw_href=%s size=%d bytes", faviconURL, faviconPath, len(faviconData))
 		break
+	}
+
+	if baseNet == nil && faviconMMH3 == "" && baseErr != nil {
+		// *url.Error quotes the whole request URL, which holds the query auth
+		// secrets, so only the parse failure itself is returned
+		var urlErr *url.Error
+		if errors.As(baseErr, &urlErr) {
+			baseErr = urlErr.Err
+		}
+		return "", "", "", nil, "", baseErr
 	}
 
 	return faviconMMH3, faviconMD5, faviconPath, faviconData, faviconURL, nil
