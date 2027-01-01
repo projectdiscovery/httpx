@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 
 	"github.com/projectdiscovery/tlsx/pkg/tlsx/clients"
 	"github.com/projectdiscovery/tlsx/pkg/tlsx/ztls"
@@ -21,19 +21,20 @@ var versionToTLSVersionString = map[uint16]string{
 	tls.VersionTLS13: "tls13",
 }
 
+func tlsHostPort(u *url.URL) (string, string) {
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return u.Hostname(), port
+}
+
 // TLSGrab fills the TLSData
 func (h *HTTPX) TLSGrab(r *http.Response) *clients.Response {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		return nil
 	}
-	host := r.Request.URL.Host
-	hostname, port, _ := net.SplitHostPort(host)
-	if hostname == "" {
-		hostname = host
-	}
-	if port == "" {
-		port = "443"
-	}
+	hostname, port := tlsHostPort(r.Request.URL)
 
 	tlsVersion := versionToTLSVersionString[r.TLS.Version]
 	tlsCipher := tls.CipherSuiteName(r.TLS.CipherSuite)
@@ -53,16 +54,9 @@ func (h *HTTPX) TLSGrab(r *http.Response) *clients.Response {
 }
 
 func (h *HTTPX) ZTLSGrab(r *http.Response) *clients.Response {
-	host := r.Request.URL.Host
-	hostname, port, _ := net.SplitHostPort(host)
-	if hostname == "" {
-		hostname = host
-	}
-	if port == "" {
-		port = "443"
-	}
+	hostname, port := tlsHostPort(r.Request.URL)
 	// canonical net concatenation
-	host = net.JoinHostPort(hostname, fmt.Sprint(port))
+	host := net.JoinHostPort(hostname, port)
 	ctx, cancel := context.WithTimeout(PinnedContext(r.Request), h.Options.Timeout)
 	defer cancel()
 	dialer, err := h.ztlsGrabDialer(r)
@@ -96,6 +90,10 @@ func (h *HTTPX) ZTLSGrab(r *http.Response) *clients.Response {
 }
 
 func convertCertificateToResponse(hostname string, cert *x509.Certificate) *clients.CertificateResponse {
+	altNames := make([]string, 0, len(cert.IPAddresses)+len(cert.DNSNames)+1)
+	altNames = append(altNames, clients.IPAddressesToStrings(cert.IPAddresses)...)
+	altNames = append(altNames, cert.DNSNames...)
+	altNames = append(altNames, cert.Subject.CommonName)
 	response := &clients.CertificateResponse{
 		SubjectAN:    cert.DNSNames,
 		Emails:       cert.EmailAddresses,
@@ -103,8 +101,8 @@ func convertCertificateToResponse(hostname string, cert *x509.Certificate) *clie
 		NotAfter:     cert.NotAfter,
 		Expired:      clients.IsExpired(cert.NotAfter),
 		SelfSigned:   clients.IsSelfSigned(cert.AuthorityKeyId, cert.SubjectKeyId, cert.DNSNames),
-		MisMatched:   clients.IsMisMatchedCert(hostname, append(cert.DNSNames, cert.Subject.CommonName)),
-		WildCardCert: clients.IsWildCardCert(append(cert.DNSNames, cert.Subject.CommonName)),
+		MisMatched:   clients.IsMisMatchedCert(hostname, altNames),
+		WildCardCert: clients.IsWildCardCert(altNames),
 		IssuerCN:     cert.Issuer.CommonName,
 		IssuerOrg:    cert.Issuer.Organization,
 		SubjectCN:    cert.Subject.CommonName,
