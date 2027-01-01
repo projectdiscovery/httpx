@@ -20,13 +20,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newTestClientCert(t *testing.T) tls.Certificate {
+func newTestClientCertWithCN(t *testing.T, cn string) tls.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "httpx-client"},
+		Subject:      pkix.Name{CommonName: cn},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
@@ -34,6 +34,10 @@ func newTestClientCert(t *testing.T) tls.Certificate {
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func newTestClientCert(t *testing.T) tls.Certificate {
+	return newTestClientCertWithCN(t, "httpx-client")
 }
 
 // newMTLSServer answers only clients that present a certificate.
@@ -153,5 +157,32 @@ func TestClientCertificate(t *testing.T) {
 		}
 		require.False(t, supports(nil))
 		require.True(t, supports([]tls.Certificate{cert}))
+	})
+
+	t.Run("distinct client certs do not share session cache", func(t *testing.T) {
+		certA := newTestClientCertWithCN(t, "client-a")
+		certB := newTestClientCertWithCN(t, "client-b")
+		do := func(certs []tls.Certificate) (*Response, error) {
+			options := DefaultOptions
+			options.Timeout = 5 * time.Second
+			options.RetryMax = 0
+			options.ClientCertificates = certs
+			ht, err := New(&options)
+			require.NoError(t, err)
+			req, err := retryablehttp.NewRequest(http.MethodGet, http1Server.URL, nil)
+			require.NoError(t, err)
+			return ht.Do(req, UnsafeOptions{})
+		}
+
+		respA, err := do([]tls.Certificate{certA})
+		require.NoError(t, err)
+		require.Equal(t, "client-a", string(respA.RawData))
+
+		respB, err := do([]tls.Certificate{certB})
+		require.NoError(t, err)
+		require.Equal(t, "client-b", string(respB.RawData))
+
+		_, err = do(nil)
+		require.Error(t, err, "unauthenticated client must not resume client-a or client-b session")
 	})
 }
