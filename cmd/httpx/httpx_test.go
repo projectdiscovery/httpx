@@ -83,3 +83,5 @@ func TestStreamInputModeParseErrorExitsNonZero(t *testing.T) {
 	require.ErrorAs(t, err, &exitErr)
 	require.NotEqual(t, 0, exitErr.ExitCode())
 }
+
+// lane-fa3ff905 ci probe 2027-01-01 (harmless marker; reverted in the next commit)
